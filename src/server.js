@@ -92,6 +92,18 @@ const posMsFromEnv = (name, dflt) => {
   const n = Number(process.env[name]);
   return Number.isFinite(n) && n > 0 ? n : dflt;
 };
+// NETWORK HOLDS are bounded by three INDEPENDENT limits, so none of them can be starved or
+// stretched by another (2026-11-30: 601 false outages in 18.7 h; a request cut twice was
+// refused its second hold because ONE wall-clock stamp charged the time it spent being
+// served as if it had been held):
+//   1. time actually held, summed over its holds, against the soak budget AND against the
+//      queue window (time on the wire is never charged);
+//   2. the number of holds (a hold that ends at once costs ~0 ms and could otherwise repeat
+//      until the client dies);
+//   3. the request's whole lifetime against the client's absolute limit, less a reserve to
+//      dispatch the resumed hop and still surface an honest error before the client expires.
+const NETWORK_MAX_HOLDS = Math.max(1, Math.floor(posMsFromEnv('MAXPOOL_NETWORK_MAX_HOLDS', 10)));
+const NETWORK_LIFETIME_RESERVE_MS = posMsFromEnv('MAXPOOL_NETWORK_LIFETIME_RESERVE_MS', 30_000);
 // STICKY BUSY WAIT (2026-11-15) — a warm Claude conversation whose cloud account says
 // "busy" waits for it (bounded) instead of moving and re-writing its prompt cache.
 const PIN_BUSY_MAX_RETRY_AFTER_S = 10;     // a header-less 429/503 asking ≤ this is busy-class
@@ -1493,9 +1505,11 @@ async function forwardRequest(
       }
       linkHeaders['x-maxpool-deadline-ms'] = String(linkHop.headerMs);
     }
-    // Dead-link cut (2026-11-18): this hop is registered on its link while it runs, so
-    // the probe declaring the link DOWN can abort it before any real byte reached the
-    // client (cutLinkInflight). Removed in the finally below.
+    // This hop is registered on its link while it runs: the dead-link probe reads the
+    // last-byte stamps (red team F3) to veto a DOWN verdict while replies still flow.
+    // The probe NEVER aborts a hop (2026-11-30): a missed ping only removes the link's
+    // rows from NEW routing. Each hop ends on its own result, its own first-byte / idle
+    // timer, its client leaving, or its request deadline. Removed in the finally below.
     const hopLink = account.remote?.link || null;
     let linkEntry = null;
     try {
@@ -1512,12 +1526,8 @@ async function forwardRequest(
       const linkTtfbMs = linkHop ? linkHop.linkWaitMs : Math.max(15_000, Number(process.env.MAXPOOL_LINK_TTFB_MS) || UPSTREAM_TTFB_MS);
       const linkCtl = new AbortController();
       if (hopLink) {
-        linkEntry = { ctl: linkCtl, res, requestInfo, linkDown: false };
+        linkEntry = { ctl: linkCtl, res, requestInfo };
         if (!hopLink._inflight) hopLink._inflight = new Set();
-        if (!hopLink._cutWired && typeof hopLink.onDown === 'function') {
-          hopLink.onDown(() => cutLinkInflight(hopLink));
-          hopLink._cutWired = true;
-        }
         hopLink._inflight.add(linkEntry);
       }
       const linkTtfb = setTimeout(() => linkCtl.abort(), linkTtfbMs);
@@ -1682,11 +1692,6 @@ async function forwardRequest(
       // once the link's own headers are written, a later stall can only SURFACE — the
       // idle guard below bounds the wait instead of undici's ~300s bodyTimeout. Failover
       // stays possible while only OUR keep-alive pings have been sent (no real chunk yet).
-      // Red team F4: a response whose headers arrived just before the probe cut must not
-      // commit them — throw so the cut request moves with nothing written.
-      if (linkEntry?.linkDown && !clientHasRealBytes(res, requestInfo)) {
-        throw Object.assign(new Error('link declared down by probe'), { name: 'AbortError' });
-      }
       if (!res.headersSent) res.writeHead(upRes.status, outHeaders);
       // r4: headers are committed but NO real byte has been written — keep the keep-alive
       // heartbeating through the link body wait and any failover hop (grace arm refuses
@@ -1733,11 +1738,6 @@ async function forwardRequest(
             const { done, value } = r;
             if (done) break;
             if (res.destroyed) { try { await reader.cancel(); } catch { } break; }
-            // Red team F4: a read that resolved just before the probe cut must not write —
-            // the cut promised the request zero client bytes so it can move cleanly.
-            if (linkEntry?.linkDown && !clientHasRealBytes(res, requestInfo)) {
-              throw Object.assign(new Error('link declared down by probe'), { name: 'AbortError' });
-            }
             // First REAL byte stops the keep-alive (review r2 D — UNCONDITIONAL, r4 M1:
             // a conditional clear let pings land inside the real stream when the grace
             // timer had already fired).
@@ -1803,7 +1803,7 @@ async function forwardRequest(
       // B12: the wait was cut by the CLIENT'S deadline (not the per-hop cap, not a dead link): neither an
       // account fault nor a link fault — release neutral, and answer a retryable 504 (nothing left to move on).
       // (A no-headers AbortError that is not a client leaving can only be this hop's timer.)
-      if (linkHop?.deadlineBound && err?.name === 'AbortError' && !linkClientGone && !linkEntry?.linkDown && linkStatus == null && !clientHasRealBytes(res, requestInfo)) {
+      if (linkHop?.deadlineBound && err?.name === 'AbortError' && !linkClientGone && linkStatus == null && !clientHasRealBytes(res, requestInfo)) {
         finishLink({ neutral: true, error: 'deadline', kind: 'deadline' });
         detachLinkClose();
         ctx.status = 504;
@@ -1816,7 +1816,6 @@ async function forwardRequest(
       // only a TTFB abort, a mid-stream cancel or an unknown link error lands here. It
       // must not release every other conversation held on this row.
       const linkKind = linkClientGone ? 'client_cancelled'
-        : linkEntry?.linkDown ? 'link_down'
         : err?.linkBody ? 'link_idle'
         : err?.name === 'AbortError' ? 'link_ttfb'
           : 'pool_link_unreachable';
@@ -1834,9 +1833,7 @@ async function forwardRequest(
       // A string code (UND_ERR_SOCKET, ECONNRESET) names the fault; DOMException
       // codes are numbers (AbortError = 20), so fall back to the cause, then the name.
       const errCode = (typeof err?.code === 'string' && err.code) || err?.cause?.code || err?.name || 'unknown';
-      const linkDetail = linkKind === 'link_down'
-        ? `link declared down by probe (${linkStatus == null ? 'no answer' : `HTTP ${linkStatus}`} after ${heldS}s) [${streamTag}]`
-        : `${linkStatus == null ? 'no answer' : `HTTP ${linkStatus}`} after ${heldS}s (${err?.message || err}) [${errCode}, ${streamTag}]`;
+      const linkDetail = `${linkStatus == null ? 'no answer' : `HTTP ${linkStatus}`} after ${heldS}s (${err?.message || err}) [${errCode}, ${streamTag}]`;
       // A link-transport fault says the TUNNEL may be dead, and every mirror row of
       // this link rides it (provider rows too — z.ai egress goes through the cloud):
       // cool them all for 30 s and keep the retry off them, then probe at once so a
@@ -1848,16 +1845,11 @@ async function forwardRequest(
         // a pool with no local route still recovers). No answer → treat the tunnel as dead:
         // bench EVERY mirror of the link (providers too — z.ai egress rides it) for 30 s and
         // keep the retry off them.
-        // A probe-declared DOWN (link_down) benches NOTHING on a timer (2026-11-18 live
-        // outage): the probe already holds every mirror of the link out of routing and
-        // revives them the moment it reads UP, while a flat 30 s bench outlived a 17 s
-        // outage — held requests could not move back and new ones got 429 "cooldown".
+        // (UP lifts this bench again — see AccountManager's onUp/onAlive wiring.)
         const link = account.remote?.link;
         let tunnelAlive = true;
-        if (linkKind !== 'link_down') {
-          if (link?.probeDown) tunnelAlive = false;
-          else if (typeof link?.probeNow === 'function') tunnelAlive = await link.probeNow();
-        }
+        if (link?.probeDown) tunnelAlive = false;
+        else if (typeof link?.probeNow === 'function') tunnelAlive = await link.probeNow();
         if (!tunnelAlive) {
           const cooled = accountManager.markLinkMirrorsCooldown(account, LINK_FAULT_COOLDOWN_MS, { includeProviders: true });
           for (const a of cooled) excludedIndexes.add(a.index);
@@ -3630,21 +3622,7 @@ function computeQueueWindowMs({
   // the upstream processing once acquired) so a non-heartbeated metadata call fast-
   // fails with a retryable 429 instead of hanging past the client's idle window.
   if (isCountTokens && countTokensMaxWaitMs != null) windowMs = Math.min(windowMs, countTokensMaxWaitMs);
-  // A dead ROUTE is not a scheduled reset: holding it out is waiting for nothing. Cap it
-  // hard, independent of how patient the client is — a raised CLAUDE_STREAM_IDLE_TIMEOUT_MS
-  // (the `cc` alias sets 3h) otherwise licenses a multi-hour hold on a connection that is
-  // simply gone. Error-fast + client reconnect beats an unattended hold.
-  // Network holds are NOT special-cased short any more. maxpool already re-polls every ~1s
-  // Network holds are NOT special-cased short any more — but they must stay under the
-  // CLI's ABSOLUTE stream ceiling (30 min: Claude Code kills the stream at
-  // min(idle-env, 1800000ms) regardless of bytes flowing — pings reset the idle
-  // watchdog, NOT this ceiling; 49 client-abandoned 30-33-min holds measured
-  // 2026-10-07 when the client's 3h idle header licensed a 3h network hold).
-  // A hold past the ceiling is worse than erroring: the client that started the
-  // request is already gone when capacity returns. The client's own retry loop
-  // (which survives outages natively) takes over after our fast error.
-  // streamClientToleranceMs may be 3h from x-maxpool-client-stream-idle-ms, so it
-  // cannot bound a NETWORK hold — only a capacity/quota hold with real content.
+  // The cumulative network-only allowance is applied separately in queueAndRetryInner.
   // EVERY streaming hold is bounded by the CLI's absolute 30-min stream ceiling —
   // measured again 2026-10-09: five CAPACITY-cause holds (network-storm cooldowns)
   // from the 05:30 network switch died client-side at 1820-1848s with only pings
@@ -3800,7 +3778,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { cutLinkInflight, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';
@@ -4564,22 +4542,37 @@ function clientHasRealBytes(res, requestInfo) {
 }
 
 // Link faults that say the Mac↔cloud tunnel itself may be dead (not the cloud row).
-const LINK_TRANSPORT_FAULTS = new Set(['link_ttfb', 'link_idle', 'pool_link_unreachable', 'link_down']);
+const LINK_TRANSPORT_FAULTS = new Set(['link_ttfb', 'link_idle', 'pool_link_unreachable']);
 const LINK_FAULT_COOLDOWN_MS = 30_000;
 
-/** The probe declared `link` DOWN: abort every hop still waiting on it whose client
- *  has no real byte yet (marked linkDown so the catch books it 'link_down' and fails
- *  over). A hop that already relayed real bytes is left alone — re-sending would
- *  corrupt the client's reply. Returns how many were cut. */
-function cutLinkInflight(link) {
-  let cut = 0;
-  for (const entry of link?._inflight || []) {
-    if (entry.linkDown || clientHasRealBytes(entry.res, entry.requestInfo)) continue;
-    entry.linkDown = true;
-    cut++;
-    try { entry.ctl.abort(); } catch { /* already aborted */ }
+/** Lifetime left for a network hold. The client's own absolute limit is never moved:
+ *  streaming = the CLI's stream ceiling (measured from arrival), non-streaming = the
+ *  client's own deadline when it gave one, else the 290 s hop cap. The reserve keeps room to
+ *  dispatch the resumed hop and answer honestly before that limit. Wall time since arrival
+ *  (dispatch, first byte, earlier holds) is already inside this figure. */
+function networkLifetimeRemainingMs(requestInfo, now = Date.now()) {
+  const startedAt = Number.isFinite(requestInfo.startedAt) ? requestInfo.startedAt : now;
+  if (requestInfo.stream) return startedAt + CLI_STREAM_CEILING_MS - NETWORK_LIFETIME_RESERVE_MS - now;
+  if (requestInfo.deadlineAt != null) {
+    const span = Math.max(0, requestInfo.deadlineAt - startedAt);
+    return requestInfo.deadlineAt - Math.min(NETWORK_LIFETIME_RESERVE_MS, span / 4) - now;
   }
-  return cut;
+  return startedAt + NONSTREAM_HOP_CAP_MS - NETWORK_LIFETIME_RESERVE_MS - now;
+}
+
+/** How long one more network hold may last. { ms, limit }: ms <= 0 means none (limit says
+ *  which bound refused). `held` and `holds` are the request's own running totals. */
+function networkHoldAllowance(requestInfo, { budgetMs, queueWindowMs = Infinity, now = Date.now() } = {}) {
+  const held = requestInfo.networkHeldMs ?? 0;
+  if ((requestInfo.networkHolds ?? 0) >= NETWORK_MAX_HOLDS) return { ms: 0, limit: 'holds' };
+  const bounds = [
+    ['soak budget', budgetMs - held],
+    ['queue window', queueWindowMs - held],
+    ['request lifetime', networkLifetimeRemainingMs(requestInfo, now)],
+  ];
+  let [limit, ms] = bounds[0];
+  for (const [name, value] of bounds) if (value < ms) { limit = name; ms = value; }
+  return { ms, limit };
 }
 
 async function queueAndRetry(...args) {
@@ -4630,8 +4623,7 @@ async function queueAndRetryInner(
   // resume when connectivity returns — exactly the "a network drop shouldn't break
   // my session" goal (2026-06-27). The hold-vs-error gate below still error-fasts if
   // nextRetryForRequest reports no finite recovery (all accounts genuinely gone), so
-  // a real outage doesn't spin. A non-streaming network failure (no keepalive) still
-  // fails fast — it would die on the client's own timeout anyway.
+  // a real outage doesn't spin. Non-streaming requests get a shorter hold (no keepalive).
   if (cause === 'proxy') return false;
   // A PINNED request (a linked pool chose one specific account here) never holds:
   // the caller owns failover across its whole pool, so answer fast and let it pick
@@ -4640,13 +4632,16 @@ async function queueAndRetryInner(
   if (cause === 'network' && !canQueueBufferedBody) return false;
   // NETWORK SOAK, hard-bounded. A brief connectivity blip should not throw away a turn —
   // but an unbounded soak is worse than a fast error (it presents as a hang, which is the
-  // failure mode the user explicitly fears). So a network-caused hold carries its OWN
-  // absolute deadline, stamped once and NEVER reset by a re-queue, independent of the
-  // per-attempt queue window. Past it, we stop soaking and return the honest error.
+  // failure mode the user explicitly fears). Bound the SUM of time actually HELD (never the
+  // time spent being served between holds), the NUMBER of holds, and the request's whole
+  // lifetime — see NETWORK_MAX_HOLDS. On 2026-11-30, 601 false outages in 18.7 h made the
+  // once-stamped deadline refuse requests cut twice: time spent back on the wire counted
+  // against the next hold even if the first was brief.
   //
   // Non-streaming gets a short budget: it has no keepalive, so the client's hard 300s
   // floor applies with nothing resetting it — we must give up well before that so the user
   // sees a real message instead of a client-side timeout.
+  let networkBudgetMs = Infinity;
   if (cause === 'network') {
     // The client's ABSOLUTE stream ceiling (Claude Code binary, 2026-10-07: idle timeout
     // is min(env/300s floor, 1800000ms)) kills a stream at 30 min NO MATTER WHAT bytes
@@ -4661,9 +4656,17 @@ async function queueAndRetryInner(
     const budgetMs = requestInfo.stream
       ? Math.min(Math.max(60_000, Number(queueConfig.networkMaxWaitMs) || 120_000), CLI_STREAM_CEILING_MS)
       : NETWORK_SOAK_NONSTREAM_MS;
-    requestInfo.networkSoakDeadline ||= Date.now() + budgetMs;
-    if (Date.now() >= requestInfo.networkSoakDeadline) {
-      console.log(`[Maxpool] Network soak budget spent (${Math.round(budgetMs / 1000)}s) — returning the connection error instead of holding longer`);
+    networkBudgetMs = budgetMs;
+    // A non-streaming request with no client patience header has no deadline, so the resumed
+    // hop would get a fresh 120 s first-byte wait and could outlast the client's own 300 s
+    // limit, surfacing a client timeout instead of our honest error. Give it the one bound
+    // every deadline-bearing request already has: the 290 s hop cap, from arrival.
+    if (!requestInfo.stream && requestInfo.deadlineAt == null) {
+      requestInfo.deadlineAt = (Number.isFinite(requestInfo.startedAt) ? requestInfo.startedAt : Date.now()) + NONSTREAM_HOP_CAP_MS;
+    }
+    const early = networkHoldAllowance(requestInfo, { budgetMs });
+    if (early.ms <= 0) {
+      console.log(`[Maxpool] Network soak spent (${early.limit}; held ${Math.round((requestInfo.networkHeldMs ?? 0) / 1000)}s over ${requestInfo.networkHolds ?? 0} hold(s), budget ${Math.round(budgetMs / 1000)}s) — returning the connection error instead of holding longer`);
       return false;
     }
   }
@@ -4729,7 +4732,9 @@ async function queueAndRetryInner(
   const deadlineRemainingMs = nonStreamRemainingMs(requestInfo);
   if (deadlineRemainingMs !== Infinity) {
     if (deadlineRemainingMs <= 0) return giveUp(honestMessage);
-    queueWindowMs = Math.min(queueWindowMs, deadlineRemainingMs);
+    // A network hold's limit on the client deadline is networkLifetimeRemainingMs (with its
+    // reserve). Clamping the WINDOW to the time left would charge wall time a second time.
+    if (cause !== 'network') queueWindowMs = Math.min(queueWindowMs, deadlineRemainingMs);
   }
 
   if (queueWindowMs <= 0) return giveUp(honestMessage);
@@ -4760,10 +4765,23 @@ async function queueAndRetryInner(
     requestInfo.queueHoldChain = true;
   }
 
-  requestInfo.queueStartedAt ||= Date.now();
+  const holdStartedAt = Date.now();
+  // A network hold lasts at most what its three bounds leave (networkHoldAllowance). Every
+  // other cause keeps its window measured from the request's FIRST NON-NETWORK hold: an
+  // earlier network hold never starts that clock.
+  let holdDeadline = holdStartedAt + queueWindowMs;
+  let holdLimit = 'queue window';
+  if (cause !== 'network') {
+    requestInfo.queueStartedAt ||= holdStartedAt;
+    holdDeadline = requestInfo.queueStartedAt + queueWindowMs;
+  } else {
+    const allowance = networkHoldAllowance(requestInfo, { budgetMs: networkBudgetMs, queueWindowMs, now: holdStartedAt });
+    holdDeadline = holdStartedAt + allowance.ms;
+    holdLimit = allowance.limit;
+  }
   const ticket = accountManager.registerQueuedRequest?.(requestInfo, {
     bytes: body?.length || 0,
-    deadlineAt: requestInfo.queueStartedAt + queueWindowMs,
+    deadlineAt: holdDeadline,
     sessionKey: requestInfo.sessionKey,
     res, // liveness check for ghost-only eviction
     maxConcurrentQueued: queueConfig.maxConcurrentQueued,
@@ -4775,13 +4793,14 @@ async function queueAndRetryInner(
     // Reject honestly instead of growing the heap unbounded.
     return giveUp('Maxpool queue is full — too many requests are already waiting for capacity. Try again shortly.');
   }
-  const elapsed = Date.now() - requestInfo.queueStartedAt;
-  const remaining = queueWindowMs - elapsed;
+  const remaining = holdDeadline - Date.now();
   if (remaining <= 0) {
     accountManager.removeQueuedRequest?.(requestInfo);
+    if (cause === 'network') console.log(`[Maxpool] Network soak spent (${holdLimit}) — returning the connection error instead of holding longer`);
     return giveUp(honestMessage);
   }
 
+  if (cause === 'network') requestInfo.networkHolds = (requestInfo.networkHolds ?? 0) + 1;
   onHold?.();   // the hold is committed: the attempt that led here is `→ queued`
   ctx.account = '(queued)';
   hooks.onRequestRouted?.(reqId, { account: '(queued)' });
@@ -4792,8 +4811,14 @@ async function queueAndRetryInner(
   ensureQueueHeartbeat(res, requestInfo, queueConfig, accountManager);
 
   requestInfo._service?.wait();
-  const available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, remaining);
-  requestInfo._service?.resume();
+  let available;
+  try {
+    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now());
+  } finally {
+    // Charge exactly the time this hold lasted, once — ended by a route, expiry or the client leaving.
+    if (cause === 'network') requestInfo.networkHeldMs = (requestInfo.networkHeldMs ?? 0) + Math.max(0, Date.now() - holdStartedAt);
+    requestInfo._service?.resume();
+  }
   if (!available && requestInfo._service) requestInfo._service.denied ||= capacityDenial(retryPlan);
   if (!available) {
     accountManager.removeQueuedRequest?.(requestInfo);

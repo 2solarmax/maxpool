@@ -33,6 +33,12 @@ MaxPool serves Claude Code and native Codex. The account analytics change adds c
 
 ## Decisions
 
+### 2026-11-30 · A missed health check never aborts a request the cloud is serving
+
+Owner-approved contract: a missed health check stops new requests going that way, but does not abort requests the cloud is already serving; hold and retry instead of showing an error. The incident log showed 601 DOWN verdicts in 18.7 hours (back UP after a median 24 s), 20,935 aborted requests and 2,962 soak refusals. A first design (a 90 s timer before the probe cuts everything) is superseded and removed: the probe no longer aborts any request. DOWN still takes the link's rows out of routing for new requests. A request ends only by its own result, its own first-byte or idle timer, its client leaving, or its request deadline. A request whose own connection fails is held and retried as before, never replayed after output reached the client.
+
+Network holds are bounded three independent ways: held time summed over the request's holds (120 s streaming, 45 s non-streaming; time on the wire is not charged, which fixes the once-stamped deadline that refused a second hold after 250 s), the number of holds (10, `MAXPOOL_NETWORK_MAX_HOLDS`, so zero-length holds cannot repeat until the client dies), and the request's lifetime against the client's absolute limit (25 min streaming ceiling, or the client's own deadline) less a 30 s reserve (`MAXPOOL_NETWORK_LIFETIME_RESERVE_MS`) so an honest error still reaches the client. The event log keeps 20 MiB x 10 files (`MAXPOOL_LOG_MAX_BYTES`, `MAXPOOL_LOG_GENERATIONS`); zero, negative or non-numeric values use the defaults. Branch: `fix/link-down-grace`; not released.
+
 ### 2026-11-28 · Dashboards list accounts by shown provider, then shown name
 
 Owner asked for every account list on the laptop and cloud dashboards to read alphabetically: by the provider the row shows, then by the account name it shows, ignoring case. The terminal table and Capacity page (one shared `_displayOrder`) and both lists on the web page (this Mac, and each pool's cloud cards) now sort that way. Local rows still come before cloud rows (2026-10-29 ruling), and the sort runs inside each group. This supersedes "OAuth first, providers last" and the first-seen provider-family order (2026-08-17). On the web page, needs-login-first and switched-off-last no longer lead; they only break a tie between two cards with the same provider and name, and a card that needs login still turns red and is counted in the header.

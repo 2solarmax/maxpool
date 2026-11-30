@@ -456,8 +456,8 @@ export class PoolLink {
         }
       }
       if (changed) {
-        // Re-sync routing FIRST (mirrors leave), then cut in-flight waits — so a cut
-        // request's failover already sees the link's rows out of routing.
+        // Re-sync routing FIRST (mirrors leave) so a failing request's failover already
+        // sees the link's rows out of routing.
         try { this._probeOnChange?.(this); } catch (err) { console.error(`[Maxpool] link "${this.name}" probe onChange failed: ${err?.message || err}`); }
         for (const fn of this.probeDown ? this._downListeners : this._upListeners) {
           try { fn(this); } catch (err) { console.error(`[Maxpool] link "${this.name}" ${this.probeDown ? 'down' : 'up'} listener failed: ${err?.message || err}`); }
@@ -483,8 +483,10 @@ export class PoolLink {
     return this.probe().catch(() => false);
   }
 
-  /** Register a callback run once per DOWN transition (the server cuts in-flight
-   *  link waits). Returns an unsubscribe function. */
+  /** Register a callback run once per DOWN transition, after the mirrors left routing.
+   *  Currently NO production code subscribes (2026-11-30): a DOWN verdict never aborts a
+   *  request already on the link, so the server stopped listening. The API is kept for
+   *  observers. Returns an unsubscribe function. */
   onDown(fn) {
     this._downListeners.add(fn);
     return () => this._downListeners.delete(fn);

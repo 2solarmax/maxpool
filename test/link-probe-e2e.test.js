@@ -1,8 +1,10 @@
-// Dead link, end to end (2026-11-18). A request waiting on a cloud row whose tunnel
-// died must leave as soon as the probe declares the link down — not after the 120 s
-// no-headers wait — and land on a local route. A reply the cloud already started is
-// never cut. A request-level link fault cools EVERY mirror on that link (provider rows
-// included: a dead tunnel kills z.ai egress too) and fires an immediate probe.
+// Dead link, end to end (2026-11-18, revised 2026-11-30). A missed health check takes the
+// link's rows out of routing for NEW requests, but never aborts a request the cloud is
+// already serving: it is answered once, by the cloud (601 false DOWN verdicts in 18.7 h
+// had aborted 20,935 such requests). A request is ended only by its own result, its own
+// first-byte / idle timer, its request deadline or its client. A request-level link fault
+// cools EVERY mirror on that link (provider rows included: a dead tunnel kills z.ai
+// egress too) and fires an immediate probe.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -62,30 +64,78 @@ const post = (port, signal) => { const id = `probe-e2e-${process.pid}-${++convo}
 const until = async (cond, ms = 5_000) => { const t0 = Date.now(); while (!cond()) { if (Date.now() - t0 > ms) throw new Error('timed out waiting'); await new Promise(r => setTimeout(r, 20)); } };
 const quiet = async (fn) => { const o = console.log; console.log = () => {}; try { return await fn(); } finally { console.log = o; } };
 
-test('probe declares the link DOWN while a request waits on a silent cloud → served locally, well under 120 s', async () => {
-  const r = await rig(() => { /* accepts, never answers */ });
+const CLOUD_ANSWER = (id) => `event: message_start\ndata: {"type":"message_start","message":{"id":"${id}"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`;
+
+test('NEGATIVE CONTROL: a sustained DOWN does not abort a request the cloud is still serving — its original answer arrives exactly once', async () => {
+  const r = await rig((req, res) => {
+    // Pings go unanswered (probeFn misses) but the cloud IS working on this request.
+    const t = setTimeout(() => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(CLOUD_ANSWER('msg_cloud_original')); }, 1_500);
+    res.on('close', () => clearTimeout(t));
+  });
   try {
-    const t0 = Date.now();
     let out;
+    let second;
     const lines = await captureLog(async () => {
       const p = post(r.port);
       await until(() => r.hits.length === 1);
-      for (let i = 0; i < 3; i++) await r.link.probe();
+      for (let i = 0; i < 8; i++) await r.link.probe();   // sustained: 8 misses, DOWN from the 3rd
+      assert.equal(r.link.probeDown, true, 'the link is declared DOWN and stays down');
+      assert.ok(r.am.accounts.filter(x => x.remote).every(x => x.enabled === false), 'new routing avoids the link at once');
+      assert.equal(r.link._inflight?.size, 1, 'the request is still on the link, not aborted');
+      // NEW requests avoid the DOWN link and are served locally.
+      const other = await post(r.port);
+      second = { status: other.status, text: await other.text() };
+      assert.equal(r.link.probeDown, true);
+      const res = await p;
+      out = { status: res.status, text: await res.text() };
+    });
+    assert.equal(out.status, 200, out.text.slice(0, 200));
+    assert.equal(out.text.split('msg_cloud_original').length - 1, 1, 'the original cloud answer is delivered exactly once');
+    assert.doesNotMatch(out.text, /msg_local/, 'never re-sent to a local route');
+    assert.equal(r.hits.length, 1, 'the cloud saw the request once');
+    assert.equal(r.localHits(), 1, 'only the NEW request was served locally');
+    assert.match(second.text, /msg_local/);
+    assert.deepEqual(attempts(lines), [], `no failed attempt: ${attempts(lines).join('\n')}`);
+    assert.ok(lines.some(l => /link "team" DOWN — no answer to 3 probes/.test(l)), 'the transition is still logged');
+    assert.equal(r.link._inflight?.size ?? 0, 0, 'in-flight registry emptied in finally');
+  } finally { await r.cleanup(); }
+});
+
+test('a truly dead link is bounded by the REQUEST\'s own deadline, not by the probe: the hop times out on its own and the request moves on', { timeout: 30_000 }, async () => {
+  const keys = ['MAXPOOL_LINK_HOP_CAP_MS', 'MAXPOOL_LINK_RETURN_MARGIN_MS'];
+  const saved = keys.map(k => process.env[k]);
+  process.env.MAXPOOL_LINK_HOP_CAP_MS = '3000';
+  process.env.MAXPOOL_LINK_RETURN_MARGIN_MS = '1000';
+  const r = await rig(() => { /* accepts, never answers */ });
+  try {
+    let out;
+    const t0 = Date.now();
+    let probeMisses = 0;
+    const lines = await captureLog(async () => {
+      const id = `probe-e2e-dead-${process.pid}-${++convo}`;
+      const p = fetch(`http://127.0.0.1:${r.port}/v1/messages`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': id, 'x-maxpool-deadline-ms': '20000' },
+        body: JSON.stringify({ model: 'claude-opus-5-5', stream: false, max_tokens: 10, messages: [{ role: 'user', content: `hi ${id}` }] }),
+      });
+      await until(() => r.hits.length === 1);
+      for (let i = 0; i < 3; i++) { await r.link.probe(); probeMisses++; }
+      assert.equal(r.link.probeDown, true);
       const res = await p;
       out = { status: res.status, text: await res.text() };
     });
     const ms = Date.now() - t0;
     assert.equal(out.status, 200, out.text.slice(0, 200));
-    assert.match(out.text, /msg_local/, 'the local account served it');
-    assert.ok(ms < 10_000, `left the dead link fast (${ms} ms)`);
-    assert.equal(r.hits.length, 1, 'never retried onto a sibling mirror on the dead tunnel');
-    assert.equal(r.localHits(), 1);
-    const a = attempts(lines);
-    assert.ok(a.some(l => /\(link_down\)/.test(l) && /link declared down by probe/.test(l) && /moved$/.test(l)), a.join('\n'));
-    assert.ok(lines.some(l => /link "team" DOWN — no answer to 3 probes \(first miss .+, declared .+\)/.test(l)), 'transition logged');
-    assert.ok(r.am.accounts.filter(x => x.remote).every(x => x.enabled === false), 'mirrors out of routing');
-    assert.equal(r.link._inflight?.size ?? 0, 0, 'in-flight registry emptied in finally');
-  } finally { await r.cleanup(); }
+    assert.match(out.text, /msg_local|local/, 'served by the local account once the hop timed out');
+    assert.ok(ms >= 2_500, `the probe did NOT cut it early (${ms} ms)`);
+    assert.ok(ms < 12_000, `bounded by the request deadline's hop wait (${ms} ms)`);
+    assert.equal(r.hits.length, 1);
+    assert.ok(attempts(lines).some(l => /\(link_ttfb\)/.test(l) && /moved$/.test(l)), attempts(lines).join('\n'));
+    assert.ok(!lines.some(l => /\(link_down\)/.test(l)));
+    assert.equal(probeMisses, 3);
+  } finally {
+    keys.forEach((k, i) => { if (saved[i] == null) delete process.env[k]; else process.env[k] = saved[i]; });
+    await r.cleanup();
+  }
 });
 
 test('a cloud reply that already streamed real bytes is NOT cut by the probe', async () => {
@@ -163,8 +213,8 @@ test('request-level link fault (no-headers timeout): same — and the throttle c
   try {
     // The ping answers (tunnel alive, only the request hung): the request-level path
     // moves it as link_ttfb and, being probe-gated, lifts the link-wide bench. (With a
-    // DEAD ping the 5 s probe declares the link down first — that is the link_down path,
-    // covered by the probe-cut test above.)
+    // DEAD ping the probe declares the link down, which never aborts a request: see the
+    // negative control above.)
     const lines = await faultCase(() => { /* never answers */ }, { probeFn: ALIVE, expectLifted: true });
     assert.ok(attempts(lines).some(l => /\(link_ttfb\)/.test(l)), attempts(lines).join('\n'));
   } finally { if (saved == null) delete process.env.MAXPOOL_LINK_TTFB_MS; else process.env.MAXPOOL_LINK_TTFB_MS = saved; }

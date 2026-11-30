@@ -75,9 +75,3 @@ test('the non-streaming soak budget stays well under the client 300s floor', () 
   assert.ok(m, 'the budget is a named constant');
   assert.ok(Number(m[1].replace(/_/g, '')) < 300_000, 'strictly under the client floor');
 });
-
-test('the soak deadline is stamped once and never reset by a re-queue', () => {
-  const SRC = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
-  assert.match(SRC, /requestInfo\.networkSoakDeadline \|\|= Date\.now\(\) \+ budgetMs/,
-    'uses ||= so a re-queue cannot extend the budget — that is what made it unbounded');
-});

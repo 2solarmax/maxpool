@@ -9,9 +9,11 @@ import { appendFile, stat, rename, chmod } from 'node:fs/promises';
 import { isatty } from 'node:tty';
 import { writeSync } from 'node:fs';
 
+// A whole number >= 1, else the default: zero, negative, fractional-below-one, blank or
+// non-numeric settings must never turn rotation off or make it rotate on every check.
 function positiveIntEnv(name, fallback) {
   const n = Math.floor(Number(process.env[name]));
-  return Number.isSafeInteger(n) ? Math.max(1, n || fallback) : fallback;
+  return Number.isSafeInteger(n) && n >= 1 ? n : fallback;
 }
 
 // Keep enough history to diagnose a burst without rotating its start away mid-investigation.

@@ -136,6 +136,33 @@ for (const [mode, size, generations] of [['defaults', 20 * 1024 * 1024, 10], ['e
   });
 }
 
+for (const bad of ['-5', '-1048576', '0', '0.4', '', '   ', 'abc', 'NaN', 'Infinity', '1e999']) {
+  test(`event log settings fall back to the defaults when invalid (${JSON.stringify(bad)})`, async t => {
+    const sizeEnv = 'MAXPOOL_LOG_MAX_BYTES';
+    const generationsEnv = 'MAXPOOL_LOG_GENERATIONS';
+    const priorSize = process.env[sizeEnv];
+    const priorGenerations = process.env[generationsEnv];
+    t.after(() => { setEnv(sizeEnv, priorSize); setEnv(generationsEnv, priorGenerations); });
+    setEnv(sizeEnv, bad);
+    setEnv(generationsEnv, bad);
+    const log = await import(`../src/event-log.js?invalid=${encodeURIComponent(bad)}`);
+    t.after(log.__resetEventLogForTest);
+    const path = await tmpLog();
+    log.setEventLogPath(path, { manageRotation: true });
+    // Within the 20 MB default: an invalid value must not rotate (a zero or negative size would).
+    await writeFile(path, Buffer.alloc(1024 * 1024, 0x61));
+    await log.rotateIfNeeded();
+    assert.equal(existsSync(`${path}.1`), false, 'no rotation at 1 MB');
+    // Above the default size it rotates, and keeps 10 generations (not fewer, not unbounded).
+    await truncate(path, 20 * 1024 * 1024 + 1);
+    for (let i = 1; i <= 10; i++) await writeFile(`${path}.${i}`, `generation ${i}`);
+    await log.rotateIfNeeded();
+    assert.equal((await stat(`${path}.1`)).size, 20 * 1024 * 1024 + 1);
+    assert.equal(await readFile(`${path}.10`, 'utf-8'), 'generation 9', 'ten generations are kept');
+    assert.equal(existsSync(`${path}.11`), false);
+  });
+}
+
 test('disabled path: appendEventLog is a no-op when no path is set', async () => {
   __resetEventLogForTest(); // logPath = null
   assert.doesNotThrow(() => appendEventLog('[Maxpool] nothing should happen'));
