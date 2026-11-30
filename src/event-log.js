@@ -9,11 +9,14 @@ import { appendFile, stat, rename, chmod } from 'node:fs/promises';
 import { isatty } from 'node:tty';
 import { writeSync } from 'node:fs';
 
-const MAX_BYTES = 5 * 1024 * 1024;   // rotate at ~5 MB
-// Keep 5 generations (~30 MB total), not 1. With a single backup the log rotated away the
-// evidence MID-INVESTIGATION on 2026-07-28 — the reported error's own line was already gone
-// before it could be read. Diagnosing a stall needs hours of history, not minutes.
-const MAX_GENERATIONS = Math.max(1, Number(process.env.MAXPOOL_LOG_GENERATIONS) || 5);
+function positiveIntEnv(name, fallback) {
+  const n = Math.floor(Number(process.env[name]));
+  return Number.isSafeInteger(n) ? Math.max(1, n || fallback) : fallback;
+}
+
+// Keep enough history to diagnose a burst without rotating its start away mid-investigation.
+const MAX_BYTES = positiveIntEnv('MAXPOOL_LOG_MAX_BYTES', 20 * 1024 * 1024);
+const MAX_GENERATIONS = positiveIntEnv('MAXPOOL_LOG_GENERATIONS', 10);
 const ROTATE_CHECK_MS = 2000;        // rotation-owner size-check cadence
 // Cap each line below the platform PIPE_BUF (512 B on macOS) so concurrent
 // O_APPEND writes from coexisting processes during a reload stay atomic (never

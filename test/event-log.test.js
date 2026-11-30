@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, truncate, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   setEventLogPath, appendEventLog, flushEventLog, redactSecrets,
-  installConsoleMirror, setConsoleStdoutSuppressed, rotateIfNeeded, __resetEventLogForTest,
+  installConsoleMirror, setConsoleStdoutSuppressed, __resetEventLogForTest,
 } from '../src/event-log.js';
 
 async function tmpLog() {
@@ -101,24 +101,40 @@ test('appendEventLog NEVER throws on an unwritable path, and the queue drains', 
   __resetEventLogForTest();
 });
 
-test('rotation is best-effort and SINGLE-owner: rotateIfNeeded archives to .1 only when over the cap', async () => {
-  const path = await tmpLog();
-  setEventLogPath(path, { manageRotation: true });
-  // Under cap → no rotation.
-  await writeFile(path, 'small\n');
-  await rotateIfNeeded();
-  assert.equal(existsSync(`${path}.1`), false, 'no rotation under the size cap');
-  // Over 5 MB → rotate to .1, live file then restarts on the next append.
-  await writeFile(path, Buffer.alloc(5 * 1024 * 1024 + 1024, 0x61));
-  await rotateIfNeeded();
-  assert.equal(existsSync(`${path}.1`), true, 'archived to .1 when over the cap');
-  const archive = await stat(`${path}.1`);
-  assert.ok(archive.size > 5 * 1024 * 1024, 'the .1 archive holds the full pre-rotation content');
-  appendEventLog('[Maxpool] post-rotation line');
-  await flushEventLog();
-  assert.match(await readFile(path, 'utf-8'), /post-rotation line/, 'live log restarted cleanly after rotation');
-  __resetEventLogForTest();
-});
+const setEnv = (name, value) => {
+  if (value == null) delete process.env[name];
+  else process.env[name] = String(value);
+};
+
+for (const [mode, size, generations] of [['defaults', 20 * 1024 * 1024, 10], ['environment', 64, 3]]) {
+  test(`event log rotation reads ${mode} for size and generations`, async t => {
+    const sizeEnv = 'MAXPOOL_LOG_MAX_BYTES';
+    const generationsEnv = 'MAXPOOL_LOG_GENERATIONS';
+    const priorSize = process.env[sizeEnv];
+    const priorGenerations = process.env[generationsEnv];
+    t.after(() => { setEnv(sizeEnv, priorSize); setEnv(generationsEnv, priorGenerations); });
+    setEnv(sizeEnv, mode === 'environment' ? size : null);
+    setEnv(generationsEnv, mode === 'environment' ? generations : null);
+    // A fresh module models worker startup with these environment settings.
+    const log = await import(`../src/event-log.js?rotation=${mode}`);
+    t.after(log.__resetEventLogForTest);
+    const path = await tmpLog();
+    log.setEventLogPath(path, { manageRotation: true });
+    await writeFile(path, '');
+    await truncate(path, size);
+    await log.rotateIfNeeded();
+    assert.equal(existsSync(`${path}.1`), false, 'does not rotate at the limit');
+    for (let i = 1; i <= generations; i++) await writeFile(`${path}.${i}`, `generation ${i}`);
+    await truncate(path, size + 1);
+    await log.rotateIfNeeded();
+    assert.equal((await stat(`${path}.1`)).size, size + 1, 'archives the whole file once over the limit');
+    assert.equal(await readFile(`${path}.${generations}`, 'utf-8'), `generation ${generations - 1}`);
+    assert.equal(existsSync(`${path}.${generations + 1}`), false);
+    log.appendEventLog('[Maxpool] post-rotation line');
+    await log.flushEventLog();
+    assert.match(await readFile(path, 'utf-8'), /post-rotation line/, 'live log restarts cleanly after rotation');
+  });
+}
 
 test('disabled path: appendEventLog is a no-op when no path is set', async () => {
   __resetEventLogForTest(); // logPath = null
