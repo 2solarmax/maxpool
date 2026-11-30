@@ -101,7 +101,11 @@ test('NEGATIVE CONTROL: a sustained DOWN does not abort a request the cloud is s
   } finally { await r.cleanup(); }
 });
 
-test('a truly dead link is bounded by the REQUEST\'s own deadline, not by the probe: the hop times out on its own and the request moves on', { timeout: 30_000 }, async () => {
+// A non-streaming request with a client deadline is only MOVED to another account while at least
+// NONSTREAM_MIN_MOVE_MS (60 s) of that deadline remain (resendAllowed): a re-send that cannot finish
+// is worse than the honest error. CI 2026-11-30 caught the first version of these tests using a
+// 20 s deadline, so the dead hop (3 s) left 14 s and the request was correctly NOT re-sent.
+async function deadLinkRun(deadlineMs) {
   const keys = ['MAXPOOL_LINK_HOP_CAP_MS', 'MAXPOOL_LINK_RETURN_MARGIN_MS'];
   const saved = keys.map(k => process.env[k]);
   process.env.MAXPOOL_LINK_HOP_CAP_MS = '3000';
@@ -110,32 +114,46 @@ test('a truly dead link is bounded by the REQUEST\'s own deadline, not by the pr
   try {
     let out;
     const t0 = Date.now();
-    let probeMisses = 0;
     const lines = await captureLog(async () => {
       const id = `probe-e2e-dead-${process.pid}-${++convo}`;
       const p = fetch(`http://127.0.0.1:${r.port}/v1/messages`, {
-        method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': id, 'x-maxpool-deadline-ms': '20000' },
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': id, 'x-maxpool-deadline-ms': String(deadlineMs) },
         body: JSON.stringify({ model: 'claude-opus-5-5', stream: false, max_tokens: 10, messages: [{ role: 'user', content: `hi ${id}` }] }),
       });
       await until(() => r.hits.length === 1);
-      for (let i = 0; i < 3; i++) { await r.link.probe(); probeMisses++; }
+      for (let i = 0; i < 3; i++) await r.link.probe();
       assert.equal(r.link.probeDown, true);
       const res = await p;
       out = { status: res.status, text: await res.text() };
     });
-    const ms = Date.now() - t0;
-    assert.equal(out.status, 200, out.text.slice(0, 200));
-    assert.match(out.text, /msg_local|local/, 'served by the local account once the hop timed out');
-    assert.ok(ms >= 2_500, `the probe did NOT cut it early (${ms} ms)`);
-    assert.ok(ms < 12_000, `bounded by the request deadline's hop wait (${ms} ms)`);
-    assert.equal(r.hits.length, 1);
-    assert.ok(attempts(lines).some(l => /\(link_ttfb\)/.test(l) && /moved$/.test(l)), attempts(lines).join('\n'));
-    assert.ok(!lines.some(l => /\(link_down\)/.test(l)));
-    assert.equal(probeMisses, 3);
+    return { out, lines, ms: Date.now() - t0, hits: r.hits.length, localHits: r.localHits() };
   } finally {
     keys.forEach((k, i) => { if (saved[i] == null) delete process.env[k]; else process.env[k] = saved[i]; });
     await r.cleanup();
   }
+}
+
+test('a truly dead link is bounded by the REQUEST\'s own hop wait, not by the probe: the hop times out on its own and, with time left to finish, the request moves to the local route', { timeout: 30_000 }, async () => {
+  // 100 s of patience: after the 3 s dead hop about 94 s remain, above the 60 s move floor.
+  const { out, lines, ms, hits } = await deadLinkRun(100_000);
+  assert.equal(out.status, 200, out.text.slice(0, 200));
+  assert.match(out.text, /msg_local/, 'served by the local account once the hop timed out');
+  assert.ok(ms >= 2_500, `the probe did NOT cut it early (${ms} ms)`);
+  assert.ok(ms < 12_000, `bounded by the hop wait, not the full deadline (${ms} ms)`);
+  assert.equal(hits, 1);
+  assert.ok(attempts(lines).some(l => /\(link_ttfb\)/.test(l) && /moved$/.test(l)), attempts(lines).join('\n'));
+  assert.ok(!lines.some(l => /\(link_down\)/.test(l)));
+});
+
+test('a truly dead link with LESS than the 60 s move floor left: the request is not re-sent, and the honest error comes after the hop\'s own timeout (never earlier, never a probe cut)', { timeout: 30_000 }, async () => {
+  // 20 s of patience: ~14 s remain after the dead hop, below the floor, so nothing is re-sent.
+  const { out, lines, ms, hits, localHits } = await deadLinkRun(20_000);
+  assert.equal(out.status, 502, out.text.slice(0, 200));
+  assert.match(out.text, /unreachable/);
+  assert.ok(ms >= 2_500 && ms < 12_000, `ended by the hop's own timer (${ms} ms)`);
+  assert.equal(hits, 1);
+  assert.equal(localHits, 0, 'not re-sent: it could not finish inside the client\'s patience');
+  assert.ok(!lines.some(l => /\(link_down\)/.test(l)));
 });
 
 test('a cloud reply that already streamed real bytes is NOT cut by the probe', async () => {
