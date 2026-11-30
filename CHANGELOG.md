@@ -5,6 +5,17 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.130] - 2026-11-30
+
+### Changed
+
+- Give the dead-link case enough patience to be moved, and pin the short-deadline case
+
+### Fixed
+
+- Keep 20 MB x 10 of the event log so an incident's start survives
+- A missed tunnel health check no longer aborts requests the cloud is serving
+
 ## [1.24.129] - 2026-11-28
 
 ### Added
