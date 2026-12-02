@@ -2489,7 +2489,11 @@ async function statusCommand() {
       const current = acct.name === data.currentAccount ? ' *' : '';
 
       console.log(`  ${acct.name} (${acct.type})${current}`);
-      console.log(`    Status:   ${acct.enabled === false ? 'disabled' : acct.status}`);
+      // Same word as the dashboards: a throttle on a full week is exhaustion (2026-12-02).
+      const weekFullNow = acct.type !== 'provider' && q.unified7d != null && q.unified7d >= 1
+        && !(q.unified7dReset && Date.now() >= q.unified7dReset);
+      const shownStatus = acct.status === 'throttled' && weekFullNow ? 'exhausted' : acct.status;
+      console.log(`    Status:   ${acct.enabled === false ? 'disabled' : shownStatus}`);
       console.log(`    Load:     current ${acct.load?.current?.inFlight || 0}/${acct.load?.current?.activeWeight || 0} weight, 15m ${formatLoadWindow(acct.load?.last15m)}, 1h ${formatLoadWindow(acct.load?.last1h)}`);
       if (acct.quotaSource === 'cloud-mirror') {
         console.log('    Quota:    from team pool (this local copy is benched)');

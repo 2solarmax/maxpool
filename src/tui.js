@@ -647,7 +647,7 @@ function settingsTags(am, a) {
   // yields a broken account — the 2026-08-10 report that 8 disabled accounts were all
   // sitting on dead credentials.
   if (a?.enabled === false) {
-    if (a.refreshDead) tags.push(yellow('needs login'));
+    if (a.refreshDead) tags.push(red('needs login'));
     else if (a.subscriptionGone) tags.push(red('no sub'));
     return tags;   // disabled: never show card inventory either (owner gate)
   }
@@ -787,7 +787,9 @@ export function weeklyPolicyText(am, account) {
         : u.reason === 'pressure' ? ' ·relief' : ' ·peak-relief';
     }
   }
-  if (state === 'critical' || state === 'exhausted') return state !== rawState ? yellow(text) : red(text);
+  // Exhausted is a wait, not a fault: gray, like the status column (owner 2026-12-02).
+  if (state === 'exhausted') return state !== rawState ? yellow(text) : gray(text);
+  if (state === 'critical') return state !== rawState ? yellow(text) : red(text);
   if (state === 'reserve') return yellow(text);
   return cyan(text);
 }
@@ -3553,6 +3555,14 @@ export class TUI {
     // _clearExpiredQuotas, which MUTATES the quota (nulls an expired window), so calling
     // them here blanked this row's own bars mid-render. (_render already runs the
     // manager's expiry refresh once per frame, before any row is drawn.)
+    // A THROTTLED row whose weekly window is full is exhausted, not resting (owner
+    // 2026-12-02: "throttled 23h" next to "Wk 100% 5d11h"). The cool-down after
+    // Anthropic's weekly refusal is capped at a day, so its countdown named a wait
+    // that ends days before the account can serve again. Same for a full 5h window.
+    if (a.enabled !== false && effectiveStatus === 'throttled') {
+      if (weekFull(this.am, a)) effectiveStatus = 'exhausted';
+      else if (sessionFull(this.am, a)) effectiveStatus = '5h full';
+    }
     if (a.enabled !== false && effectiveStatus === 'active') {
       if (capBenched(this.am, a)) effectiveStatus = 'capped';
       // The weekly wait outlasts the 5h one, so it names the account's state first.
@@ -3567,8 +3577,8 @@ export class TUI {
     else if (a.subscriptionGone) effectiveStatus = a.enabled === false ? 'disabled-nosub' : 'no sub';
     switch (effectiveStatus) {
       case 'active':    status = isCur ? green('active') : 'active'; break;
-      case 'reauth':    status = yellow('reauth'); break;
-      case 'blocked':   status = red('exhausted'); break;
+      case 'reauth':    status = red('reauth'); break;
+      case 'blocked':   status = gray('exhausted'); break;
       case 'probing':   status = green('probing'); break;
       case 'waiting':   status = yellow('waiting'); break;
       case 'paused':    status = yellow('paused'); break;
@@ -3597,7 +3607,7 @@ export class TUI {
         status = yellow(cd ? `throttled ${cd}` : 'throttled');
         break;
       }
-      case 'exhausted': status = red('exhausted'); break;
+      case 'exhausted': status = gray('exhausted'); break;
       case 'capped':    status = yellow('capped'); break;
       case '5h full':   status = yellow('5h full'); break;
       case 'error':     status = red('error'); break;

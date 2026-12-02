@@ -37,7 +37,7 @@ h1{font-size:22px;margin:0;letter-spacing:-.3px}
 .fill{height:100%;background:var(--ok);border-radius:99px}
 .fill.warn{background:var(--warn)}.fill.bad{background:var(--bad)}
 .state{justify-self:start;font-size:12.5px;font-weight:600;padding:3px 10px;border-radius:999px;white-space:nowrap;background:var(--chip)}
-.state.ok{color:var(--ok)}.state.warn{color:var(--warn)}.state.bad{color:#fff;background:var(--bad)}
+.state.ok{color:var(--ok)}.state.warn{color:var(--warn)}.state.wait{color:var(--muted)}.state.bad{color:#fff;background:var(--bad)}
 .acct.dead{border-color:var(--bad)}
 .gate{max-width:420px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px}
 .gate input{width:100%;font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);margin:10px 0}
@@ -105,7 +105,7 @@ h1{font-size:22px;margin:0;letter-spacing:-.3px}
     // Anthropic and GLM accounts; the web screen used a GLM-era phrase here. The pool
     // reads a weekly refusal as full until a reset is spent (weeklyRefused), so a
     // refused account at 99.9% is exhausted here exactly as it is in routing.
-    if ((week != null && week >= 1) || a.weeklyRefused) return ['warn', 'Exhausted this week'];
+    if ((week != null && week >= 1) || a.weeklyRefused) return ['wait', 'Exhausted this week'];
     if (a.status === 'throttled' || a.rateLimitedUntil) return ['warn', 'Resting'];
     return ['ok', 'Ready'];
   }
