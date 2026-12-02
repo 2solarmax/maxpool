@@ -5,6 +5,12 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.131] - 2026-12-02
+
+### Fixed
+
+- A throttle on a full week reads exhausted; exhausted is gray, reauth is red
+
 ## [1.24.130] - 2026-11-30
 
 ### Changed
