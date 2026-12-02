@@ -2489,10 +2489,16 @@ async function statusCommand() {
       const current = acct.name === data.currentAccount ? ' *' : '';
 
       console.log(`  ${acct.name} (${acct.type})${current}`);
-      // Same word as the dashboards: a throttle on a full week is exhaustion (2026-12-02).
-      const weekFullNow = acct.type !== 'provider' && q.unified7d != null && q.unified7d >= 1
-        && !(q.unified7dReset && Date.now() >= q.unified7dReset);
-      const shownStatus = acct.status === 'throttled' && weekFullNow ? 'exhausted' : acct.status;
+      // Use the manager's quota verdict, not the percentage (Anthropic can still
+      // allow requests at 100%). A snapshot can outlive its weekly reset.
+      const weekCurrent = acct.quota && !(q.unified7dReset && Date.now() >= q.unified7dReset);
+      const anthropicOAuth = acct.type === 'oauth' && (acct.provider ?? 'anthropic') === 'anthropic';
+      const weeklyExhausted = weekCurrent && (anthropicOAuth && acct.weekly?.rawState != null
+        ? !acct.refreshDead && acct.weekly.rawState === 'exhausted'
+        // Other accounts and older servers retain their throttle-only display rule.
+        : acct.type !== 'provider' && acct.status === 'throttled' && q.unified7d >= 1);
+      const shownStatus = (acct.status === 'active' || acct.status === 'throttled') && weeklyExhausted
+        ? 'exhausted' : acct.status;
       console.log(`    Status:   ${acct.enabled === false ? 'disabled' : shownStatus}`);
       console.log(`    Load:     current ${acct.load?.current?.inFlight || 0}/${acct.load?.current?.activeWeight || 0} weight, 15m ${formatLoadWindow(acct.load?.last15m)}, 1h ${formatLoadWindow(acct.load?.last1h)}`);
       if (acct.quotaSource === 'cloud-mirror') {
