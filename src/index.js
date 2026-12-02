@@ -2492,11 +2492,11 @@ async function statusCommand() {
       // Use the manager's quota verdict, not the percentage (Anthropic can still
       // allow requests at 100%). A snapshot can outlive its weekly reset.
       const weekCurrent = acct.quota && !(q.unified7dReset && Date.now() >= q.unified7dReset);
-      const weeklyExhausted = acct.type === 'oauth' && (acct.provider ?? 'anthropic') === 'anthropic'
-        && !acct.refreshDead && weekCurrent
-        && (acct.weekly?.rawState === 'exhausted'
-          // Older servers without a verdict keep the existing throttle-only label.
-          || (acct.weekly?.rawState == null && acct.status === 'throttled' && q.unified7d >= 1));
+      const anthropicOAuth = acct.type === 'oauth' && (acct.provider ?? 'anthropic') === 'anthropic';
+      const weeklyExhausted = weekCurrent && (anthropicOAuth && acct.weekly?.rawState != null
+        ? !acct.refreshDead && acct.weekly.rawState === 'exhausted'
+        // Other accounts and older servers retain their throttle-only display rule.
+        : acct.type !== 'provider' && acct.status === 'throttled' && q.unified7d >= 1);
       const shownStatus = (acct.status === 'active' || acct.status === 'throttled') && weeklyExhausted
         ? 'exhausted' : acct.status;
       console.log(`    Status:   ${acct.enabled === false ? 'disabled' : shownStatus}`);

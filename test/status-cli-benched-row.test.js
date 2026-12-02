@@ -64,6 +64,8 @@ test('status labels live weekly exhaustion without hiding other account states',
     ['cloud-throttle-allowed', 'throttled', { status: 'throttled', quota: { unifiedStatus: 'allowed_warning' } }],
     ['cloud-capped', 'active', { capUtilization: 0.8, capMode: 'fixed' }],
     ['cloud-codex', 'active', { provider: 'codex' }],
+    ['cloud-codex-throttle', 'exhausted', { provider: 'codex', status: 'throttled' }],
+    ['apikey-throttle', 'exhausted', { type: 'apikey', status: 'throttled' }],
     ['cloud-legacy-throttle', 'exhausted', { status: 'throttled' }],
   ];
   const am = new AccountManager(fixtures.map(([name, , { provider, capUtilization, capMode }]) => ({
@@ -93,7 +95,7 @@ test('status labels live weekly exhaustion without hiding other account states',
   const port = await listen(proxy);
   t.after(() => close(proxy));
   const out = await runStatus(t, port);
-  const statuses = new Map([...out.matchAll(/^  (\S+) \(oauth\)(?: \*)?\n    Status: +([^\n]+)$/gm)]
+  const statuses = new Map([...out.matchAll(/^  (\S+) \((?:oauth|apikey)\)(?: \*)?\n    Status: +([^\n]+)$/gm)]
     .map(([, name, status]) => [name, status]));
   for (const [name, expected] of fixtures) assert.equal(statuses.get(name), expected, name);
   assert.match(out, /cloud-throttled-room \(oauth\)\n(?:    .*\n)*    Throttled until: /);
