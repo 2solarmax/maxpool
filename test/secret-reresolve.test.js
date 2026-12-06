@@ -61,6 +61,37 @@ test('a failed read keeps the current key', async () => {
   assert.equal(a.credential, 'old');
 });
 
+test('a provider benched for a rejected key returns to service when its key rotates', async () => {
+  // 2026-12-05: 16 of 17 cloud z.ai accounts had their keys replaced. Each old key was
+  // revoked first, so every account hit a 401 and was disabled; the rotation loop then
+  // loaded the new key but left the account disabled, holding a working key, until restart.
+  const a = acct({ credential: 'old', status: 'error', lastError: 'auth_failed', lastStatus: 401, lastErrorAt: 1 });
+  const n = await refreshRotatedProviders([a], async () => ({ S: 'new' }));
+  assert.equal(n, 1);
+  assert.equal(a.credential, 'new');
+  assert.equal(a.status, 'active');
+  assert.equal(a.lastError, null);
+  assert.equal(a.lastErrorAt, null);
+});
+
+test('an unchanged key keeps a provider benched for a rejected key', async () => {
+  const a = acct({ credential: 'bad', status: 'error', lastError: 'auth_failed', lastErrorAt: 1 });
+  assert.equal(await refreshRotatedProviders([a], async () => ({ S: 'bad' })), 0);
+  assert.equal(a.status, 'error');
+  assert.equal(a.lastError, 'auth_failed');
+});
+
+test('a rotation lifts only a key failure, never a link failure, a rate limit or a user disable', async () => {
+  const link = acct({ credential: 'old', status: 'error', lastError: 'ECONNRESET' });
+  const limited = acct({ credential: 'old', status: 'throttled', lastError: 'rate_limited' });
+  const disabled = acct({ credential: 'old', status: 'error', lastError: 'auth_failed', enabled: false });
+  await refreshRotatedProviders([link, limited, disabled], async () => ({ S: 'new' }));
+  assert.equal(link.status, 'error');
+  assert.equal(limited.status, 'throttled');
+  assert.equal(disabled.status, 'active');
+  assert.equal(disabled.enabled, false, 'the user switch is not ours to flip');
+});
+
 test('rotation skips unloaded and non-config providers', async () => {
   const unloaded = acct({ credential: null });
   const header = acct({ credential: 'h', configSourced: false });
