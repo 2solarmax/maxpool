@@ -67,9 +67,20 @@ function streamRequest(port, apiKey, { onFirstChunk, timeoutMs = 60000 }) {
       let buf = ''; const text = []; let first = false;
       res.setEncoding('utf8');
       res.on('data', c => {
+        // Complete SSE events only: a network chunk can end mid-event, and a delta's
+        // digits must never be read from a half-received JSON string.
         buf += c;
-        for (const m of buf.matchAll(/"text_delta","text":"([^"]*)"/g)) for (const part of m[1].split(';')) if (part) text.push(part);
-        if (!first && text.length) { first = true; onFirstChunk?.(); }
+        const events = buf.split('\n\n');
+        buf = events.pop();
+        for (const ev of events) {
+          const line = ev.split('\n').find(l => l.startsWith('data: '));
+          if (!line) continue;
+          let data; try { data = JSON.parse(line.slice(6)); } catch { continue; }
+          if (data?.type === 'content_block_delta' && data.delta?.type === 'text_delta') {
+            text.push(data.delta.text);
+            if (!first) { first = true; onFirstChunk?.(); }
+          }
+        }
       });
       res.on('end', () => resolve({ status: res.statusCode, text: text.join('') }));
       res.on('aborted', () => resolve({ status: res.statusCode, text: text.join(''), aborted: true }));
@@ -129,7 +140,7 @@ test('SIGTERM during a streaming reply: the reply finishes and the pool exits af
 
   const [result, exit] = await Promise.all([reply, pool.exited]);
   assert.notEqual(result.aborted, true, `the streaming reply was cut by the stop (got ${result.text.length} chunks): ${pool.out().slice(-600)}`);
-  assert.deepEqual(result.text, Array.from({ length: 40 }, (_, i) => String(i + 1)), 'the reply arrived whole, every delta in order');
+  assert.deepEqual(result.text, Array.from({ length: 40 }, (_, i) => `${i + 1};`), 'the reply arrived whole, every delta in order');
   assert.equal(exit.code, 0, `the pool should exit cleanly after draining: exit ${exit.code}/${exit.signal}`);
   assert.match(pool.out(), /Stopped accepting new requests; waiting up to 60s for 1 active request\(s\)/, 'the stop names the longer bound and the count it waits on');
   assert.doesNotMatch(pool.out(), /Drain timeout/, 'nothing was force-closed');

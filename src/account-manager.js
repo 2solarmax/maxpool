@@ -8225,7 +8225,7 @@ export class AccountManager {
       // The number the stop log prints ("waiting up to Ns for X active request(s)").
       // A pre-stop check reads THIS: it is the counter a stop actually waits on.
       // Set from index.js on every request start/end; null until the worker wires it.
-      activeRequests: this.activeRequestCount ?? null,
+      activeRequests: this.activeRequestCount ?? 0,
       // Cache-affinity identity health — 'ok' | 'degraded' (+ the measured new-id
       // share). A post-release check asserts 'ok' on live traffic.
       affinityIdentity: {
