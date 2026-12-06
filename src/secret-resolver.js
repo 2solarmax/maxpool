@@ -208,7 +208,15 @@ export function pendingProviders(accounts) {
  * "zcode-api-key", which is the only key z.ai issues reset cards for). Re-reads every
  * loaded provider's secret, bypassing the local cache, and swaps `credential` when the
  * value changed. A failed read keeps the current key. Returns the number swapped.
+ *
+ * A swap also lifts a bench the OLD key caused. Rotating a key usually revokes the old
+ * one first, so the account fails with 401 and is disabled before the new version lands
+ * (2026-12-05: 16 of 17 cloud z.ai accounts sat disabled holding working keys until
+ * restart). Only a key failure is lifted: a link error, a rate limit and the user's
+ * enabled switch are not about the key.
  */
+const KEY_FAILURES = new Set(['auth_failed', 'secret-unresolved']);
+
 export async function refreshRotatedProviders(accounts, resolve = (names) => resolveSecrets(names, { useCache: false })) {
   const loaded = accounts.filter(a => a.configSourced && a.type === 'provider' && a.secretName && a.credential);
   if (!loaded.length) return 0;
@@ -218,6 +226,11 @@ export async function refreshRotatedProviders(accounts, resolve = (names) => res
     const tok = resolved[a.secretName];
     if (!tok || tok === a.credential) continue;
     a.credential = tok;
+    if (a.status === 'error' && KEY_FAILURES.has(a.lastError)) {
+      a.status = 'active';
+      a.lastError = null;
+      a.lastErrorAt = null;
+    }
     swapped++;
   }
   return swapped;
