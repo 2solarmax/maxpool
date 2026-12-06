@@ -25,6 +25,18 @@ suffix and the `maxpool status` window text to the owner's wording "slow connect
 names and log strings keep `link drop`; tests updated to the new wording.
 Branch: fix/cloud-drops-label.
 
+## 2026-12-06 — a rotated key returns a key-rejected account to service (v1.24.133)
+
+Context: rotating a z.ai key usually deletes the old key first. Every pool using it fails
+with 401 and `markAuthFailed` disables the account; the 30-min `refreshRotatedProviders`
+loop then loaded the new key but left `status: 'error'` until restart. On the Mokka cloud
+pool 16 of 17 z.ai accounts sat disabled for a day holding working keys (PR #29).
+Decision: when the rotation loop swaps in a new key it lifts a bench whose `lastError` is
+`auth_failed` or `secret-unresolved`. Link errors, rate limits and the user's `enabled`
+switch are untouched. Same release: nothing else.
+Consequences: key rotations self-heal within 30 min on 1.24.133+. A pool machine also needs
+read access to the secret: if access was removed, a restart leaves that account keyless.
+
 ## Current focus
 
 MaxPool serves Claude Code and native Codex. The account analytics change adds cache measurements by account and provider and an operator-only subscription view.
