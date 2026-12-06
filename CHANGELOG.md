@@ -5,6 +5,16 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.133] - 2026-12-06
+
+### Changed
+
+- A rotated key returns a key-rejected provider to service
+
+### Fixed
+
+- A rotated key returns a key-rejected GLM/Kimi account to service
+
 ## [1.24.132] - 2026-12-02
 
 ### Fixed
