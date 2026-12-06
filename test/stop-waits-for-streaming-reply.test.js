@@ -31,18 +31,22 @@ function getFreePort() {
   });
 }
 
-// A stub Anthropic-style upstream. `chunks` message events, `gapMs` apart, then done.
+// A stub Anthropic-style upstream. A real `message_start` carrying the model first
+// (the pool holds chunks until that event is complete), then `chunks` deltas `gapMs`
+// apart, then `message_delta` + `message_stop`.
 function startStreamingUpstream({ chunks, gapMs }) {
   const seen = [];
   const server = http.createServer((req, res) => {
     seen.push(req.url);
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write(`event: message_start\ndata: {"type":"message_start","message":{"id":"msg_stub","type":"message","role":"assistant","model":"claude-stub","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}\n\n`);
     let i = 0;
     const timer = setInterval(() => {
       i += 1;
-      res.write(`event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${i}"}}\n\n`);
+      res.write(`event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${i};"}}\n\n`);
       if (i >= chunks) {
         clearInterval(timer);
+        res.write('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n');
         res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
         res.end();
       }
@@ -64,7 +68,7 @@ function streamRequest(port, apiKey, { onFirstChunk, timeoutMs = 60000 }) {
       res.setEncoding('utf8');
       res.on('data', c => {
         buf += c;
-        for (const m of buf.matchAll(/"text_delta","text":"([^"]*)"/g)) text.push(m[1]);
+        for (const m of buf.matchAll(/"text_delta","text":"([^"]*)"/g)) for (const part of m[1].split(';')) if (part) text.push(part);
         if (!first && text.length) { first = true; onFirstChunk?.(); }
       });
       res.on('end', () => resolve({ status: res.statusCode, text: text.join('') }));
@@ -125,7 +129,7 @@ test('SIGTERM during a streaming reply: the reply finishes and the pool exits af
 
   const [result, exit] = await Promise.all([reply, pool.exited]);
   assert.notEqual(result.aborted, true, `the streaming reply was cut by the stop (got ${result.text.length} chunks): ${pool.out().slice(-600)}`);
-  assert.equal(result.text, Array.from({ length: 40 }, (_, i) => String(i + 1)).join(''), 'the reply arrived whole');
+  assert.deepEqual(result.text, Array.from({ length: 40 }, (_, i) => String(i + 1)), 'the reply arrived whole, every delta in order');
   assert.equal(exit.code, 0, `the pool should exit cleanly after draining: exit ${exit.code}/${exit.signal}`);
   assert.match(pool.out(), /Stopped accepting new requests; waiting up to 60s for 1 active request\(s\)/, 'the stop names the longer bound and the count it waits on');
   assert.doesNotMatch(pool.out(), /Drain timeout/, 'nothing was force-closed');
