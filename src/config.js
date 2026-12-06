@@ -152,8 +152,11 @@ export function createDefaultConfig() {
     // in-flight requests up to drainTimeoutMs to finish, then force-exit.
     // A second signal forces an immediate exit. Kept short so quit works
     // under a continuous request flood instead of hanging.
+    // `streamDrainTimeoutMs` is the bound used instead while a request is still
+    // streaming: a pool that serves other people waits an open reply out.
     shutdown: {
       drainTimeoutMs: 15_000,
+      streamDrainTimeoutMs: 10 * 60_000,
     },
     // When every account is rate-limited, hold the request and retry until one
     // frees up, instead of erroring and killing the session. Only error if

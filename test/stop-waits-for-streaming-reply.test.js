@@ -148,6 +148,27 @@ test('a stream longer than the bound is still cut, and the stop says so', { time
   assert.ok(result.aborted === true || result.text.length < 60, 'the over-long stream really was cut');
 });
 
+test('status reports the counter a stop waits on, and it follows a streaming reply', { timeout: 60_000 }, async t => {
+  const upstream = await startStreamingUpstream({ chunks: 30, gapMs: 100 });
+  t.after(() => new Promise(r => upstream.server.close(r)));
+  const pool = await bootPool(t, { upstreamPort: upstream.port, shutdown: { drainTimeoutMs: 1000, streamDrainTimeoutMs: 60_000 } });
+  const status = async () => {
+    const body = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: pool.port, path: '/maxpool/status', headers: { 'x-api-key': pool.apiKey } }, res => {
+        let b = ''; res.setEncoding('utf8'); res.on('data', c => b += c); res.on('end', () => resolve(b));
+      }).on('error', reject);
+    });
+    return JSON.parse(body);
+  };
+  assert.equal((await status()).activeRequests, 0, 'idle: the stop log\'s counter is exposed');
+  let gotFirst = false;
+  const reply = streamRequest(pool.port, pool.apiKey, { onFirstChunk: () => { gotFirst = true; } });
+  await waitFor(() => gotFirst, 20000);
+  assert.equal((await status()).activeRequests, 1, 'while a reply streams, status says one request is active');
+  await reply;
+  await waitFor(async () => (await status()).activeRequests === 0, 5000);
+});
+
 test('an idle pool still stops at the short drain, not the long one', { timeout: 60_000 }, async t => {
   const upstream = await startStreamingUpstream({ chunks: 1, gapMs: 10 });
   t.after(() => new Promise(r => upstream.server.close(r)));

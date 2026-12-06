@@ -8222,6 +8222,10 @@ export class AccountManager {
       // verifies the wrong thing (measured 2026-08-23: reported 1.8.7 while executing
       // 1.8.6). This field is the one to assert on.
       runningVersion: this.runningVersion || null,
+      // The number the stop log prints ("waiting up to Ns for X active request(s)").
+      // A pre-stop check reads THIS: it is the counter a stop actually waits on.
+      // Set from index.js on every request start/end; null until the worker wires it.
+      activeRequests: this.activeRequestCount ?? null,
       // Cache-affinity identity health — 'ok' | 'degraded' (+ the measured new-id
       // share). A post-release check asserts 'ok' on live traffic.
       affinityIdentity: {
