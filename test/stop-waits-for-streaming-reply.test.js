@@ -82,8 +82,8 @@ function streamRequest(port, apiKey, { onFirstChunk, timeoutMs = 60000 }) {
           }
         }
       });
-      res.on('end', () => resolve({ status: res.statusCode, text: text.join('') }));
-      res.on('aborted', () => resolve({ status: res.statusCode, text: text.join(''), aborted: true }));
+      res.on('end', () => resolve({ status: res.statusCode, text, raw: text.join('') }));
+      res.on('aborted', () => resolve({ status: res.statusCode, text, raw: text.join(''), aborted: true }));
     });
     req.end(JSON.stringify({ model: 'claude-stub', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] }));
   });
@@ -139,8 +139,9 @@ test('SIGTERM during a streaming reply: the reply finishes and the pool exits af
   pool.child.kill('SIGTERM');
 
   const [result, exit] = await Promise.all([reply, pool.exited]);
-  assert.notEqual(result.aborted, true, `the streaming reply was cut by the stop (got ${result.text.length} chunks): ${pool.out().slice(-600)}`);
+  assert.notEqual(result.aborted, true, `the streaming reply was cut by the stop (got ${result.text.length} deltas): ${pool.out().slice(-600)}`);
   assert.deepEqual(result.text, Array.from({ length: 40 }, (_, i) => `${i + 1};`), 'the reply arrived whole, every delta in order');
+  assert.equal(result.status, 200);
   assert.equal(exit.code, 0, `the pool should exit cleanly after draining: exit ${exit.code}/${exit.signal}`);
   assert.match(pool.out(), /Stopped accepting new requests; waiting up to 60s for 1 active request\(s\)/, 'the stop names the longer bound and the count it waits on');
   assert.doesNotMatch(pool.out(), /Drain timeout/, 'nothing was force-closed');
