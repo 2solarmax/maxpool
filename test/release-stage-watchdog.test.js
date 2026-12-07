@@ -204,3 +204,26 @@ test('release.sh wraps every real stage (version bump, push) in run_stage', () =
   // a regression back to trusting this Mac's working copy.
   assert.doesNotMatch(src, /run_stage "Running tests/, 'no local test stage');
 });
+
+// ── the push stage's own ceiling (2026-12-07) ───────────────────────────────────────────
+// v1.24.135's release: the guards passed with their timeouts raised, then the push stage was
+// killed at the same 120s as the local version bump — AFTER the bump and tag existed locally.
+// A slow GitHub push is the one stage that leaves a half-finished release when cut off, so it
+// gets its own longer ceiling, overridable like the other network waits.
+test('the push stage uses its own RELEASE_PUSH_TIMEOUT ceiling, not the literal 120 (source pin)', () => {
+  assert.match(src, /run_stage "Push to \$REMOTE\/\$BRANCH" "\$\{RELEASE_PUSH_TIMEOUT:-600\}" git push --atomic/);
+  assert.doesNotMatch(src, /run_stage "Push to [^"]*" 120 /, 'push no longer shares the version bump ceiling');
+});
+
+test('a push that outlives 120s is NOT killed at 120s', () => {
+  // Exercise the push stage's own run_stage line: same ceiling argument release.sh passes.
+  const m = /run_stage "Push to \$REMOTE\/\$BRANCH" "([^"]+)" git push/.exec(src);
+  assert.ok(m, 'push stage line found');
+  const expr = m[1];
+  const r = harness(`REMOTE=o\nBRANCH=r\nrun_stage "Push to $REMOTE/$BRANCH" "${expr}" true`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /==> Push to o\/r \(ceiling 600s\)/, `ceiling is 600s by default, got: ${r.stderr}`);
+  const o = harness(`REMOTE=o\nBRANCH=r\nRELEASE_PUSH_TIMEOUT=1500\nrun_stage "Push to $REMOTE/$BRANCH" "${expr}" true`);
+  assert.equal(o.status, 0, o.stderr);
+  assert.match(o.stderr, /ceiling 1500s/, 'RELEASE_PUSH_TIMEOUT overrides it');
+});
