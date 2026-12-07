@@ -30,7 +30,9 @@
 # Override the git remote with RELEASE_REMOTE. The base branch is NOT overridable: it is
 # always `main` (the checked-out branch must BE main, and the CI proof must be the run on
 # main) — an env override would let a side branch at main's tip pass both guards.
-# RELEASE_WATCH_TIMEOUT (default 1800s) bounds the post-push wait for the Publish workflow.
+# RELEASE_WATCH_TIMEOUT (default 1800s) bounds the post-push wait for the Publish workflow;
+# RELEASE_PUSH_TIMEOUT (default 600s) bounds the push itself (its ceiling was 120s, the same
+# as the local version bump, until a slow-network push was killed mid-release — 2026-12-07).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/release-guards.sh"
 # The version is read from ./package.json after the bump; run from the repo root so a
@@ -150,7 +152,10 @@ echo "    v$NEW_VERSION"
 echo "==> Pushing to $REMOTE/$BRANCH (with tag) — the tag triggers the Publish Action"
 RELEASE_STAGE_RECOVERY_FN=recovery_push
 # Push the branch by its full ref so a tag also named "main" cannot make the source ambiguous.
-run_stage "Push to $REMOTE/$BRANCH" 120 git push --atomic "$REMOTE" "refs/heads/$BRANCH" --follow-tags
+# Own ceiling (RELEASE_PUSH_TIMEOUT, default 600s): a push is the one stage that leaves a
+# half-finished release when cut off — the bump and tag already exist locally. 120s killed it
+# on a slow network (v1.24.135, 2026-12-07), after the guards' own timeouts had been raised.
+run_stage "Push to $REMOTE/$BRANCH" "${RELEASE_PUSH_TIMEOUT:-600}" git push --atomic "$REMOTE" "refs/heads/$BRANCH" --follow-tags
 RELEASE_STAGE_RECOVERY_FN=
 
 echo "==> npm publish runs on GitHub Actions (Trusted Publishing, OIDC — no token)."
