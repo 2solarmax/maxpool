@@ -182,6 +182,29 @@ test('#6: provider rejects the request shape ([1210]) → retried on Claude → 
   assert.match(a[0], /\(provider_shape_rejected\) on "zai-1" — provider will not take this body; retrying on Claude → moved$/);
 });
 
+// 2026-12-07: z.ai moved its generic shape rejection from inner code 1210 to 400. The
+// classifier pin (provider-param-rejection.test.js) proves the text matches; this proves the
+// whole recovery runs on it through the real server: the exact envelope from production
+// (request id kept, no content) reaches Claude and the client gets the 200.
+const ZAI_400_GENERIC = { type: 'error', error: { type: 'invalid_request_error', code: '400',
+  message: '[400][Invalid API parameter, please check the documentation.][202612071504242c98ee07c40a4b29]' } };
+
+test('#6: provider rejects the request shape (z.ai [400] generic envelope) → retried on Claude → moved', async () => {
+  const { lines, status, text } = await providerRig(ZAI_400_GENERIC)();
+  assert.equal(status, 200, lines.join('\n'));
+  assert.equal(JSON.parse(text).id, 'msg_ok', 'the client gets Claude\'s reply, not the provider error');
+  const a = attempts(lines);
+  assert.equal(a.length, 1, a.join('\n'));
+  assert.match(a[0], /\(provider_shape_rejected\) on "zai-1" — provider will not take this body; retrying on Claude → moved$/);
+});
+
+test('#6: any other z.ai [400] wording is NOT treated as a shape rejection (control)', async () => {
+  const { lines, status } = await providerRig({ type: 'error', error: { type: 'invalid_request_error', code: '400',
+    message: '[400][The max_tokens parameter is illegal]' } })();
+  assert.equal(status, 400, lines.join('\n'));
+  assert.ok(!lines.some(l => l.includes('provider_shape_rejected')), lines.join('\n'));
+});
+
 test('#6: thinking-signature fail-safe → back to the issuer → moved', async () => {
   const am = oauth(2, { routingMode: 'balance' });
   const acquire = am.acquireAccount.bind(am);
