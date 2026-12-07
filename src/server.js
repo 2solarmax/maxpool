@@ -3770,7 +3770,11 @@ let _provider4xxCaptured = 0;
 
 function isProviderParamRejection(errorBody) {
   if (!errorBody) return false;
-  return /\[1210\]|"code"\s*:\s*"?1210"?/.test(errorBody);
+  // From 2026-12-04 z.ai sends the same generic message under code 400
+  // (`[400][Invalid API parameter, …]`); every GLM rejection logged 2026-12-04..07 used it.
+  // A bare 400 is far too common to match, so that variant is matched only with the exact
+  // generic wording that follows the code in z.ai's bracketed envelope.
+  return /\[1210\]|"code"\s*:\s*"?1210"?|\[400\]\[Invalid API parameter, please check the documentation\.\]/.test(errorBody);
 }
 
 function isContextLengthError(errorBody) {
