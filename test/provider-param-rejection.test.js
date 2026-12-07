@@ -53,3 +53,25 @@ test('the shape log records the fields a 1210 could be about, and no content', (
   assert.match(out, /model=glm-5\.3/);
   assert.match(out, /tools=1/);
 });
+
+// ── z.ai's current envelope (seen from 2026-12-04) ────────────────────────────
+//
+// Every GLM rejection in the cloud pool's logs from 2026-12-04 to 2026-12-07 (19 of them,
+// ten accounts, glm-5.4) arrived as `[400][Invalid API parameter, …]` — the same generic
+// message, with the inner code now 400 instead of 1210. None used 1210, so the recovery
+// above never ran and each one reached a live session as a bare API error.
+const GENERIC_400 = '{"type":"error","error":{"type":"invalid_request_error","code":"400","message":"[400][Invalid API parameter, please check the documentation.][202612071504242c98ee07c40a4b29]"}}';
+
+test('matches the generic invalid-parameter envelope when z.ai labels it 400', () => {
+  assert.equal(isProviderParamRejection(GENERIC_400), true);
+  assert.equal(isProviderParamRejection('[400][Invalid API parameter, please check the documentation.][20261207150505bfe4453f41ae467e]'), true);
+});
+
+test('a 400 code alone, or another 400 message, is not the generic envelope', () => {
+  // Only the exact generic wording means "this provider will not take a body Anthropic
+  // accepts". A 400 that says anything else keeps its own message.
+  assert.equal(isProviderParamRejection('{"error":{"code":"400","message":"[400][The max_tokens parameter is illegal]"}}'), false);
+  assert.equal(isProviderParamRejection('{"error":{"code":400,"message":"Bad request"}}'), false);
+  assert.equal(isProviderParamRejection('HTTP 400 Invalid API parameter'), false);
+  assert.equal(isProviderParamRejection('[4000][Invalid API parameter, please check the documentation.]'), false);
+});
