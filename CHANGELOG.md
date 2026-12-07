@@ -5,6 +5,17 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.135] - 2026-12-07
+
+### Changed
+
+- Z.ai's [400] invalid-parameter envelope must reach the provider-shape recovery
+- Capacity V1/M4 give the reading and the accrual one timestamp
+
+### Fixed
+
+- GLM's [400] invalid-parameter rejection gets the same recovery as [1210]
+
 ## [1.24.134] - 2026-12-06
 
 ### Changed
