@@ -812,8 +812,11 @@ test('M4: a measured cycle still beats the estimate — the estimate never overw
   am.accounts[0].quota.unified5hReset = bm;
   am.refreshExpiredQuotas();                            // closes the real cycle
   am.accounts[0].quota.unified5h = 0.5;
-  am.capacity.noteUtilizationObserved();
-  am.accrueCapacity(0, { input: 100_000, output: 0 });
+  // Same timestamp for both, so the reading is fresh on every run (see V1) and the
+  // "no estimate" assertion below is tested against a live estimate, not a stale one.
+  const at = Date.now();
+  am.capacity.noteUtilizationObserved(at);
+  am.accrueCapacity(0, { input: 100_000, output: 0 }, at);
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(140).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
@@ -930,8 +933,12 @@ test('V1: every row with an open window shows the LIVE now-tag that tracks accru
   // refreshExpiredQuotas nulls the reading at rollover; the next real response header
   // re-supplies it — mirror that before the accrual.
   am.accounts[0].quota.unified5h = 0.9;
-  am.capacity.noteUtilizationObserved();
-  am.accrueCapacity(0, { input: 15_000, output: 0 });      // open window ticking
+  // One timestamp for both: the reading counts as fresh only if it arrived no earlier
+  // than the window it describes opened, and two separate clock reads straddled a
+  // millisecond often enough to fail CI (2026-12-07, run 47823572973).
+  const at = Date.now();
+  am.capacity.noteUtilizationObserved(at);
+  am.accrueCapacity(0, { input: 15_000, output: 0 }, at);  // open window ticking
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
