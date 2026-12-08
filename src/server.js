@@ -23,12 +23,14 @@ const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
 
 // Link upload compression. A pool that can read a gzip request body says so on every
-// reply with this header; a Mac compresses its link uploads only toward a pool whose
-// latest reply carried it, so an older cloud never receives a body it cannot read.
+// reply with this header, `gzip; hop=<the hop count it received>`. A Mac compresses its
+// link uploads only toward a pool whose latest reply carried it with the hop the Mac sent,
+// so a header relayed from a pool further down the chain never counts. A gzip upload that
+// is refused by a pool that no longer says so (a rollback) is sent again uncompressed.
 export const LINK_GZIP_HEADER = 'x-maxpool-accept-encoding';
 // Decompressed request bodies above this are refused (a small gzip can expand without
-// bound). Real requests are a few MB; 256 MiB is far above any of them.
-const MAX_DECODED_BODY_BYTES = 256 * 1024 * 1024;
+// bound). Anthropic's request limit is 32 MB; real requests are a few MB.
+const MAX_DECODED_BODY_BYTES = 64 * 1024 * 1024;
 // Below this a body is sent as is: compressing a small request saves almost nothing.
 const LINK_GZIP_MIN_BYTES = 16 * 1024;
 
@@ -54,9 +56,11 @@ async function decodeRequestBody(req, raw) {
 const linkGzipCapable = new Map();
 /** Records what a linked pool's reply said about reading gzip request bodies. A reply
  *  without the header (an older pool, or a rollback) switches compression off again. */
-function noteLinkGzipCapability(linkBase, headers) {
-  const v = String(headers?.get?.(LINK_GZIP_HEADER) || '').toLowerCase();
-  linkGzipCapable.set(linkBase, v.split(',').map(x => x.trim()).includes('gzip'));
+function noteLinkGzipCapability(linkBase, headers, sentHop) {
+  const parts = String(headers?.get?.(LINK_GZIP_HEADER) || '').toLowerCase().split(';').map(x => x.trim());
+  const capable = parts[0] === 'gzip' && parts.includes(`hop=${String(sentHop ?? '').trim()}`);
+  linkGzipCapable.set(linkBase, capable);
+  return capable;
 }
 
 /** The body to send over a link hop: gzip when the pool on the other end has said it
@@ -934,7 +938,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           sendErrorResponse(res, requestInfo, 400, { type: 'error', error: { type: 'invalid_request_error', message: err.message } });
           return;
         }
-        if (!res.headersSent) res.setHeader(LINK_GZIP_HEADER, 'gzip');
+        if (!res.headersSent) res.setHeader(LINK_GZIP_HEADER, `gzip; hop=${String(headerValue(req.headers, HOP_HEADER) || '0').trim()}`);
         const retryConfig = { ...DEFAULT_RETRY, ...(config.retry || {}) };
         const queueConfig = { ...DEFAULT_QUEUE, ...(config.queue || {}) };
         const canRetryBufferedBody = body.length <= retryConfig.maxRetryBufferBytes;
@@ -1610,8 +1614,16 @@ async function forwardRequest(
         const upload = hasBody ? await linkUploadBody(body, linkBase, requestInfo) : { body: undefined, gzip: false };
         const sendHeaders = upload.gzip ? { ...linkHeaders, 'content-encoding': 'gzip' } : linkHeaders;
         upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal });
+        const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
+        // Rollback window: a compressed upload refused by a pool that no longer says it reads
+        // gzip is sent once more, uncompressed, before anything reaches the client.
+        if (upload.gzip && !capable && upRes.status >= 400) {
+          try { await upRes.arrayBuffer(); } catch { /* the refusal body is not needed */ }
+          logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
+          upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
+          noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
+        }
       } finally { clearTimeout(linkTtfb); if (linkGraceTimer) clearTimeout(linkGraceTimer); }
-      noteLinkGzipCapability(linkBase, upRes.headers);
       if (upRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       linkStatus = upRes.status;
       ctx.status = upRes.status;
@@ -1754,7 +1766,8 @@ async function forwardRequest(
         return;
       }
       const outHeaders = {};
-      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding') outHeaders[k] = v; });
+      // LINK_GZIP_HEADER is this pool's own (set at intake); a linked pool's must not override it.
+      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER) outHeaders[k] = v; });
       // Headers committed exactly as before (review r4: the batch-7 deferral is REVERTED
       // — it let a stale grace timer commit keep-alive mid-failover, ERR_HTTP_HEADERS_SENT
       // on the next hop, and leaked pings into the real stream). Consequence, accepted:
@@ -4600,6 +4613,7 @@ function sendErrorBody(res, requestInfo, status, body, headers) {
   for (const [key, value] of headers.entries()) {
     if (key === 'transfer-encoding' || key === 'connection') continue;
     if (key === 'content-encoding' || key === 'content-length') continue;
+    if (key === LINK_GZIP_HEADER) continue;   // this pool's own, set at intake
     responseHeaders[key] = value;
   }
   responseHeaders['content-type'] ||= 'application/json';

@@ -3,14 +3,20 @@
 // requests gave up after 120 s ("slow connection to cloud"). The cloud now reads gzip
 // request bodies and says so on every reply; the Mac compresses only toward a pool whose
 // latest reply said it can read them.
-import { test } from 'node:test';
+import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer, LINK_GZIP_HEADER } from '../src/server.js';
+import { createProxyServer, LINK_GZIP_HEADER, __serverTest } from '../src/server.js';
 import { PoolLink } from '../src/pool-link.js';
 import { listen, close, remotePool, bootLink, bigBody, postTurn } from './link-fixture.js';
+
+// The capability map is module-level: clear it so one test's pool cannot speak for another's.
+beforeEach(() => __serverTest.linkGzipCapable.clear());
+
+// What a pool on the first hop from a Mac says (the Mac sends hop 1).
+const SAYS_GZIP = { [LINK_GZIP_HEADER]: 'gzip; hop=1' };
 
 const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `U-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 const SSE_OK = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_ok"}}\n\n'
@@ -47,7 +53,7 @@ test('the cloud decodes a gzip body, forwards the plain request, and says it rea
     });
     await r.text();
     assert.equal(r.status, 200);
-    assert.equal(r.headers.get(LINK_GZIP_HEADER), 'gzip');
+    assert.equal(r.headers.get(LINK_GZIP_HEADER), 'gzip; hop=0', 'a direct client sent no hop count');
     assert.equal(cloud.seen.length, 1);
     assert.equal(cloud.seen[0].headers['content-encoding'], undefined, 'never forwards the encoding header upstream');
     assert.deepEqual(JSON.parse(cloud.seen[0].body).messages, JSON.parse(plain).messages);
@@ -98,7 +104,7 @@ test('Mac → real cloud: the first upload is plain, later ones are gzip, the mo
 
 test('Mac → an older cloud that never says it reads gzip: uploads stay plain', async () => {
   const encodings = [];
-  const remote = remotePool((pin, n, req) => { encodings.push(req.headers['content-encoding'] || null); return 'sse'; });
+  const remote = remotePool((_pin, _n, req) => { encodings.push(req.headers['content-encoding'] || null); return 'sse'; });
   const { port, cleanup } = await bootLink(remote);
   try {
     const plain = bigBody(300_000, true);
@@ -107,30 +113,50 @@ test('Mac → an older cloud that never says it reads gzip: uploads stay plain',
   } finally { await cleanup(); }
 });
 
-test('Mac → a cloud that stops saying it reads gzip (rollback): the next upload is plain again', async () => {
+test('Mac → a cloud rolled back to a version that cannot read gzip: the refused upload is resent plain', async () => {
   const encodings = [];
-  let advertise = true;
-  const remote = remotePool((pin, n, req) => {
-    encodings.push(req.headers['content-encoding'] || null);
-    return { status: 200, headers: advertise ? { [LINK_GZIP_HEADER]: 'gzip' } : {}, body: { id: 'msg_ok' } };
+  let rolledBack = false;
+  const remote = remotePool((_pin, _n, req) => {
+    const enc = req.headers['content-encoding'] || null;
+    encodings.push(enc);
+    // An old pool cannot read a gzip body: it fails the request, and says nothing about gzip.
+    if (rolledBack) return enc ? { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: 'bad body' } } } : { status: 200, body: { id: 'msg_ok' } };
+    return { status: 200, headers: SAYS_GZIP, body: { id: 'msg_ok' } };
   });
   const { port, cleanup } = await bootLink(remote);
   try {
     const plain = bigBody(300_000, false);
     assert.equal((await postTurn(port, plain, { session: 's-rb' })).status, 200);
     assert.equal((await postTurn(port, plain, { session: 's-rb' })).status, 200);
-    advertise = false;
+    rolledBack = true;
+    const r3 = await postTurn(port, plain, { session: 's-rb' });
+    assert.equal(r3.status, 200, `the turn sent during the rollback still succeeds: ${r3.text.slice(0, 200)}`);
     assert.equal((await postTurn(port, plain, { session: 's-rb' })).status, 200);
-    assert.equal((await postTurn(port, plain, { session: 's-rb' })).status, 200);
-    assert.deepEqual(encodings, [null, 'gzip', 'gzip', null]);
+    assert.deepEqual(encodings, [null, 'gzip', 'gzip', null, null], 'one refused gzip upload, resent plain, then plain');
+  } finally { await cleanup(); }
+});
+
+test('a gzip signal relayed from a pool further down the chain is ignored', async () => {
+  const encodings = [];
+  // The reply carries a capability header for hop 2: it came from a pool behind the one
+  // the Mac talks to, so it says nothing about whether THIS pool reads gzip.
+  const remote = remotePool((_pin, _n, req) => {
+    encodings.push(req.headers['content-encoding'] || null);
+    return { status: 200, headers: { [LINK_GZIP_HEADER]: 'gzip; hop=2' }, body: { id: 'msg_ok' } };
+  });
+  const { port, cleanup } = await bootLink(remote);
+  try {
+    const plain = bigBody(300_000, false);
+    for (let i = 0; i < 3; i++) assert.equal((await postTurn(port, plain, { session: 's-relay' })).status, 200);
+    assert.deepEqual(encodings, [null, null, null]);
   } finally { await cleanup(); }
 });
 
 test('small requests are never compressed', async () => {
   const encodings = [];
-  const remote = remotePool((pin, n, req) => {
+  const remote = remotePool((_pin, _n, req) => {
     encodings.push(req.headers['content-encoding'] || null);
-    return { status: 200, headers: { [LINK_GZIP_HEADER]: 'gzip' }, body: { id: 'msg_ok' } };
+    return { status: 200, headers: SAYS_GZIP, body: { id: 'msg_ok' } };
   });
   const { port, cleanup } = await bootLink(remote);
   try {
@@ -138,4 +164,38 @@ test('small requests are never compressed', async () => {
     for (let i = 0; i < 3; i++) assert.equal((await postTurn(port, small, { session: 's-small' })).status, 200);
     assert.deepEqual(encodings, [null, null, null]);
   } finally { await cleanup(); }
+});
+
+test('the 16 KB threshold: below it plain, at it compressed', async () => {
+  const base = 'http://capable.test';
+  __serverTest.linkGzipCapable.set(base, true);
+  const below = Buffer.alloc(16 * 1024 - 1, 'a');
+  const at = Buffer.alloc(16 * 1024, 'a');
+  assert.equal((await __serverTest.linkUploadBody(below, base, {})).gzip, false);
+  assert.equal((await __serverTest.linkUploadBody(at, base, {})).gzip, true);
+});
+
+test('a re-forward with a rewritten body never sends the compressed form of the old body', async () => {
+  const base = 'http://capable.test';
+  __serverTest.linkGzipCapable.set(base, true);
+  const first = Buffer.from(bigBody(50_000, false));
+  const repaired = Buffer.from(bigBody(60_000, false));
+  const info = {};
+  const a = await __serverTest.linkUploadBody(first, base, info);
+  // Repair paths re-forward with a COPY of requestInfo, so the cache travels with it.
+  const b = await __serverTest.linkUploadBody(repaired, base, { ...info });
+  assert.equal(gunzipSync(a.body).toString(), first.toString());
+  assert.equal(gunzipSync(b.body).toString(), repaired.toString());
+});
+
+test('a body that would decompress past the cap is refused', async () => {
+  const bomb = gzipSync(Buffer.alloc(65 * 1024 * 1024, 0));
+  const req = { headers: { 'content-encoding': 'gzip' } };
+  await assert.rejects(__serverTest.decodeRequestBody(req, bomb), err => err.statusCode === 400 && /could not be decompressed/.test(err.message));
+  const ok = gzipSync(Buffer.alloc(1024 * 1024, 0));
+  const req2 = { headers: { 'content-encoding': 'gzip', 'content-length': String(ok.length) } };
+  const out = await __serverTest.decodeRequestBody(req2, ok);
+  assert.equal(out.length, 1024 * 1024);
+  assert.equal(req2.headers['content-encoding'], undefined);
+  assert.equal(req2.headers['content-length'], undefined);
 });
