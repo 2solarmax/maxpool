@@ -17,9 +17,61 @@ import { ProviderThinkingScrubber, scrubProviderResponseBody, scrubEnabledFor, f
 import { writeFile, mkdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { gzip } from 'node:zlib';
+import { gzip, gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
 const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
+
+// Link upload compression. A pool that can read a gzip request body says so on every
+// reply with this header; a Mac compresses its link uploads only toward a pool whose
+// latest reply carried it, so an older cloud never receives a body it cannot read.
+export const LINK_GZIP_HEADER = 'x-maxpool-accept-encoding';
+// Decompressed request bodies above this are refused (a small gzip can expand without
+// bound). Real requests are a few MB; 256 MiB is far above any of them.
+const MAX_DECODED_BODY_BYTES = 256 * 1024 * 1024;
+// Below this a body is sent as is: compressing a small request saves almost nothing.
+const LINK_GZIP_MIN_BYTES = 16 * 1024;
+
+/** The request body as the client wrote it: gunzips a `content-encoding: gzip` body and
+ *  drops that header and content-length, so later steps forward plain bytes. Any other
+ *  encoding is left untouched. Throws a 400-class error on a body that will not decode. */
+async function decodeRequestBody(req, raw) {
+  const enc = String(req.headers['content-encoding'] || '').trim().toLowerCase();
+  if (enc !== 'gzip') return raw;
+  let out;
+  try {
+    out = await gunzipAsync(raw, { maxOutputLength: MAX_DECODED_BODY_BYTES });
+  } catch (err) {
+    throw Object.assign(new Error(`request body could not be decompressed: ${err.code || err.message}`), { statusCode: 400 });
+  }
+  delete req.headers['content-encoding'];
+  delete req.headers['content-length'];
+  return out;
+}
+
+// Which linked pools (by base URL) said on their latest reply that they read gzip bodies.
+// In memory only: after a restart the first reply from each pool sets it again.
+const linkGzipCapable = new Map();
+/** Records what a linked pool's reply said about reading gzip request bodies. A reply
+ *  without the header (an older pool, or a rollback) switches compression off again. */
+function noteLinkGzipCapability(linkBase, headers) {
+  const v = String(headers?.get?.(LINK_GZIP_HEADER) || '').toLowerCase();
+  linkGzipCapable.set(linkBase, v.split(',').map(x => x.trim()).includes('gzip'));
+}
+
+/** The body to send over a link hop: gzip when the pool on the other end has said it
+ *  reads it and the body is big enough to matter. Cached on requestInfo so a failover
+ *  to another hop does not compress twice. */
+async function linkUploadBody(body, linkBase, requestInfo) {
+  if (!linkGzipCapable.get(linkBase) || !body || body.length < LINK_GZIP_MIN_BYTES) return { body, gzip: false };
+  // Keyed by the exact body buffer: a repair path re-forwards a REWRITTEN body with a
+  // copy of requestInfo, and must never send the compressed form of the old one.
+  const cached = requestInfo._linkGzip;
+  if (cached && cached.src === body) return { body: cached.gz, gzip: true };
+  const gz = await gzipAsync(body, { level: 6 });
+  requestInfo._linkGzip = { src: body, gz };
+  return { body: gz, gzip: true };
+}
 import { modelFamily, organizationUnknownMatch, sameAccountIdentity, sameUser } from './oauth.js';
 import { resolveStickyBusyBudget } from './account-manager.js';
 
@@ -869,7 +921,20 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         for await (const chunk of req) {
           bodyChunks.push(chunk);
         }
-        const body = Buffer.concat(bodyChunks);
+        // A Mac sends the cloud its request gzip-compressed once this pool has said it
+        // reads that (LINK_GZIP_HEADER on any earlier reply): the whole conversation is
+        // re-sent every turn, and uncompressed it filled home upload links (2026-12-08).
+        // Decompressed here, before anything reads the body or the headers, so every
+        // later step sees the plain request a client sent.
+        let body;
+        try {
+          body = await decodeRequestBody(req, Buffer.concat(bodyChunks));
+        } catch (err) {
+          ctx.status = 400;
+          sendErrorResponse(res, requestInfo, 400, { type: 'error', error: { type: 'invalid_request_error', message: err.message } });
+          return;
+        }
+        if (!res.headersSent) res.setHeader(LINK_GZIP_HEADER, 'gzip');
         const retryConfig = { ...DEFAULT_RETRY, ...(config.retry || {}) };
         const queueConfig = { ...DEFAULT_QUEUE, ...(config.queue || {}) };
         const canRetryBufferedBody = body.length <= retryConfig.maxRetryBufferBytes;
@@ -1541,8 +1606,12 @@ async function forwardRequest(
       res.once('close', onLinkClose);
       let upRes;
       try {
-        upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body: ['GET', 'HEAD'].includes(req.method) ? undefined : body, duplex: 'half', signal: linkCtl.signal });
+        const hasBody = !['GET', 'HEAD'].includes(req.method);
+        const upload = hasBody ? await linkUploadBody(body, linkBase, requestInfo) : { body: undefined, gzip: false };
+        const sendHeaders = upload.gzip ? { ...linkHeaders, 'content-encoding': 'gzip' } : linkHeaders;
+        upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal });
       } finally { clearTimeout(linkTtfb); if (linkGraceTimer) clearTimeout(linkGraceTimer); }
+      noteLinkGzipCapability(linkBase, upRes.headers);
       if (upRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       linkStatus = upRes.status;
       ctx.status = upRes.status;
@@ -3782,7 +3851,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';

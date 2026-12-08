@@ -16,6 +16,23 @@
 
 ---
 
+## 2026-12-08 — a Mac compresses its uploads to the cloud pool
+
+Context: the owner's dashboard showed "slow connection to cloud" on many cloud rows while
+the Wi-Fi was healthy. Measured: the Mac uploaded 681 KB/s to the cloud pool through the
+tunnel (60.5 GB in the pool machine's 57 h uptime), because every turn re-sends the whole
+conversation (0.3–2.3 MB). About 20 uploads shared the home upload link, so each moved at
+about 30 KB/s (a 1.5 MB test body took 47–56 s through the tunnel and 1 s straight to the
+internet), and big prompts missed the Mac's 120 s first-reply limit. The cloud logged the
+Mac hanging up while it was still receiving the request ("Unhandled error: aborted").
+Decision: the pool reads `content-encoding: gzip` request bodies (decoded on arrival, 256 MiB
+cap, 400 on a body that will not decode) and sends `x-maxpool-accept-encoding: gzip` on
+every reply. A Mac gzips a link upload of 16 KB or more only toward a pool whose latest reply
+carried that header; a reply without it switches compression off again, so an older or
+rolled-back cloud never gets a body it cannot read. Real conversation text compresses about
+2.3x. Release order: the cloud must run this version for any Mac to start compressing.
+Branch: fix/link-upload-gzip.
+
 ## 2026-11-22 — dashboard: rename "link drops" → "slow connection(s) to cloud" (user-facing label only)
 
 Owner could not tell what "2 link drops" meant (2026-11-22); every cloud row showed
