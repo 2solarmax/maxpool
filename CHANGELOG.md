@@ -5,6 +5,23 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.136] - 2026-12-08
+
+### Changed
+
+- Pin the push stage's own ceiling (red until the fix)
+- GLM's [400] shape rejection is recovered end to end through the real server
+- MUTANT (to be reverted): drop the [400] alternative to show the end-to-end test bites
+- Revert the mutant: restore the [400] alternative (CI was red at 32606da on exactly the end-to-end test and the classifier pin, run 47880508517)
+- Compress requests sent to a linked cloud pool
+- MUTANT (to be reverted): drop the hop binding, the rollback resend and the cache guard to show the tests bite
+- Revert the mutant: restore the hop binding, the rollback resend and the cache guard (mutant run 48130062349 failed exactly tests 1007, 1008 and 1011)
+
+### Fixed
+
+- Give the push stage its own time limit
+- Tie the compression signal to the pool that sent it, and resend plain after a rollback
+
 ## [1.24.135] - 2026-12-07
 
 ### Changed
