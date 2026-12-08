@@ -58,7 +58,7 @@ const linkGzipCapable = new Map();
  *  without the header (an older pool, or a rollback) switches compression off again. */
 function noteLinkGzipCapability(linkBase, headers, sentHop) {
   const parts = String(headers?.get?.(LINK_GZIP_HEADER) || '').toLowerCase().split(';').map(x => x.trim());
-  const capable = parts[0] === 'gzip';
+  const capable = parts[0] === 'gzip' && parts.includes(`hop=${String(sentHop ?? '').trim()}`);
   linkGzipCapable.set(linkBase, capable);
   return capable;
 }
@@ -71,7 +71,7 @@ async function linkUploadBody(body, linkBase, requestInfo) {
   // Keyed by the exact body buffer: a repair path re-forwards a REWRITTEN body with a
   // copy of requestInfo, and must never send the compressed form of the old one.
   const cached = requestInfo._linkGzip;
-  if (cached) return { body: cached.gz, gzip: true };
+  if (cached && cached.src === body) return { body: cached.gz, gzip: true };
   const gz = await gzipAsync(body, { level: 6 });
   requestInfo._linkGzip = { src: body, gz };
   return { body: gz, gzip: true };
@@ -1617,7 +1617,7 @@ async function forwardRequest(
         const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
         // Rollback window: a compressed upload refused by a pool that no longer says it reads
         // gzip is sent once more, uncompressed, before anything reaches the client.
-        if (false && upload.gzip && !capable && upRes.status >= 400) {
+        if (upload.gzip && !capable && upRes.status >= 400) {
           try { await upRes.arrayBuffer(); } catch { /* the refusal body is not needed */ }
           logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
           upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
