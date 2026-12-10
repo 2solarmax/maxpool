@@ -395,6 +395,9 @@ const ABS_UTIL_WEIGHT = 0.25;
 // Pinned-busy back-off bounds for a cloud row (markPinBusy).
 const PIN_BUSY_MIN_MS = 1000;
 const PIN_BUSY_MAX_MS = 5000;
+// How long a linked pool's per-row eligibility report (status poll, refusal) is trusted:
+// past this a down link's last word no longer steers picks (pool-link STATUS_STALE_DOWN_MS).
+const LINK_USABLE_FRESH_MS = 5 * 60_000;
 // Edge-pool client outcomes ring (noteClientOutcome).
 const CLIENT_OUTCOME_MAX_AGE_MS = 60 * 60 * 1000;
 // Consecutive failed recovery probes before we stop trusting the SHARED breaker and
@@ -1300,12 +1303,13 @@ export class AccountManager {
     account.inFlight++;
     account.activeWeight += weight;
     account.lastUsedAt = Date.now();
-    this.notePoolSend(account);
+    const poolSendAt = Date.now();
+    this.notePoolSend(account, poolSendAt);
     // Non-null only when this acquire moved the session off its prior account.
     const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
-    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null };
+    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt };
   }
 
   /** Fail-safe: snap a session's binding back to the pre-migration issuing account
@@ -1549,9 +1553,11 @@ export class AccountManager {
     const cfg = this.perPerson.config();
     const family = perPersonFamily(account);
     if (!cfg.enabled || !this.perPerson.familyEnabled(cfg, family)) return null;
+    const names = [account.remote.remoteName];
+    // The operator's preferred account, or a forced retry of one row: that row only.
+    if (requestInfo._linkPickForced) return names;
     const profile = requestInfo.profile || 'claude';
     const priority = this._effectivePriority(account, requestInfo, now);
-    const names = [account.remote.remoteName];
     for (const r of this.accounts) {
       if (names.length >= MAX_ELIGIBLE_NAMES) break;
       if (r === account || !r.remote || r.remote.linkName !== account.remote.linkName) continue;
@@ -1585,9 +1591,43 @@ export class AccountManager {
     to.activeWeight = (to.activeWeight || 0) + lease.weight;
     to.lastUsedAt = Date.now();
     lease.account = to;
+    // The hourly send count (provider rows) moves to the row that sent, in the hour it was
+    // sent; nothing is left behind on the pick.
+    if (lease.poolSendAt != null) {
+      if (from.type === 'provider' && from.poolHourly) {
+        const h = hourFloor(lease.poolSendAt);
+        const n = from.poolHourly.get(h) || 0;
+        if (n > 1) from.poolHourly.set(h, n - 1); else from.poolHourly.delete(h);
+      }
+      this.notePoolSend(to, lease.poolSendAt);
+    }
     const ri = lease.requestInfo;
+    // The service trace and the pending served line follow the confirmed row.
+    try { ri?._service?.reroute?.(to.name); } catch { /* analytics only */ }
+    // This attempt's pending placement (the same object the request holds) names the row.
+    if (lease.ppPending && !lease.ppPending.done && lease.ppPending.account === from) lease.ppPending.account = to;
     if (ri?.sessionKey && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
     return true;
+  }
+
+  /** LINK (relaying side): what the linked pool said about this link's person using cloud
+   *  row `account` (its status poll, or an 'ineligible' refusal). */
+  noteRemoteLinkUsable(account, usable, at = Date.now()) {
+    if (!account?.remote) return;
+    account.remoteLinkUsable = usable === false ? false : null;
+    account.remoteLinkUsableAt = at;
+  }
+
+  /** LINK (serving side): beside each of this pool's rows in a status answer, whether the
+   *  caller asking — a linked pool's person — may use it under the exclusivity in force now
+   *  (switch and family scope included). The linked pool skips a row it may not use. */
+  annotateLinkUsable(status, caller) {
+    for (const s of status?.accounts || []) {
+      if (!s?.perPerson || typeof s.perPerson !== 'object') continue;
+      const row = this.accounts.find(a => !a.remote && a.name === s.name);
+      if (row) s.perPerson = { ...s.perPerson, linkUsable: !this.perPerson.excludes(row, { caller }) };
+    }
+    return status;
   }
 
   exportPerPersonState() { return this.perPerson.exportState(); }
@@ -3597,6 +3637,9 @@ export class AccountManager {
     // A pin's refusal evidence describes THIS selection only, never an earlier scan.
     requestInfo.pinRefusedBusy = false;
     requestInfo.pinRefusal = null;
+    // Why the pick was made: a forced retry pin or the operator's preferred account is sent
+    // to a linked pool as that one row (linkEligibleNames), never as a balancing choice.
+    requestInfo._linkPickForced = false;
 
     // Fail-safe retry pin: steer this request's remaining retry/queue chain onto a
     // specific account (the pre-migration issuer, after a cross-account thinking
@@ -3610,6 +3653,7 @@ export class AccountManager {
         && this._matchesRequest(pinned, profile, requestInfo)
         && this._isAvailable(pinned, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: this._availabilityModel(pinned, requestInfo), now })) {
         this.currentIndex = pinned.index;
+        requestInfo._linkPickForced = true;
         return pinned;
       }
     }
@@ -3622,6 +3666,7 @@ export class AccountManager {
       ];
       if (preferredPasses.some(options => this._isAvailable(preferred, { ...options, model: this._availabilityModel(preferred, requestInfo), now }))) {
         this.currentIndex = preferred.index;
+        requestInfo._linkPickForced = true;
         return preferred;
       }
     }
@@ -4148,8 +4193,18 @@ export class AccountManager {
   _matchesRequest(account, profile, requestInfo = {}) {
     if (this.admissionPaused) return false;
     // EXCLUSIVE ACCOUNT (per-person routing, SC 7): never serves anyone but its person,
-    // even when that leaves the request to queue or fail. Off with the switch.
-    if (this.perPerson.excludes(account, requestInfo)) return false;
+    // even when that leaves the request to queue or fail. Off with the switch. A linked
+    // pool's pin to such a row is refused as 'ineligible': the row is fine, this caller
+    // may not use it, so the linked pool must not cool it for everyone.
+    if (this.perPerson.excludes(account, requestInfo)) {
+      if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) requestInfo.pinRefusal ??= 'ineligible';
+      return false;
+    }
+    // LINK (relaying side): the linked pool reported, on its latest status poll, that this
+    // link's person may not use the row (another person's exclusive account). A pin to it
+    // would only be refused. The linked pool still decides: a refusal updates this early.
+    if (account.remote && account.remoteLinkUsable === false
+      && Date.now() - (account.remoteLinkUsableAt || 0) <= LINK_USABLE_FRESH_MS) return false;
     // A pinned request (from a linked pool) may ONLY run on the named account, and
     // never on a mirror row (no chained forwarding between pools). A negotiated pin
     // (per-person link protocol) may run on any account of its active eligible set.
@@ -8246,6 +8301,9 @@ export class AccountManager {
           .filter(u => u && typeof u.person === 'string').slice(0, 16)
           .map(u => ({ person: u.person, borrowed: u.borrowed === true })) : [],
       } : null;
+      // Whether this link's person may use the row, as the cloud computed it for this link's
+      // key (absent from an older cloud: no opinion).
+      this.noteRemoteLinkUsable(a, ra.perPerson?.linkUsable === false ? false : null);
       a.remoteCycles = ra.cycles || null;
       a.remoteOpen = ra.open || null;
       // Other teammates' live load on this cloud account (remote inFlight minus our

@@ -42,7 +42,14 @@ names outside `proxy.clients` keep today's routing.
 Link: the cloud says `x-maxpool-per-person: v1; hop=N` on every reply. A Mac then sends,
 beside its plain pin, every cloud row it would accept (`x-maxpool-pin-eligible`) and whether
 its pick is the chat's warm holder (`x-maxpool-pin-warm`); the cloud picks per person and
-names the account (`x-maxpool-served-account`), and the Mac books that row. A warm pick
+names the account (`x-maxpool-served-account`; once its keep-alive has sent the headers,
+in a `maxpool_served.account` ping before the first answer byte), and the Mac books that
+row, errors included, at the first answer byte (never on a ping). A no-acquire refusal names
+no row; `x-maxpool-pin-refusal: ineligible` (another person's exclusive row) cools nothing.
+Status marks each row `perPerson.linkUsable` for the polling key's person; the Mac skips a
+row marked false. The operator's preferred row or a forced retry goes as that one row. An
+error reply without the capability header leaves the protocol on; a success without it
+turns it off. A warm pick
 stays a plain pin (so the busy wait works) unless the chat is going home. An old Mac's bare
 pin is served as today and counted as a "legacy pin"; a new Mac toward an old cloud sends
 only the pin, so either side can be released first or rolled back.
