@@ -17,6 +17,7 @@ test('an exclusive account never serves another person, even when it is the only
   assert.equal(turn(m, ri('q', 'nowhere')).name, null, 'Q has nowhere else: no account, not a1');
   assert.equal(m.hasAvailableRoute(ri('q', 'nowhere')), false, 'Q queues or fails, as when every account is at its limit');
   assert.equal(turn(m, ri('legacy-key', 'lk')).name, null, 'unattributed callers are other people too');
+  assert.equal(turn(m, ri(null, 'keyless')).name, null, 'a keyless caller too');
   assert.equal(turn(m, ri('p', 'mine')).name, 'a1', 'the assigned person is never restricted');
 });
 
@@ -47,9 +48,46 @@ test('exclusive applies per family and is off with the switch', () => {
   assert.equal(turn(m, zaiReq('q', 'g3')).name, 'g1', 'switch off: today');
 });
 
-test('a keyless pool (no people) is never restricted', () => {
-  const { m } = pool([claude('a1')], { settings: EXCL });
-  assert.equal(turn(m, ri(null, 'k')).name, 'a1');
+// OWNER RULING (2026-12-10): exclusive means only the named person. The whole caller matrix,
+// switch ON (family in scope), switch OFF, and family out of scope.
+const CALLERS = [
+  ['p', 'the matching authenticated owner', true],
+  ['q', 'another named person', false],
+  [null, 'a keyless caller', false],
+  ['legacy-key', 'the legacy key', false],
+  ['local-codex', 'the native Codex route', false],
+  ['stranger', 'a label not in proxy.clients', false],
+  ['P', 'a label differing from the owner only in case', false],
+];
+
+for (const [caller, who, served] of CALLERS) {
+  test(`exclusive row, switch on: ${who} is ${served ? 'served' : 'kept off'}`, () => {
+    const { m } = pool([claude('a1')], { settings: EXCL });
+    assert.equal(turn(m, ri(caller, `x-${who}`)).name, served ? 'a1' : null);
+    assert.equal(m.perPerson.excludes(byName(m, 'a1'), { caller }), !served);
+  });
+}
+
+test('exclusive row: a non-exclusive row keeps today\'s routing for unattributed callers', () => {
+  const { m } = pool([claude('a1'), claude('a2')], { settings: EXCL });
+  for (const [caller] of CALLERS) {
+    if (caller === 'p') continue;
+    assert.equal(turn(m, ri(caller, `n-${caller}`)).name, 'a2', `${caller} uses the shared row`);
+  }
+});
+
+test('exclusive row: the owner\'s label must also be an authenticated person', () => {
+  const { m, cfg } = pool([claude('a1')], { settings: EXCL });
+  cfg.people.delete('p');
+  assert.equal(turn(m, ri('p', 'gone')).name, null, 'a removed client is no longer the owner');
+});
+
+test('exclusive row with the switch off or its family out of scope: every caller, as today', () => {
+  for (const flip of [cfg => { cfg.routing.perPerson.enabled = false; }, cfg => { cfg.routing.perPerson.families = ['zai']; }]) {
+    const { m, cfg } = pool([claude('a1')], { settings: EXCL });
+    flip(cfg);
+    for (const [caller, who] of CALLERS) assert.equal(turn(m, ri(caller, `off-${who}`)).name, 'a1', who);
+  }
 });
 
 test('a hand-set assignedTo overrides what was learned, and shows in status', () => {

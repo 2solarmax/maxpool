@@ -1931,6 +1931,8 @@ async function forwardRequest(
               // is read off the relayed bytes — figures only, never a booking.
               accountManager.stampMovedFrom?.(requestInfo);
               accountManager.noteConversationServed?.(requestInfo, account);
+              // Per-person booking: the first chunk that is not a bare keep-alive ping.
+              if (!isHeartbeatChunk(value)) accountManager.commitPerPersonServed?.(requestInfo, account);
               tapLinkUsage(value, requestInfo);
             }
             if (refusalTap && refusalTapBytes < 4096) { refusalTap.push(Buffer.from(value)); refusalTapBytes += value.length; }
@@ -1962,6 +1964,8 @@ async function forwardRequest(
         try { why = JSON.parse(text)?.error?.message || text; } catch { /* not JSON — log raw */ }
         console.log(`[Maxpool] ${upRes.status} from "${account.name}": ${String(why).slice(0, 300)}`);
       }
+      // An empty 2xx body is a complete answer (idempotent after a booked chunk).
+      if (upRes.status < 300) accountManager.commitPerPersonServed?.(requestInfo, account);
       res.end();   // an empty 2xx body: the heartbeat reaps itself on res.writableEnded
       finishLink({ success: ctx.status < 500, status: ctx.status });
       // SC22 no-double-count: this request was counted at auth; the serving pool
@@ -3192,6 +3196,8 @@ async function forwardRequest(
 
     if (!upstreamRes.body) {
       if (!res.headersSent) res.writeHead(upstreamRes.status, responseHeaders);
+      // An empty 2xx is the whole answer: book it before the release gives the claim back.
+      if (upstreamRes.status < 300 && !requestInfo.queueHeartbeatActive) accountManager.commitPerPersonServed?.(requestInfo, account);
       accountManager.releaseAccount(lease, { success: upstreamRes.status < 500, status: upstreamRes.status });
       if (logDir) {
         logSections.push(`=== RESPONSE BODY ===\n(empty)`);
@@ -3297,6 +3303,11 @@ async function forwardRequest(
       // A heartbeat already committed SSE. The buffered answer below becomes a
       // downstream error; settle the placement comparison on that same outcome.
       if (requestInfo.queueHeartbeatActive && requestInfo._service) requestInfo._service.terminal = 'failed';
+      // PER-PERSON booking: the whole body is in hand and goes to the client right below (a
+      // heartbeat-committed stream gets an error instead, a gone client gets nothing).
+      if (upstreamRes.status < 300 && !requestInfo.queueHeartbeatActive && !res.destroyed) {
+        accountManager.commitPerPersonServed?.(requestInfo, account);
+      }
       accountManager.releaseAccount(lease, { success: upstreamRes.status < 500, status: upstreamRes.status });
       if (logDir) {
         try {
@@ -4724,6 +4735,17 @@ function sendErrorBody(res, requestInfo, status, body, headers) {
   res.end(body);
 }
 
+/** A relayed chunk that carries only SSE keep-alive pings (or comments): no answer yet. */
+const heartbeatDecoder = new TextDecoder();
+function isHeartbeatChunk(value) {
+  if (!value || !value.length) return true;
+  const text = heartbeatDecoder.decode(value);
+  const rest = text
+    .replace(/event: ping\r?\ndata: [^\n]*\r?\n\r?\n/g, '')
+    .replace(/^:[^\n]*\n/gm, '');
+  return rest.trim() === '';
+}
+
 /** True once the client received REAL response bytes. The queue/grace keep-alive commits
  *  headers plus pings, so res.headersSent is true while nothing is delivered yet: repairs
  *  and failover stay safe until streamResponse stops the keep-alive. */
@@ -5792,8 +5814,16 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     }, ms);
     scrubPingTimer.unref?.();
   };
+  let ppBooked = false;
   const realWrite = (chunk) => {
     if (requestInfo.queueHeartbeatActive) clearQueueHeartbeat(requestInfo);
+    // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
+    // on headers, never on a ping): the claim, last use, return home and served line.
+    if (!ppBooked && status < 300) {
+      ppBooked = true;
+      const pending = requestInfo._ppPending;
+      if (pending?.account && pending.account.index === accountIndex) accountManager.commitPerPersonServed?.(requestInfo, pending.account);
+    }
     const ok = res.write(chunk);
     armScrubPing();
     return ok;

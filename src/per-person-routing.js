@@ -8,9 +8,13 @@
 // account manager's selection loop already accepted, as a separate step after it.
 //
 // The person is the authenticated pool client name (proxy.clients[].name). `legacy-key`,
-// `local-codex`, a keyless caller and any name not in proxy.clients keep today's routing.
+// `local-codex`, a keyless caller and any name not in proxy.clients keep today's routing,
+// except on an account marked exclusive: that one serves ONLY its matching authenticated
+// person, every other caller included (owner ruling, 2026-12-10).
 // OFF (routing.perPerson.enabled: false) is today's routing exactly: nothing here runs on
 // the selection path, no key is namespaced, and only the per-request log line remains.
+
+import { createHash } from 'node:crypto';
 
 export const PER_PERSON_FAMILIES = Object.freeze(['anthropic', 'codex', 'zai']);
 export const UNATTRIBUTED_CALLERS = new Set(['legacy-key', 'local-codex']);
@@ -36,6 +40,16 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const SWEEP_EVERY_MS = 60_000;
 const CONVERSATIONS_MAX = 5000;
+// Timestamps restored from the state file must be real dates (2000-01-01 .. 2100-01-01):
+// a finite but absurd value (1e20) would make the status throw at toISOString().
+const TS_MIN = 946_684_800_000;
+const TS_MAX = 4_102_444_800_000;
+const validTs = (v) => { const n = Number(v); return Number.isFinite(n) && n >= TS_MIN && n <= TS_MAX ? n : null; };
+// The per-person conversation record is stored BESIDE the conversation's own key (never a
+// namespaced affinity key): this is only the router's own map key. The conversation key is
+// hashed: it can carry a session id, and the router's maps go to the state file.
+const keyHash = (key) => createHash('sha256').update(String(key)).digest('base64url').slice(0, 22);
+const convoKey = (person, key) => `${person}\u0000${keyHash(key)}`;
 const SERVED_WINDOWS = Object.freeze({ m10: 10 * 60_000, h5: 5 * HOUR_MS, d7: 7 * DAY_MS });
 
 const posNum = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
@@ -84,6 +98,21 @@ export function perPersonFamily(account) {
 export const rankWorse = (a, b) => a[0] > b[0] || a[1] > b[1];
 const rankBefore = (a, b) => (a[0] - b[0]) || (a[1] - b[1]);
 
+/** SC 2 audit of one `[Maxpool] served ...` line. Only a NEW placement carries the
+ *  decision snapshot that makes it auditable: `turn=new own_room=N free_room=N`, taken at
+ *  selection. A new borrow while the person's own account or an unassigned one had room is
+ *  a violation; a legacy pin (an old Mac's bare pin) is reported apart, never judged.
+ *  The fixed fields come last, so a label with spaces or `=` cannot shift them. */
+export function auditServedLine(line) {
+  const m = / placement=(\S+)(?: pin=(\S+))?(?: turn=(new|cont) own_room=(\d+) free_room=(\d+))?$/.exec(String(line));
+  if (!m) return null;
+  const [, placement, pin = 'direct', turn = null, ownRoom = null, freeRoom = null] = m;
+  const legacy = pin === 'legacy-pin';
+  const violation = !legacy && placement === 'borrowed' && turn === 'new'
+    && (Number(ownRoom) > 0 || Number(freeRoom) > 0);
+  return { placement, pin, turn, ownRoom: ownRoom == null ? null : Number(ownRoom), freeRoom: freeRoom == null ? null : Number(freeRoom), legacy, violation };
+}
+
 export class PerPersonRouter {
   /**
    * getConfig()            → raw routing.perPerson (read live, every call)
@@ -107,8 +136,16 @@ export class PerPersonRouter {
     this.lastResizeAt = 0;
     this.lastSweepAt = 0;
     this.served = new Map();          // account name → Map(person → { lastAt, borrowedAt })
-    this.conversations = new Map();   // conversation key → { borrowedOn, returned }
+    // (person, conversation key) → { person, last, borrowedOn, returned }. The person is
+    // stored beside the conversation: two people whose chats share a key never read each
+    // other's last account or return allowance.
+    this.conversations = new Map();
+    this.keyPerson = new Map();       // conversation key → the person it last served
+    // PROVISIONAL CLAIMS: account name → { person, n }. Taken atomically at acquire (n
+    // leases of that person), committed at the first deliverable byte, released unserved.
+    this.reservations = new Map();
     this.counters = {};               // 'YYYY-MM-DD' → counts (see _count)
+    this.lastPruneAt = 0;
   }
 
   setSources(sources = {}) {
@@ -151,33 +188,65 @@ export class PerPersonRouter {
 
   ownerOf(name) { return this.assignmentOf(name)?.person ?? null; }
 
-  /** HARD FILTER (SC 7): an exclusive account never serves anyone but its person. A keyless
-   *  caller (a pool without proxy.clients has no people) is not restricted. */
+  /** HARD FILTER (SC 7, owner ruling 2026-12-10): an exclusive account serves ONLY its
+   *  matching authenticated person. Every other caller is kept off it: another person, a
+   *  keyless caller, `legacy-key`, `local-codex`, a name not in proxy.clients. Applies
+   *  while the switch is on for the account's family; off, today's routing exactly. */
   excludes(account, requestInfo = {}) {
-    const caller = requestInfo.caller;
-    if (caller == null || !account || account.remote) return false;
+    if (!account || account.remote) return false;
     const cfg = this.config();
     if (!cfg.enabled || !this.familyEnabled(cfg, perPersonFamily(account))) return false;
     const as = this.assignmentOf(account.name);
-    return Boolean(as && as.exclusive && as.person !== caller);
+    if (!as || !as.exclusive) return false;
+    return !(this.personOf(requestInfo.caller) === as.person);
   }
 
-  conversation(key) { return key ? this.conversations.get(key) || null : null; }
+  /** This person's record of the conversation `key` (null: none, or another person's). */
+  conversation(key, person) {
+    return key && person != null ? this.conversations.get(convoKey(person, key)) || null : null;
+  }
 
-  _setConversation(key, value) {
-    if (!key) return;
-    this.conversations.delete(key);
-    this.conversations.set(key, value);
+  /** The account this person's conversation was last served on. `fallback` (the pool's
+   *  own per-key memory, kept as today) counts only when no OTHER person was the last to
+   *  be served under this key: same system prompt and first message from two people is
+   *  two conversations. */
+  lastFor(person, key, fallback = null) {
+    if (!key || person == null) return fallback;
+    const rec = this.conversations.get(convoKey(person, key));
+    if (rec?.last) return rec.last;
+    const kp = this.personOfKey(key);
+    return kp != null && kp !== person ? null : fallback;
+  }
+
+  /** The person last served under conversation key `key`, or null. */
+  personOfKey(key) { return key ? this.keyPerson.get(keyHash(key)) ?? null : null; }
+
+  _setConversation(person, key, value, hashed = false) {
+    if (!key || person == null) return;
+    const h = hashed ? key : keyHash(key);
+    const ck = `${person}\u0000${h}`;
+    this.conversations.delete(ck);
+    this.conversations.set(ck, { ...value, person });
     while (this.conversations.size > CONVERSATIONS_MAX) this.conversations.delete(this.conversations.keys().next().value);
+    this.keyPerson.delete(h);
+    this.keyPerson.set(h, person);
+    while (this.keyPerson.size > CONVERSATIONS_MAX) this.keyPerson.delete(this.keyPerson.keys().next().value);
   }
 
-  /** Accounts of `family` (this pool's own rows, enabled) held by `person`. */
+  /** The owner as ROUTING sees it: the assignment, else a pending provisional claim. */
+  routingOwnerOf(name) { return this.ownerOf(name) ?? this.reservations.get(name)?.person ?? null; }
+
+  /** Accounts of `family` held by `person`: this pool's own ENABLED rows (the inventory the
+   *  re-size counts), assigned to them or provisionally claimed by them. A disabled row's
+   *  hand-set assignment stays in config; it just holds no place while disabled. */
   _held(person, family) {
     const out = [];
     for (const a of this.getAccounts()) {
-      if (a.remote || perPersonFamily(a) !== family) continue;
+      if (a.remote || a.enabled === false || perPersonFamily(a) !== family) continue;
       const as = this.assignmentOf(a.name);
-      if (as && as.person === person) out.push({ name: a.name, ...as });
+      if (as) { if (as.person === person) out.push({ name: a.name, ...as }); continue; }
+      const r = this.reservations.get(a.name);
+      if (r && r.person === person) out.push({ name: a.name, person, manual: false, provisional: true });
     }
     return out;
   }
@@ -192,84 +261,141 @@ export class PerPersonRouter {
 
   /**
    * The per-person choice among the selection loop's own candidates. Returns
-   * { account, kind } to use instead of `best`, or null to keep `best`.
+   * { account, kind, snapshot }: `account` is `best` itself when the base pick stands
+   * (kind null). Null only without candidates.
    *   cands   [{ account, score, room, rank }] — same family and priority tier as `best`,
    *           past every hard gate, never soft-cooled for new placements
-   *   last    name of the account that served this conversation last (or null)
-   *   convo   this conversation's borrow record
+   *   last    name of the account that served this person's conversation last (or null)
+   *   convo   this person's record of the conversation
    *   frozen  true for a thread that must never move (Codex)
+   * The snapshot (new or continuing turn; own and unassigned accounts with room at this
+   * selection) rides to the served line, so SC 2 can be audited from the log.
    */
   choose({ person, cfg, cands, best, last = null, convo = null, frozen = false }) {
     if (!best || !cands?.length) return null;
-    const owner = c => this.ownerOf(c.account.name);
+    const owner = c => this.routingOwnerOf(c.account.name);
     const own = cands.filter(c => owner(c) === person);
     const free = cands.filter(c => owner(c) == null);
-    const freeBest = free.length ? free.reduce((m, c) => (rankBefore(c.rank, m.rank) < 0 ? c : m)) : null;
+    const freeRoom = free.filter(c => c.room);
+    // "Not in a worse state" compares home against unassigned accounts that HAVE room: a
+    // full unassigned row is no alternative, so its better rank must not shut home out.
+    const freeBest = freeRoom.length ? freeRoom.reduce((m, c) => (rankBefore(c.rank, m.rank) < 0 ? c : m)) : null;
     const roomy = c => c.room && !(freeBest && rankWorse(c.rank, freeBest.rank));
     const ownRoom = own.filter(roomy);
-    const pickIn = list => list.find(c => c.account === best) || list.reduce((m, c) => (c.score < m.score ? c : m));
-
-    if (last) {
-      if (frozen) return null;
-      const lastOwner = this.ownerOf(last);
-      if (lastOwner != null && lastOwner !== person) {
-        // BORROWED CHAT: home once, at the first turn home has room (owner-approved cost:
-        // one cache re-write), even while the borrowed copy is warm. Otherwise it stays on
-        // the ONE account it borrowed — never hops to a third person's account.
-        if (cfg.returnHome && !convo?.returned && ownRoom.length) return { account: pickIn(ownRoom).account, kind: 'return-home' };
-        const lastCand = cands.find(c => c.account.name === last);
-        const bestOwner = this.ownerOf(best.name);
-        if (best.name === last) return null;
-        if (lastCand && bestOwner != null && bestOwner !== person) return { account: lastCand.account, kind: 'borrowed' };
-      } else if (best.name === last) {
-        // Its own (or an unassigned) account: never moved for preference.
-        return null;
-      }
-      // The loop moves it anyway (a hard limit, a released hold, GLM scoring): the order
-      // below decides where it lands.
-    }
-    if (ownRoom.length) return { account: pickIn(ownRoom).account, kind: 'own' };
-    if (free.length) {
-      const withRoom = free.filter(c => c.room);
-      return { account: pickIn(withRoom.length ? withRoom : free).account, kind: 'unassigned' };
-    }
     const others = cands.filter(c => { const o = owner(c); return o != null && o !== person; });
     const othersRoom = others.filter(c => c.room);
-    if (othersRoom.length) return { account: pickIn(othersRoom).account, kind: 'borrowed' };
-    if (own.length) return { account: pickIn(own).account, kind: 'own' };
-    return { account: pickIn(others.length ? others : cands).account, kind: 'borrowed' };
+    const pickIn = list => list.find(c => c.account === best) || list.reduce((m, c) => (c.score < m.score ? c : m));
+    const snapshot = { turn: last ? 'cont' : 'new', ownRoom: ownRoom.length, freeRoom: freeRoom.length };
+    const out = (c, kind) => ({ account: c.account, kind, snapshot });
+    const keep = { account: best, kind: null, snapshot };
+
+    if (last) {
+      if (frozen) return keep;
+      const lastOwner = this.ownerOf(last);
+      if (lastOwner != null && lastOwner !== person) {
+        // BORROWED CHAT, resolved before any new-chat ordering. Home once, at the first
+        // turn home has room (owner-approved cost: one cache re-write), even while the
+        // borrowed copy is warm.
+        if (cfg.returnHome && !convo?.returned && ownRoom.length) return out(pickIn(ownRoom), 'return-home');
+        const lastCand = cands.find(c => c.account.name === last);
+        if (lastCand) {
+          // The borrowed account is still eligible. With the return off or spent, the chat
+          // is never moved home for preference, and never hops to a third person's
+          // account: it stays on its ONE borrowed account unless the base pick (today's
+          // routing) already chose an account that is not another person's.
+          if (best.name === last) return keep;
+          const bestOwner = this.routingOwnerOf(best.name);
+          if (bestOwner != null && bestOwner !== person) return out(lastCand, 'borrowed');
+          return keep;
+        }
+        // The borrowed account is gone (a hard limit): the order below decides where it lands.
+      } else if (best.name === last) {
+        // Its own (or an unassigned) account: never moved for preference.
+        return keep;
+      }
+    }
+    // New chat, or a chat the loop moves anyway: own with room, else unassigned with room,
+    // else another person's with room; only then the no-room fallbacks (hard gates stay).
+    if (ownRoom.length) return out(pickIn(ownRoom), 'own');
+    if (freeRoom.length) return out(pickIn(freeRoom), 'unassigned');
+    if (othersRoom.length) return out(pickIn(othersRoom), 'borrowed');
+    if (own.length) return out(pickIn(own), 'own');
+    if (free.length) return out(pickIn(free), 'unassigned');
+    return out(pickIn(others.length ? others : cands), 'borrowed');
   }
 
-  /** Book an acquired lease: claims an unassigned account (atomic: acquire is synchronous),
-   *  refreshes the owner's last use, records a borrow and the one return home. Returns the
-   *  placement the served-request line prints. */
-  noteAcquired({ person, account, family, key, choice = null, category = 'direct', now = Date.now() }) {
-    const as = this.assignmentOf(account.name);
+  /** PROVISIONAL placement, at acquire. An unassigned account the person may claim is
+   *  reserved for them atomically (acquire is synchronous), so a concurrent pick by
+   *  someone else sees it as theirs; nothing is committed yet: no assignment, no last
+   *  use, no return spent, no count. Returns the pending record for commit/discard. */
+  provisional({ person, account, family, key, choice = null, category = 'direct', snapshot = null, countTokens = false }) {
+    const name = account.name;
+    const as = this.assignmentOf(name);
     let kind;
-    if (as && as.person === person) {
-      kind = choice === 'return-home' ? 'return-home' : 'own';
-      if (!as.manual) {
-        const learned = this.assignments.get(account.name);
-        if (learned) learned.lastUse = now;
-      }
-    } else if (!as) {
-      if (this.canClaim(person, family)) {
-        this.assignments.set(account.name, { person, since: now, lastUse: now });
-        this.log(`[Maxpool] assigned account=${cleanLabel(account.name)} to person=${cleanLabel(person)} (${family})`);
-        kind = 'claimed';
-      } else {
-        kind = 'unassigned';
-      }
+    let reserved = false;
+    if (as) {
+      kind = as.person === person ? (choice === 'return-home' ? 'return-home' : 'own') : 'borrowed';
     } else {
-      kind = 'borrowed';
+      const r = this.reservations.get(name);
+      if (r) {
+        if (r.person === person) { reserved = true; kind = 'claimed'; } else kind = 'borrowed';
+      } else if (this.canClaim(person, family)) {
+        reserved = true; kind = 'claimed';
+      } else kind = 'unassigned';
+      if (reserved) {
+        const cur = r || { person, n: 0 };
+        cur.n++;
+        this.reservations.set(name, cur);
+      }
     }
-    if (key) {
-      const convo = this.conversation(key);
-      if (kind === 'return-home') this._setConversation(key, { borrowedOn: convo?.borrowedOn ?? null, returned: true });
-      else if (kind === 'borrowed') this._setConversation(key, { borrowedOn: account.name, returned: Boolean(convo?.returned) });
-      else if (convo) this._setConversation(key, { ...convo, borrowedOn: null });
+    return { person, family, account: name, key: key || null, choice, category, snapshot, countTokens: Boolean(countTokens), kind, reserved, done: false };
+  }
+
+  _unreserve(name) {
+    const r = this.reservations.get(name);
+    if (!r) return;
+    if (--r.n <= 0) this.reservations.delete(name);
+  }
+
+  /** A pending placement whose attempt never delivered an answer (refused, failed before
+   *  its first byte, client gone): only its own reservation goes; a concurrent lease of
+   *  the same person on the same account keeps its own share. */
+  discard(p) {
+    if (!p || p.done) return;
+    p.done = true;
+    if (p.reserved) this._unreserve(p.account);
+  }
+
+  /** COMMIT at the first deliverable byte of THIS attempt's answer: the claim, last use,
+   *  the conversation's borrow and its one return home. Only the account that actually
+   *  served the answer gets them. A forwarded count_tokens books the service but never
+   *  touches the conversation. Returns the placement the served line prints. */
+  commit(p, now = Date.now()) {
+    if (!p || p.done) return null;
+    p.done = true;
+    const name = p.account;
+    if (p.reserved) this._unreserve(name);
+    let as = this.assignmentOf(name);
+    let kind;
+    if (!as) {
+      if (p.reserved) {
+        this.assignments.set(name, { person: p.person, since: now, lastUse: now });
+        this.log(`[Maxpool] assigned account=${cleanLabel(name)} to person=${cleanLabel(p.person)} (${p.family})`);
+        as = this.assignmentOf(name);
+        kind = 'claimed';
+      } else kind = 'unassigned';
+    } else if (as.person === p.person) {
+      // A count_tokens call is not the chat's turn: it never spends (or counts) the return.
+      kind = p.choice === 'return-home' && !p.countTokens ? 'return-home' : 'own';
+    } else kind = 'borrowed';
+    if (p.key && !p.countTokens) {
+      const rec = this.conversation(p.key, p.person);
+      const next = { last: name, borrowedOn: rec?.borrowedOn ?? null, returned: Boolean(rec?.returned) };
+      if (kind === 'return-home') { next.returned = true; next.borrowedOn = null; } else if (kind === 'borrowed') next.borrowedOn = name;
+      else next.borrowedOn = null;
+      this._setConversation(p.person, p.key, next);
     }
-    return { person, family, kind, category, account: account.name };
+    return { person: p.person, family: p.family, kind, category: p.category, account: name, snapshot: p.snapshot };
   }
 
   _count(now, field, n = 1) {
@@ -288,8 +414,16 @@ export class PerPersonRouter {
     const placement = info && info.account === account.name ? info.kind
       : (person ? (this.config().enabled ? 'unrouted' : 'off') : 'unattributed');
     const pin = info?.category && info.category !== 'direct' ? ` pin=${info.category}` : '';
-    this.log(`[Maxpool] served person=${label} account=${cleanLabel(account.name)} family=${family || 'other'} placement=${placement}${pin}`);
+    const snap = info && info.account === account.name && info.snapshot ? info.snapshot : null;
+    const decision = snap ? ` turn=${snap.turn} own_room=${snap.ownRoom} free_room=${snap.freeRoom}` : '';
+    this.log(`[Maxpool] served person=${label} account=${cleanLabel(account.name)} family=${family || 'other'} placement=${placement}${pin}${decision}`);
     if (!person || !family || account.remote) return;
+    // The owner's own use keeps a learned assignment alive, switch on or off: an owner who
+    // uses the account daily while the switch is off must not lose it on re-enable.
+    const learned = this.assignments.get(account.name);
+    if (learned && learned.person === person && !(learned.lastUse > now)) learned.lastUse = now;
+    // History is pruned on its own clock, whether or not placement runs (switch off).
+    this.prune(now);
     // Use per person and family, for the daily re-size.
     const fams = this.use.get(person) || {};
     const days = fams[family] ||= {};
@@ -315,6 +449,24 @@ export class PerPersonRouter {
     if (info?.kind === 'return-home' && info.account === account.name) this._count(now, 'returnHome');
   }
 
+  /** Bounded history (who an account served, daily use, daily counters): pruned at most
+   *  once a minute, independent of placement, so it stays bounded with the switch off. */
+  prune(now = Date.now(), names = null) {
+    if (!names && now - this.lastPruneAt < SWEEP_EVERY_MS && now >= this.lastPruneAt) return;
+    this.lastPruneAt = now;
+    for (const [name, per] of [...this.served]) {
+      if (names && !names.has(name)) { this.served.delete(name); continue; }
+      for (const [p, s] of [...per]) if (now - s.lastAt > SERVED_WINDOWS.d7) per.delete(p);
+      if (!per.size) this.served.delete(name);
+    }
+    for (const fams of this.use.values()) {
+      for (const days of Object.values(fams)) {
+        for (const k of Object.keys(days)) if (now - dayStart(k) > 35 * DAY_MS) delete days[k];
+      }
+    }
+    for (const k of Object.keys(this.counters)) if (now - dayStart(k) > 8 * DAY_MS) delete this.counters[k];
+  }
+
   /** Lapse, removed accounts and the daily re-size. Cheap, at most once a minute. */
   maintain(now = Date.now(), cfg = this.config()) {
     if (now - this.lastSweepAt < SWEEP_EVERY_MS && now >= this.lastSweepAt) return;
@@ -333,17 +485,7 @@ export class PerPersonRouter {
         this.log(`[Maxpool] assignment lapsed: account=${cleanLabel(name)} person=${cleanLabel(as.person)} (unused ${cfg.retentionDays}d)`);
       }
     }
-    for (const [name, per] of [...this.served]) {
-      if (!names.has(name)) { this.served.delete(name); continue; }
-      for (const [p, s] of [...per]) if (now - s.lastAt > SERVED_WINDOWS.d7) per.delete(p);
-      if (!per.size) this.served.delete(name);
-    }
-    for (const fams of this.use.values()) {
-      for (const days of Object.values(fams)) {
-        for (const k of Object.keys(days)) if (now - dayStart(k) > 35 * DAY_MS) delete days[k];
-      }
-    }
-    for (const k of Object.keys(this.counters)) if (now - dayStart(k) > 8 * DAY_MS) delete this.counters[k];
+    this.prune(now, names);
     if (now - this.lastResizeAt >= cfg.resizeHours * HOUR_MS || now < this.lastResizeAt) {
       this.resize(now, cfg, rows);
       this.lastResizeAt = now;
@@ -410,7 +552,7 @@ export class PerPersonRouter {
         let donor = null;
         for (const q of persons) {
           if (q === p) continue;
-          const held = this._held(q, family).filter(x => !x.manual);
+          const held = this._held(q, family).filter(x => !x.manual && !x.provisional);
           const all = this._held(q, family).length;
           if (all < 2 || !held.length) continue;
           const surplus = all - (targets[q] ?? 1);
@@ -489,12 +631,13 @@ export class PerPersonRouter {
   restoreState(saved) {
     if (!saved || typeof saved !== 'object' || saved.v !== 1) return false;
     const finite = v => Number.isFinite(Number(v)) ? Number(v) : null;
+    const obj = v => v && typeof v === 'object' && !Array.isArray(v);
     this.assignments = new Map();
-    for (const [name, as] of Object.entries(saved.assignments || {})) {
+    for (const [name, as] of Object.entries(obj(saved.assignments) ? saved.assignments : {})) {
       if (!as || typeof as.person !== 'string' || !as.person) continue;
-      const lastUse = finite(as.lastUse);
+      const lastUse = validTs(as.lastUse);
       if (lastUse == null) continue;
-      this.assignments.set(name, { person: as.person, since: finite(as.since) ?? lastUse, lastUse });
+      this.assignments.set(name, { person: as.person, since: validTs(as.since) ?? lastUse, lastUse });
     }
     this.use = new Map();
     for (const [p, fams] of Object.entries(saved.use || {})) {
@@ -503,7 +646,7 @@ export class PerPersonRouter {
       for (const [f, days] of Object.entries(fams)) {
         if (!PER_PERSON_FAMILIES.includes(f) || !days || typeof days !== 'object') continue;
         clean[f] = {};
-        for (const [k, v] of Object.entries(days)) if (/^\d{4}-\d{2}-\d{2}$/.test(k) && finite(v) != null) clean[f][k] = Number(v);
+        for (const [k, v] of Object.entries(days)) if (/^\d{4}-\d{2}-\d{2}$/.test(k) && validTs(dayStart(k)) != null && finite(v) != null) clean[f][k] = Number(v);
       }
       this.use.set(p, clean);
     }
@@ -512,25 +655,35 @@ export class PerPersonRouter {
       if (!PER_PERSON_FAMILIES.includes(f) || !t || typeof t !== 'object') continue;
       this.targets[f] = Object.fromEntries(Object.entries(t).filter(([, v]) => finite(v) != null && Number(v) >= 1).map(([p, v]) => [p, Math.floor(Number(v))]));
     }
-    this.lastResizeAt = finite(saved.lastResizeAt) ?? 0;
+    this.lastResizeAt = validTs(saved.lastResizeAt) ?? 0;
     this.served = new Map();
-    for (const [n, per] of Object.entries(saved.served || {})) {
-      if (!per || typeof per !== 'object') continue;
+    for (const [n, per] of Object.entries(obj(saved.served) ? saved.served : {})) {
+      if (!obj(per)) continue;
       const m = new Map();
-      for (const [p, s] of Object.entries(per)) if (s && finite(s.lastAt) != null) m.set(p, { lastAt: Number(s.lastAt), borrowedAt: finite(s.borrowedAt) });
+      for (const [p, s] of Object.entries(per)) if (s && validTs(s.lastAt) != null) m.set(p, { lastAt: validTs(s.lastAt), borrowedAt: validTs(s.borrowedAt) });
       if (m.size) this.served.set(n, m);
     }
     this.conversations = new Map();
+    this.keyPerson = new Map();
+    this.reservations = new Map();
     if (Array.isArray(saved.conversations)) {
       for (const e of saved.conversations.slice(-CONVERSATIONS_MAX)) {
-        if (Array.isArray(e) && typeof e[0] === 'string' && e[1] && typeof e[1] === 'object') {
-          this.conversations.set(e[0], { borrowedOn: typeof e[1].borrowedOn === 'string' ? e[1].borrowedOn : null, returned: e[1].returned === true });
-        }
+        if (!Array.isArray(e) || typeof e[0] !== 'string' || !obj(e[1])) continue;
+        const r = e[1];
+        const sep = e[0].indexOf('\u0000');
+        // Only person-stamped records (this version's shape); an older record has no person
+        // and is relearned at the conversation's next turn.
+        if (typeof r.person !== 'string' || !r.person || sep < 0 || e[0].slice(0, sep) !== r.person) continue;
+        this._setConversation(r.person, e[0].slice(sep + 1), {
+          last: typeof r.last === 'string' ? r.last : null,
+          borrowedOn: typeof r.borrowedOn === 'string' ? r.borrowedOn : null,
+          returned: r.returned === true,
+        }, true);
       }
     }
     this.counters = {};
     for (const [k, c] of Object.entries(saved.counters || {})) {
-      if (/^\d{4}-\d{2}-\d{2}$/.test(k) && c && typeof c === 'object') this.counters[k] = { ...c };
+      if (/^\d{4}-\d{2}-\d{2}$/.test(k) && validTs(dayStart(k)) != null && obj(c)) this.counters[k] = { ...c };
     }
     this.lastSweepAt = 0;
     return true;

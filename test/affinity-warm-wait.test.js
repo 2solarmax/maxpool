@@ -50,7 +50,7 @@ test('cloud: a warm borrowed chat still goes home once home has room', () => {
   const { m } = pool([claude('a1'), claude('a2')]);
   hold(m, 'a1', 'q'); hold(m, 'a2', 'p');
   // The chat borrowed a1 (Q's) on this pool; P's own a2 now has room.
-  m.perPerson.noteAcquired({ person: 'p', account: byName(m, 'a1'), family: 'anthropic', key: 's-p:warm', choice: 'borrowed' });
+  m.perPerson.commit(m.perPerson.provisional({ person: 'p', account: byName(m, 'a1'), family: 'anthropic', key: 's-p:warm', choice: 'borrowed' }));
   m.conversationLastAccount.set('s-p:warm', 'a1');
   const r = pinned({ pinWarm: true });
   const t = turn(m, r);

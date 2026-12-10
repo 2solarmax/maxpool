@@ -1305,7 +1305,7 @@ export class AccountManager {
     const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
-    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo };
+    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null };
   }
 
   /** Fail-safe: snap a session's binding back to the pre-migration issuing account
@@ -1342,11 +1342,13 @@ export class AccountManager {
     return ctx;
   }
 
-  /** The conversation's last account on THIS pool; a negotiated link request whose pin is
-   *  the Mac's warm holder names it when this pool has no record (after a restart). */
-  _perPersonLast(requestInfo = {}) {
+  /** This person's conversation's last account on THIS pool. The pool's per-key memory
+   *  counts only when no other person was last served under the key (two people with the
+   *  same system prompt and first message are two conversations); a negotiated link request
+   *  whose pin is the Mac's warm holder names it when this pool has no record (restart). */
+  _perPersonLast(requestInfo = {}, person = null) {
     const key = this._affinityKey(requestInfo);
-    const own = key ? this.conversationLastAccount.get(key) : null;
+    const own = this.perPerson.lastFor(person, key, key ? this.conversationLastAccount.get(key) ?? null : null);
     if (own) return own;
     return requestInfo.pinWarm && requestInfo.pinAccount != null ? String(requestInfo.pinAccount) : null;
   }
@@ -1384,36 +1386,88 @@ export class AccountManager {
       return null;
     }
     const key = this._affinityKey(requestInfo);
-    const last = this._perPersonLast(requestInfo);
     return this.perPerson.choose({
-      person: ctx.person, cfg: ctx.cfg, cands: list, best, last,
-      convo: this.perPerson.conversation(key),
+      person: ctx.person, cfg: ctx.cfg, cands: list, best,
+      last: this._perPersonLast(requestInfo, ctx.person),
+      convo: this.perPerson.conversation(key, ctx.person),
       // A Codex thread is owned by one account: a continuation elsewhere is refused.
       frozen: family === 'codex',
     });
   }
 
-  /** Does this borrowed conversation want its one move home now? (Opens a warm link pin
-   *  to the eligible set; the selection step makes the actual pick.) */
-  _perPersonReturnWanted(ctx, requestInfo = {}) {
+  /** The candidates the selection loop would accept for this request in `family`, outside
+   *  the loop (this pool's own rows; the best priority tier among them): the same hard
+   *  gates, with room and rank. `members` limits them to a link's offered set. Used where a
+   *  decision is needed BEFORE the loop runs (a sticky binding, a warm link pin). */
+  _perPersonCandidates(ctx, requestInfo, family, { members = null, excludedIndexes = new Set(), now = Date.now() } = {}) {
+    const profile = requestInfo.profile || 'claude';
+    const scoringCtx = this._scoringContext();
+    const list = [];
+    for (const a of this.accounts) {
+      if (a.remote || perPersonFamily(a) !== family || excludedIndexes.has(a.index)) continue;
+      if (members && !members.has(a.name)) continue;
+      if (this.perPerson.excludes(a, requestInfo) || !this._isRequestCompatible(a, profile, requestInfo)) continue;
+      const critUnlock = this._criticalUnlock(a, requestInfo, excludedIndexes, null, now);
+      if (!this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: !!critUnlock, model: this._availabilityModel(a, requestInfo), now })) continue;
+      if ((this._softCooling(a, now) || this._pinBusyForNew(a, now)) && !this._holdsRequest(a, requestInfo)) continue;
+      list.push({
+        account: a, critUnlock, priority: this._effectivePriority(a, requestInfo, now),
+        score: this._scoreAccount(a, requestInfo, scoringCtx, critUnlock),
+        room: this._perPersonRoom(a, critUnlock, ctx.cfg), rank: this._perPersonRank(a, now),
+      });
+    }
+    const tier = list.reduce((m, c) => Math.min(m, c.priority), Infinity);
+    return list.filter(c => c.priority === tier);
+  }
+
+  /** Would the per-person step move this request off `held` (an account it is bound or
+   *  pinned to) right now? Computed from the actual candidates — a home that is cooling,
+   *  excluded, outside the offered set or in a worse state is no destination. */
+  _perPersonMovesOff(ctx, requestInfo, held, opts = {}) {
+    const family = perPersonFamily(held);
+    if (!ctx || !held || held.remote || family === 'codex' || !this.perPerson.familyEnabled(ctx.cfg, family)) return null;
+    const cands = this._perPersonCandidates(ctx, requestInfo, family, opts);
+    if (!cands.length) return null;
+    const key = this._affinityKey(requestInfo);
+    const pick = this.perPerson.choose({
+      person: ctx.person, cfg: ctx.cfg, cands, best: held,
+      last: this._perPersonLast(requestInfo, ctx.person),
+      convo: this.perPerson.conversation(key, ctx.person),
+    });
+    return pick && pick.account !== held ? pick : null;
+  }
+
+  /** Does this borrowed conversation want its one move home now, among `members`? (Opens a
+   *  warm link pin to the eligible set; the selection step makes the actual pick.) */
+  _perPersonReturnWanted(ctx, requestInfo = {}, members = null, excludedIndexes = new Set(), now = Date.now()) {
     if (!ctx?.cfg.returnHome) return false;
-    const last = this._perPersonLast(requestInfo);
-    if (!last) return false;
-    const lastRow = this.accounts.find(a => !a.remote && a.name === last);
-    const family = perPersonFamily(lastRow);
-    if (!lastRow || family === 'codex' || !this.perPerson.familyEnabled(ctx.cfg, family)) return false;
+    const last = this._perPersonLast(requestInfo, ctx.person);
+    const lastRow = last ? this.accounts.find(a => !a.remote && a.name === last) : null;
+    if (!lastRow) return false;
     const owner = this.perPerson.ownerOf(last);
     if (owner == null || owner === ctx.person) return false;
-    if (this.perPerson.conversation(this._affinityKey(requestInfo))?.returned) return false;
-    return this.accounts.some(a => !a.remote && a.enabled && perPersonFamily(a) === family
-      && this.perPerson.ownerOf(a.name) === ctx.person && this._perPersonRoom(a, null, ctx.cfg));
+    return this._perPersonMovesOff(ctx, requestInfo, lastRow, { members, excludedIndexes, now })?.kind === 'return-home';
+  }
+
+  /** STICKY MODE: a session binding is accepted before the selection loop. For a named
+   *  person it is left only when the per-person step would place this turn elsewhere: a
+   *  NEW chat bound to another person's account while their own or an unassigned account
+   *  has room, or a borrowed chat's one return home. Explicit pins and native Codex never
+   *  get here (no per-person context); a home with no room keeps the binding. */
+  _perPersonLeavesBound(ctx, requestInfo, bound, excludedIndexes, now) {
+    if (!ctx || !bound || bound.remote) return false;
+    const owner = this.perPerson.routingOwnerOf(bound.name);
+    if (owner == null || owner === ctx.person) return false;
+    const pick = this._perPersonMovesOff(ctx, requestInfo, bound, { excludedIndexes, now });
+    return Boolean(pick && (pick.kind === 'return-home' || (pick.snapshot?.turn === 'new' && pick.kind !== 'borrowed')));
   }
 
   /** LINK (cloud side): the accounts a negotiated pin may be served on. A new Mac sends its
    *  pick plus every eligible row of the same family and tier; this pool intersects with
    *  its own rows. While the Mac's pick is the conversation's warm holder, the pin stays a
-   *  plain pin (the 60 s busy wait keeps working) unless the chat is going home. */
-  _linkPinSet(requestInfo = {}) {
+   *  plain pin (the 60 s busy wait keeps working) unless the actual candidates send the
+   *  chat home. */
+  _linkPinSet(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
     const set = requestInfo.pinEligible;
     if (!set || requestInfo.pinAccount == null) return null;
     const ctx = this.perPerson.context(requestInfo);
@@ -1423,27 +1477,67 @@ export class AccountManager {
     let family = perPersonFamily(pinned);
     if (!family) for (const n of set) { family = perPersonFamily(own(n)); if (family) break; }
     if (!this.perPerson.familyEnabled(ctx.cfg, family)) return null;
-    if (requestInfo.pinWarm && !this._perPersonReturnWanted(ctx, requestInfo)) return null;
     const members = new Set([String(requestInfo.pinAccount)]);
     for (const n of set) if (perPersonFamily(own(n)) === family) members.add(n);
+    if (requestInfo.pinWarm && !this._perPersonReturnWanted(ctx, requestInfo, members, excludedIndexes, now)) return null;
     return members;
   }
 
+  /** At acquire: the PENDING placement of this attempt. A named caller always gets one (the
+   *  served line); a per-person request also gets its provisional claim. Nothing is booked
+   *  until commitPerPersonServed (first deliverable byte); releaseAccount discards it. */
   _perPersonAcquired(requestInfo = {}, account) {
     requestInfo._perPerson = null;
+    const prev = requestInfo._ppPending;
+    if (prev && !prev.done) { prev.done = true; this.perPerson.discard(prev.prov); }
+    requestInfo._ppPending = null;
+    if (requestInfo.caller == null) return;
+    let prov = null;
     const ctx = this.perPerson.context(requestInfo);
     const family = perPersonFamily(account);
-    if (!ctx || account.remote || !this.perPerson.familyEnabled(ctx.cfg, family)) return;
-    if (requestInfo.nativeCodexOwner || requestInfo.nativeCodexClient) return;
-    const now = requestInfo.now ?? Date.now();
-    this.perPerson.maintain(now, ctx.cfg);
-    const hops = Number.parseInt(requestInfo.pinHop ?? '0', 10) || 0;
-    const category = requestInfo.pinAccount == null ? 'direct'
-      : requestInfo.pinEligible ? 'negotiated' : (hops > 0 ? 'legacy-pin' : 'explicit-pin');
-    const choice = requestInfo._ppChoice?.account === account.name ? requestInfo._ppChoice.kind : null;
-    requestInfo._perPerson = this.perPerson.noteAcquired({
-      person: ctx.person, account, family, key: this._affinityKey(requestInfo), choice, category, now,
-    });
+    if (ctx && !account.remote && this.perPerson.familyEnabled(ctx.cfg, family)
+      && !requestInfo.nativeCodexOwner && !requestInfo.nativeCodexClient) {
+      const now = requestInfo.now ?? Date.now();
+      this.perPerson.maintain(now, ctx.cfg);
+      const hops = Number.parseInt(requestInfo.pinHop ?? '0', 10) || 0;
+      const category = requestInfo.pinAccount == null ? 'direct'
+        : requestInfo.pinEligible ? 'negotiated' : (hops > 0 ? 'legacy-pin' : 'explicit-pin');
+      const ch = requestInfo._ppChoice?.account === account.name ? requestInfo._ppChoice : null;
+      prov = this.perPerson.provisional({
+        person: ctx.person, account, family, key: this._affinityKey(requestInfo), choice: ch?.kind ?? null,
+        category, snapshot: ch?.snapshot ?? null, countTokens: Boolean(requestInfo.isCountTokens),
+      });
+    }
+    requestInfo._ppPending = { caller: requestInfo.caller, account, prov, done: false };
+  }
+
+  /** The answer's FIRST deliverable byte (never a heartbeat, never response headers alone)
+   *  reached the client from `account`'s attempt: book it once — the served line, the claim,
+   *  last use, the borrow and the one return home. Idempotent; a stale or foreign attempt
+   *  is ignored. A forwarded count_tokens books the service, never the conversation. */
+  commitPerPersonServed(requestInfo, account = null) {
+    const pending = requestInfo?._ppPending;
+    if (!pending || pending.done) return false;
+    if (account && pending.account !== account) return false;
+    pending.done = true;
+    try {
+      const now = requestInfo.now ?? Date.now();
+      const info = pending.prov ? this.perPerson.commit(pending.prov, now) : null;
+      requestInfo._perPerson = info;
+      this.perPerson.noteServed({ caller: pending.caller, account: pending.account, info, now });
+    } catch (e) {
+      console.error(`[Maxpool] per-person bookkeeping failed: ${e.message}`);
+    }
+    return true;
+  }
+
+  /** Release-time half: an attempt that never delivered gives back its provisional claim
+   *  (and only its own share of it). */
+  _perPersonReleased(lease) {
+    const pending = lease?.ppPending;
+    if (!pending || pending.done) return;
+    pending.done = true;
+    this.perPerson.discard(pending.prov);
   }
 
   /** LINK (Mac side): the cloud rows a negotiated pin may be served on — the pick first,
@@ -1659,6 +1753,7 @@ export class AccountManager {
    */
   releaseAccount(lease, outcome = {}) {
     if (!lease?.account) return;
+    this._perPersonReleased(lease);
     this.settleSessionProviderAttempt(lease);
     if (lease.comparison) {
       const { alternative } = lease.comparison;
@@ -2515,7 +2610,7 @@ export class AccountManager {
     const head = this._coldHeldTicket(ticket)
       ? this.queueState.waiting[0]
       : this.queueState.waiting.find(t => !this._coldHeldTicket(t));
-    if (!head || head.id === ticket.id) {
+    if (!head || head.id === ticket.id || this._exclusiveRowFreeFor(ticket, head)) {
       // fast path: unchanged FIFO
     } else {
       const waited = Date.now() - (ticket.queuedAt ?? Date.now());
@@ -3497,8 +3592,11 @@ export class AccountManager {
     const scoringCtx = this._scoringContext();
     // Per-person link protocol: which accounts a negotiated pin may use on THIS selection
     // (null = a plain pin, today's behaviour; always null with the switch off).
-    if (requestInfo.pinEligible) requestInfo.pinSetActive = this._linkPinSet(requestInfo);
+    if (requestInfo.pinEligible) requestInfo.pinSetActive = this._linkPinSet(requestInfo, excludedIndexes, now);
     if (requestInfo._ppChoice) requestInfo._ppChoice = null;
+    // A pin's refusal evidence describes THIS selection only, never an earlier scan.
+    requestInfo.pinRefusedBusy = false;
+    requestInfo.pinRefusal = null;
 
     // Fail-safe retry pin: steer this request's remaining retry/queue chain onto a
     // specific account (the pre-migration issuer, after a cross-account thinking
@@ -3536,7 +3634,10 @@ export class AccountManager {
     const bound = isStickyMode
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
-    if (bound) {
+    // PER-PERSON (sticky): the binding is not accepted when the per-person step would place
+    // this turn elsewhere (a new chat with own/unassigned room; a borrowed chat's one return).
+    const stickyPpCtx = bound ? this._perPersonSelectContext(requestInfo, now) : null;
+    if (bound && !this._perPersonLeavesBound(stickyPpCtx, requestInfo, bound, excludedIndexes, now)) {
       // Warmup-pull: onboard a freshly-ADDED account (added mid-session, no reload)
       // by DIRECTLY re-homing this migration-safe session onto the warming account,
       // before the sticky "stay bound" return. Directed (not via the score loop) so
@@ -3710,7 +3811,7 @@ export class AccountManager {
       if (ppCands && best && !(home && best.name === home.name && requestInfo.returnedHome)) {
         const pp = this._perPersonPick(ppCtx, requestInfo, best, bestPriority, ppCands, now);
         if (pp) {
-          requestInfo._ppChoice = { account: pp.account.name, kind: pp.kind };
+          requestInfo._ppChoice = { account: pp.account.name, kind: pp.kind, snapshot: pp.snapshot };
           if (pp.account !== best) {
             const cand = ppCands.find(c => c.account === pp.account);
             best = pp.account;
@@ -4098,7 +4199,7 @@ export class AccountManager {
     const coldHeld = isClaudeAccount(account) && this._coldClaudeHold(requestInfo);
     if (
       !providerLike
-      && this.queueState.waiting.some(t => !this._coldHeldTicket(t))
+      && this.queueState.waiting.some(t => !this._coldHeldTicket(t) && !this.perPerson.excludes(account, t.requestInfo || {}))
       && !requestInfo.queueTicket
       && !requestInfo.queueAdmitted
     ) return false;
@@ -4145,6 +4246,21 @@ export class AccountManager {
    *  alone is not enough (red-team r2): when the hold releases early — every GLM row
    *  went dead mid-wait — the ticket becomes an ordinary fair waiter again at once,
    *  instead of staying invisible to the head pick until the cap expires. */
+  /** PER-PERSON EXCLUSIVE (fairness): an account marked exclusive serves only its person,
+   *  so a waiter kept off it is no competitor for it. True when `ticket`'s caller has such
+   *  a row available now that `head` may not use: the ticket is admitted past that head at
+   *  once instead of after the 60 s head-skip. FIFO between callers who can compete for the
+   *  same row is unchanged. */
+  _exclusiveRowFreeFor(ticket, head, now = Date.now()) {
+    const ri = ticket?.requestInfo;
+    const hri = head?.requestInfo;
+    if (!ri || !hri) return false;
+    const profile = ri.profile || 'claude';
+    return this.accounts.some(a => !a.remote && this.perPerson.excludes(a, hri) && !this.perPerson.excludes(a, ri)
+      && this._isRequestCompatible(a, profile, ri)
+      && this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false, model: this._availabilityModel(a, ri), now }));
+  }
+
   _coldHeldTicket(t, now = Date.now()) {
     const started = t?.requestInfo?._coldHoldStartedAt;
     if (started == null) return false;
@@ -5062,13 +5178,9 @@ export class AccountManager {
     if (requestInfo.isCountTokens) return;
     requestInfo._notedServed = account.name;
     requestInfo._servedAt = Date.now();
-    // One line per served request with the person's pool label and the account (SC 1),
-    // with the switch on or off; plus the per-account and per-person counts.
-    try {
-      this.perPerson.noteServed({ caller: requestInfo.caller, account, info: requestInfo._perPerson, now: requestInfo.now ?? requestInfo._servedAt });
-    } catch (e) {
-      console.error(`[Maxpool] per-person bookkeeping failed: ${e.message}`);
-    }
+    // The per-person booking (served line, claim, return home) is NOT made here: this runs
+    // on 2xx response headers, before a byte of the answer. commitPerPersonServed does it
+    // at the first deliverable payload.
     const providerKey = accountFamily(account);
     const providerKeyForConversation = this._providerConversationKey(requestInfo);
     if (providerKeyForConversation && !this.conversationProvider.has(providerKeyForConversation)) {

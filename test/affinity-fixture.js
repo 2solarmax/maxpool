@@ -42,7 +42,9 @@ export const codexReq = (caller, conv, over = {}) => ri(caller, conv, {
   onlyProvider: 'codex', openAIModel: CODEX_MODEL, codexCompatible: true, path: '/v1/messages', ...over,
 });
 
-/** One served turn. Returns { name, kind, logs, lease, info }. `keep` leaves it in flight. */
+/** One served turn the way the server runs it: acquire, 2xx headers
+ *  (noteConversationServed), first deliverable byte (commitPerPersonServed), release.
+ *  Returns { name, kind, logs, lease, info }. `keep` leaves it in flight. */
 export function turn(m, r, { keep = false, excluded } = {}) {
   const logs = [];
   const orig = console.log;
@@ -50,7 +52,7 @@ export function turn(m, r, { keep = false, excluded } = {}) {
   let lease;
   try {
     lease = m.acquireAccount(r, excluded);
-    if (lease) m.noteConversationServed(r, lease.account);
+    if (lease) { m.noteConversationServed(r, lease.account); m.commitPerPersonServed(r, lease.account); }
   } finally { console.log = orig; }
   if (lease && !keep) m.releaseAccount(lease, { status: 200, success: true });
   return { name: lease?.account.name ?? null, kind: r._perPerson?.kind ?? null, logs, lease, info: r._perPerson };
