@@ -1976,6 +1976,10 @@ export class TUI {
       // STICKY BUSY WAIT (2026-11-15): how long a conversation waits for its own busy
       // account before moving (a move re-writes its whole prompt cache).
       this._cycleStickyBusyBudget();
+    } else if (k === 'e' || k === 'E') {
+      // PER-PERSON ROUTING switch (owner 2026-12-10): on = each teammate's chats run on
+      // their own accounts while there is room; off = today's routing exactly.
+      this._togglePerPerson();
     } else if (k === 'w' || k === 'W') {
       // WEEKLY-AWARE SCORING (2026-09-16): fold weekly utilization into the routing
       // score, not just the 5h session. Without it, an account at 89% weekly with a
@@ -2110,6 +2114,22 @@ export class TUI {
     this._addLog(next
       ? 'Weekly-aware routing: ON — accounts near their weekly limit rank last, all day'
       : 'Weekly-aware routing: OFF — score sees only the 5h session window again');
+  }
+
+  /** Per-person routing on/off (routing.perPerson.enabled). Read live by the router, so
+   *  the next request follows it; saved with the pin so a restart keeps it. */
+  async _togglePerPerson() {
+    const previous = this.config.routing;
+    const next = this.am.perPerson?.config?.().enabled === false;
+    this.config.routing = { ...(previous || {}), perPerson: { ...(previous?.perPerson || {}), enabled: next } };
+    try {
+      await this.saveConfig(this.config);
+    } catch (e) {
+      this.config.routing = previous;
+      this._addLog(`Could not save: ${e.message}`);
+      return;
+    }
+    this._addLog(next ? 'Per-person routing on' : 'Per-person routing off');
   }
 
   static STICKY_BUSY_STEPS = [15_000, 30_000, 60_000, 120_000, 0];
@@ -2877,7 +2897,7 @@ export class TUI {
 
   async _setAutomaticRouting() {
     const previous = this.config.routing;
-    this.config.routing = { mode: 'automatic', preferredAccount: null };
+    this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
     try {
       await this.saveConfig(this.config);
     } catch (error) {
@@ -2894,7 +2914,7 @@ export class TUI {
       throw new Error(`Claude account "${name}" must be enabled before it can be preferred`);
     }
     const previous = this.config.routing;
-    this.config.routing = { mode: 'preferred', preferredAccount: name };
+    this.config.routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
     try {
       await this.saveConfig(this.config);
     } catch (error) {
@@ -2984,7 +3004,7 @@ export class TUI {
     const previousRouting = this.config.routing;
     const resetsRouting = !enabled && this.config.routing?.preferredAccount === account.name;
     if (resetsRouting) {
-      this.config.routing = { mode: 'automatic', preferredAccount: null };
+      this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
     }
     try {
       await this.saveConfig(this.config, { before: entry, after: entry, fields: ['enabled'] });
@@ -3026,7 +3046,7 @@ export class TUI {
     const [removedConfig] = this.config[configArray].splice(configIndex, 1);
     const previousRouting = this.config.routing;
     if (this.config.routing?.preferredAccount === name) {
-      this.config.routing = { mode: 'automatic', preferredAccount: null };
+      this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
     }
     let removedOnDisk;
     try {
@@ -3168,6 +3188,8 @@ export class TUI {
       try { mode = readFileSync(homedir() + '/.config/rc-gate-route', 'utf8').trim() || 'pool'; } catch { /* absent = pool */ }
       routing += mode === 'direct' ? `  ·  Claude Code: ${red('DIRECT (pool bypassed)')}` : `  ·  Claude Code: ${green('pool')}`;
     } catch { /* display-only */ }
+    // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off.
+    if (this.am.perPerson?.config?.().enabled === false) routing += `  ·  ${yellow('Per-person routing off')}`;
     // Cross-provider fallback policy — only meaningful when GLM/Kimi providers are in
     // the pool (profile=all). never=strict pin (yellow), when-exhausted=default (cyan),
     // always=peer (green).
@@ -4624,7 +4646,8 @@ export class TUI {
         }
         // The pin and the account-cap pointer live in the DETAIL block above this line
         // (_renderRoutingDetail) — one footer line cannot carry them without truncating.
-        return ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${peakPart}  ${bold('Esc')} Back`;
+        const perPersonPart = `  ${bold('e')} Per-person: ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')}`;
+        return ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${peakPart}${perPersonPart}  ${bold('Esc')} Back`;
       }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {

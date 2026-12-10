@@ -782,6 +782,8 @@ async function serverWorkerCommand() {
   // final flush and restores fully (the reported zero-request case).
   if (savedState?.runtimeProviders) accountManager.restoreRuntimeProviders(savedState.runtimeProviders);
   if (savedState?.callerStats) accountManager.restoreCallerStats?.(savedState.callerStats);
+  // Per-person assignments + last use (unreadable or missing = relearn from traffic).
+  if (savedState?.perPerson) accountManager.restorePerPersonState?.(savedState.perPerson);
 
   // ── config-sourced providers (GCP Secret Manager) ──────────────────────────
   // Provider keys (GLM, Kimi) defined in the config's `providers` section, each
@@ -898,6 +900,9 @@ async function serverWorkerCommand() {
           callerStats: accountManager.exportCallerStats?.() || {},
           // 24h efficiency rollup (hourly buckets) — the Cache line's long window.
           efficiencyHours: accountManager.exportEfficiencyHours?.() || null,
+          // PER-PERSON ROUTING: account assignments, last use and per-person use, so a
+          // restart keeps who holds which account (SC 6). Same guarded payload.
+          perPerson: accountManager.exportPerPersonState?.() || null,
           // Last-good remote identity maps — the boot-time single-writer guard reads
           // these (see restore above). Rides the same generation-guarded payload.
           poolIdentities: accountManager.exportPoolIdentities?.() || null,
@@ -1548,9 +1553,13 @@ async function serverWorkerCommand() {
         if (entry) entry.autoRedeemReset = autoRedeemReset;
       },
       saveConfig: (_config, accountChange) => atomicConfigUpdate(diskConfig => {
+        // routing.perPerson (the per-person switch + settings, TUI routing `e`) is written
+        // with the pin; without it a toggle would live in memory and revert on restart.
+        const perPerson = config.routing?.perPerson !== undefined ? config.routing.perPerson : diskConfig.routing?.perPerson;
         diskConfig.routing = {
           mode: config.routing?.mode || 'automatic',
           preferredAccount: config.routing?.preferredAccount || null,
+          ...(perPerson !== undefined ? { perPerson } : {}),
         };
         // Persist live-toggled scheduler policy (e.g. the cross-provider fallback
         // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
@@ -1769,6 +1778,8 @@ async function serverWorkerCommand() {
     }
     accountManager.restoreSessionProviders(finalState?.sessionProviders);
     accountManager.restoreNativeCodexConversationOwners(finalState?.nativeCodexConversationOwners);
+    // The old worker's final assignments (it may have claimed accounts after our boot).
+    if (finalState?.perPerson) accountManager.restorePerPersonState?.(finalState.perPerson);
   };
 
   const becomePrimary = async ({ viaTakeover }) => {
@@ -2860,6 +2871,14 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
   let added = 0;
   for (const diskAcct of diskConfig.accounts) {
     const memIdx = findAccountConfigIndex(memConfig.accounts, diskAcct);
+    // Per-person hand settings (accounts[].assignedTo / exclusive) follow the disk,
+    // including their removal, whatever else this entry carries.
+    if (memIdx >= 0) {
+      const mem = memConfig.accounts[memIdx];
+      for (const key of ['assignedTo', 'exclusive']) {
+        if (diskAcct[key] === undefined) delete mem[key]; else mem[key] = diskAcct[key];
+      }
+    }
 
     if (memIdx < 0) {
       // The normal enrollment path gives new owners distinct names. A hand-edited
@@ -2949,16 +2968,19 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
   }
+  // routing.perPerson rides along: a hand edit applies within one sync, no restart.
+  const syncedPerPerson = diskConfig.routing?.perPerson !== undefined ? diskConfig.routing.perPerson : memConfig.routing?.perPerson;
   memConfig.routing = {
     mode: diskConfig.routing?.mode || 'automatic',
     preferredAccount: diskConfig.routing?.preferredAccount || null,
+    ...(syncedPerPerson !== undefined ? { perPerson: syncedPerPerson } : {}),
   };
   const preferredApplied = accountManager.setRoutingMode(
     memConfig.routing.mode,
     memConfig.routing.preferredAccount,
   );
   if (memConfig.routing.mode === 'preferred' && !preferredApplied) {
-    memConfig.routing = { mode: 'automatic', preferredAccount: null };
+    memConfig.routing = { ...memConfig.routing, mode: 'automatic', preferredAccount: null };
   }
 
   // Config PROVIDERS (GLM/Kimi) sync too. Without this a provider added to config —
