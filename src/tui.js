@@ -20,6 +20,7 @@ import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
+import { cleanLabel, perPersonFamily } from './per-person-routing.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -218,6 +219,34 @@ const FIVE_HOUR_COL_FITS_W = 139;
 const show5hColumn = W => W >= FIVE_HOUR_COL_FITS_W;
 const fiveHourColSpan = W => (show5hColumn(W) ? FIVE_HOUR_RST_W + 1 : 0);
 
+// PER-PERSON ROUTING columns (owner 2026-12-10). Four cells between the reset cells and the
+// quota bars, in this order, each FIXED width so the header and every row line up. The words
+// are the Final Copy table of the per-person routing task: "Assigned to", "Used by",
+// "Next renewal", "Next charge" ("Serving" already means a request count, so it is not reused).
+const PERSON_COLS = [
+  { key: 'assigned', label: 'Assigned to', w: 13 },   // name, then ' only' when exclusive
+  { key: 'usedBy', label: 'Used by', w: 22 },         // 'alice, bob (borrowed)'
+  { key: 'renewal', label: 'Next renewal', w: 16 },   // '2027-01-14', or '2026-11-02 stale'
+  { key: 'charge', label: 'Next charge', w: 11 },     // 'USD 200'
+];
+/** The per-person columns that fit at width W, in order. Same rule as the 5hR column: a column
+ *  is shown only where it costs no quota-bar width (MEASURED against barLayout: from
+ *  fixedStart + FULL_BARS_W the bars keep 11 cells each). Each later column needs the room of
+ *  all the earlier ones, so the set only ever grows from the left; at 80 columns it is empty. */
+function personCols(W) {
+  const shown = [];
+  let span = 0;
+  for (const col of PERSON_COLS) {
+    if (W < fixedStart(W) + span + col.w + 1 + FULL_BARS_W) break;
+    shown.push(col);
+    span += col.w + 1;
+  }
+  return shown;
+}
+function personColSpan(W) {
+  return personCols(W).reduce((n, c) => n + c.w + 1, 0);
+}
+
 function acctHeader(W) {
   const quota = W >= 88 ? 'Quota (used% · resets-in)' : 'Quota';
   return ROW_PREFIX
@@ -229,6 +258,7 @@ function acctHeader(W) {
     + 'MRst'.padEnd(MRST_W) + ' '
     + 'ARst'.padEnd(ARST_W) + ' '
     + (show5hColumn(W) ? '5hR'.padEnd(FIVE_HOUR_RST_W) + ' ' : '')
+    + personCols(W).map(c => c.label.padEnd(c.w) + ' ').join('')
     + quota;
 }
 
@@ -252,12 +282,16 @@ function lpadVis(s, w) {
  * When no account reports a session window, the session bar is left out: the
  * weekly bar always shows and the Fable bar joins it from 112 columns.
  */
-const barStart = width => ROW_PREFIX.length + nameWidth(width) + 1 + CACHE_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + fiveHourColSpan(width) + 1 + 'Ses '.length;
+const fixedStart = width => ROW_PREFIX.length + nameWidth(width) + 1 + CACHE_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + fiveHourColSpan(width) + 1 + 'Ses '.length;
+const barStart = width => fixedStart(width) + personColSpan(width);
 const BAR_GAP = '  Wk  '.length;
 const BAR_MIN_W = 5;
 const BAR_MAX_W = 20;
 const FABLE_BAR_MIN_W = 9;
 const THREE_BAR_MAX_W = 11;
+// Three quota bars at their full width (three bars stop growing at THREE_BAR_MAX_W) plus the
+// two gaps between them: the room the bars keep once the columns are in.
+const FULL_BARS_W = 3 * THREE_BAR_MAX_W + 2 * BAR_GAP;
 function barLayout(W, showSession = true) {
   const showBoth = W >= 70 || !showSession;
   const others = (showSession ? 1 : 0) + (showBoth ? 1 : 0);
@@ -454,6 +488,107 @@ function fiveHourResetCell(account, now = Date.now()) {
   if (text.length > FIVE_HOUR_RST_W) text = String(live.length);
   if (stale && (text + '?').length <= FIVE_HOUR_RST_W) text += '?';
   return rpad(stale ? gray(text) : green(text), FIVE_HOUR_RST_W);
+}
+
+// ── Per-person routing cells (Assigned to / Used by / Next renewal / Next charge) ──────────
+// ONE function per cell, the same on every provider row (Claude, ChatGPT, GLM): an empty cell is
+// always a dim en dash, never a default price or a guessed owner.
+const NO_DATA = '–';
+const noData = w => rpad(gray(NO_DATA), w);
+const clipText = (text, w) => (text.length <= w ? text : text.slice(0, Math.max(0, w - 1)) + '…');
+
+/** What the router knows about this row: the person it belongs to and the people it served in the
+ *  last 10 minutes. A cloud mirror row shows what its cloud reported (null from an older cloud, or
+ *  while the link is down — shown as an en dash, never guessed). */
+function personStatusFor(am, account, now) {
+  if (!account) return null;
+  if (account.remote) return account.remoteAssignment || null;
+  if (!perPersonFamily(account) || typeof am?.perPerson?.accountStatus !== 'function') return null;
+  return am.perPerson.accountStatus(account, now);
+}
+
+/** 'alice' or 'alice only' (exclusive: nobody else is ever placed on it). */
+function assignedCell(status, w) {
+  const name = status?.assignedTo ? cleanLabel(status.assignedTo) : '';
+  if (!name) return noData(w);
+  const only = status.exclusive === true;
+  return rpad(clipText(name, only ? w - ' only'.length : w) + (only ? ' ' + yellow('only') : ''), w);
+}
+
+/** The people served in the last 10 minutes, the assigned person first. A name that is not the
+ *  assigned person reads '(borrowed)'. When the list outgrows the cell the rest collapse to '+N'. */
+function usedByCell(status, w) {
+  const home = status?.assignedTo ? cleanLabel(status.assignedTo) : null;
+  const items = (Array.isArray(status?.usedBy) ? status.usedBy : [])
+    .map(u => ({ person: cleanLabel(u?.person), borrowed: u?.borrowed === true }))
+    .filter(u => u.person)
+    .map(u => ({ ...u, borrowed: u.borrowed || (home != null && u.person !== home) }))
+    .sort((a, b) => Number(a.borrowed) - Number(b.borrowed));
+  if (!items.length) return noData(w);
+  const MARK = ' (borrowed)';
+  const plain = i => i.person + (i.borrowed ? MARK : '');
+  const styled = i => i.person + (i.borrowed ? ' ' + yellow('(borrowed)') : '');
+  const out = [];
+  let used = 0;
+  for (let n = 0; n < items.length; n++) {
+    const need = (out.length ? 2 : 0) + plain(items[n]).length;
+    const reserve = n < items.length - 1 ? ' +99'.length : 0;
+    if (used + need + reserve > w) break;
+    out.push(styled(items[n]));
+    used += need;
+  }
+  if (!out.length) {
+    // Even the first name alone is too long: clip the name and keep its marker.
+    const first = items[0];
+    const room = w - (first.borrowed ? MARK.length : 0);
+    if (room < 2) return rpad(clipText(plain(first), w), w);
+    return rpad(styled({ ...first, person: clipText(first.person, room) }), w);
+  }
+  const hidden = items.length - out.length;
+  return rpad(out.join(', ') + (hidden > 0 ? gray(` +${hidden}`) : ''), w);
+}
+
+/** The subscription whose date is next: the soonest one still ahead, else the latest one that has
+ *  passed (shown as stale). Only a subscription with a known renewal date counts: that date is when
+ *  its price is charged, and a price with no date is not a "next charge". */
+function nextTerm(terms, now) {
+  const today = new Date(now).toISOString().slice(0, 10);
+  const dated = (Array.isArray(terms) ? terms : []).filter(t => t && typeof t.nextRenewal === 'string');
+  const ahead = dated.filter(t => t.nextRenewal >= today).sort((a, b) => (a.nextRenewal < b.nextRenewal ? -1 : 1));
+  if (ahead.length) return { term: ahead[0], stale: false };
+  const past = dated.sort((a, b) => (a.nextRenewal < b.nextRenewal ? 1 : -1));
+  return past.length ? { term: past[0], stale: true } : null;
+}
+
+/** 'Next renewal' cell: the date, or 'date stale' when it has already passed (the source was not
+ *  updated; an upcoming date it is not). Same word as the probe note ("stale") on the same row. */
+function renewalCell(terms, now, w) {
+  const next = nextTerm(terms, now);
+  if (!next) return noData(w);
+  return rpad(next.stale ? gray(`${next.term.nextRenewal} stale`) : next.term.nextRenewal, w);
+}
+
+/** 'Next charge' cell: the price of that subscription with its currency ('USD 200'), the renew price
+ *  when the source has one. Empty when the price is unknown: a default plan price is never shown. */
+function chargeCell(terms, now, w) {
+  const next = nextTerm(terms, now);
+  const price = next?.term.price;
+  if (!next || !Number.isFinite(price)) return noData(w);
+  const text = clipText([next.term.currency, price].filter(x => x != null).join(' '), w);
+  return rpad(next.stale ? gray(text) : text, w);
+}
+
+/** The cells for the columns that fit, each preceded by its gap, ready to append to the reset cells. */
+function personCells(cols, status, terms, now = Date.now()) {
+  let out = '';
+  for (const c of cols) {
+    const cell = c.key === 'assigned' ? assignedCell(status, c.w)
+      : c.key === 'usedBy' ? usedByCell(status, c.w)
+      : c.key === 'renewal' ? renewalCell(terms, now, c.w)
+      : chargeCell(terms, now, c.w);
+    out += ' ' + cell;
+  }
+  return out;
 }
 
 function codexLoginArgs(cli, name, account) {
@@ -881,7 +1016,7 @@ export function applyProviderEnabledToConfig(config, name, enabled) {
   return { changed: true, previous };
 }
 
-export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart };
+export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm };
 
 function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -3179,6 +3314,9 @@ export class TUI {
       // and cross-provider fragments off the right edge at 120 columns.
       routing = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
     }
+    // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off. It sits right
+    // after the mode label so it still shows whole at 80 columns, where the line is cut.
+    if (this.am.perPerson?.config?.().enabled === false) routing += `  ·  ${yellow('Per-person routing off')}`;
     // WHERE CLAUDE CODE ROUTES (owner 2026-11-01: "can the app show where the Claude
     // Code app is routing to now?"). Reads the same switch file rc-gate re-reads per
     // request, so the header always agrees with the live path. Direct mode is RED —
@@ -3188,8 +3326,6 @@ export class TUI {
       try { mode = readFileSync(homedir() + '/.config/rc-gate-route', 'utf8').trim() || 'pool'; } catch { /* absent = pool */ }
       routing += mode === 'direct' ? `  ·  Claude Code: ${red('DIRECT (pool bypassed)')}` : `  ·  Claude Code: ${green('pool')}`;
     } catch { /* display-only */ }
-    // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off.
-    if (this.am.perPerson?.config?.().enabled === false) routing += `  ·  ${yellow('Per-person routing off')}`;
     // Cross-provider fallback policy — only meaningful when GLM/Kimi providers are in
     // the pool (profile=all). never=strict pin (yellow), when-exhausted=default (cyan),
     // always=peer (green).
@@ -3753,6 +3889,16 @@ export class TUI {
         ? renderCell(aCore, expirySuffix(aN, soonestG), aN, ARST_W, unknownOnly)
         : rpad(gray('0'), ARST_W);
       resetsCell = mCell + ' ' + aCell + fiveHourCol;
+    }
+
+    // PER-PERSON columns ride at the end of the reset cells on EVERY row type, like 5hR, so all
+    // rows stay aligned. Present only at widths where they cost no quota-bar width.
+    const shownPersonCols = personCols(width);
+    if (shownPersonCols.length) {
+      const nowMs = Date.now();
+      const needTerms = shownPersonCols.some(c => c.key === 'renewal' || c.key === 'charge');
+      resetsCell += personCells(shownPersonCols, personStatusFor(this.am, a, nowMs),
+        needTerms ? subscriptionTermsFor(this.config, a) : [], nowMs);
     }
 
     if (a.type === 'provider') {
@@ -4579,6 +4725,7 @@ export class TUI {
       out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
     }
     out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}`);
+    out.push(` ${bold('e')} Per-person routing  ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')} ${dim('— each person\'s chats stay on their own accounts')}`);
     if (this.am.accounts.some(a => a.provider === 'codex')) {
       const label = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'Stay on ChatGPT' : 'Allow provider switches';
       out.push(` ${bold('o')} ChatGPT sessions  ${cyan(label)}`);
@@ -4647,7 +4794,7 @@ export class TUI {
         // The pin and the account-cap pointer live in the DETAIL block above this line
         // (_renderRoutingDetail) — one footer line cannot carry them without truncating.
         const perPersonPart = `  ${bold('e')} Per-person: ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')}`;
-        return ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${peakPart}${perPersonPart}  ${bold('Esc')} Back`;
+        return ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${perPersonPart}${peakPart}  ${bold('Esc')} Back`;
       }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {
