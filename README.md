@@ -214,6 +214,8 @@ Routing changes do not move requests already in flight.
 
 **Per-person routing** (team pools with `proxy.clients`). Each account belongs to at most one teammate per provider family, learned from use. A new chat goes to the person's own account when it has room, otherwise to an unassigned account (which becomes theirs), otherwise to a teammate's account at once — never a wait. A chat that had to use a teammate's account stays there and moves back once, at its next turn after the person's own account has room. Running chats are never moved for this. `e` on the routing screen (`m`) turns it off and on; off is the routing from before this setting existed. Each served request is logged as `[Maxpool] served person=<name> account=<account> …`, and `maxpool status` shows each account's assignment and who it served lately.
 
+On a terminal 153 columns or wider the accounts table adds **Assigned to** (the person the account belongs to, with `only` when it is exclusive) and, from 176, **Used by** (the people it served in the last 10 minutes, with `(borrowed)` after anyone who is not the assigned person). From 193 it adds **Next renewal** and from 205 **Next charge**, read from the private subscription details above: a live z.ai probe for GLM, the registry file for Claude and ChatGPT. A renewal date that has already passed reads `stale`, and a charge shows only beside a known renewal date. Anything unknown is `–`, never a default price. On a Mac, cloud rows show the cloud's assignment (`–` from an older cloud). Narrower terminals are unchanged, and the header reads `Per-person routing off` while the switch is off.
+
 ### Run Claude Code through the proxy
 
 ```bash

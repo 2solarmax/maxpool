@@ -50,6 +50,21 @@ Observability: one `[Maxpool] served person=… account=… family=… placement
 served request (no prompt text, no session ids); status carries each account's assignment,
 who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d, plus
 7-day counts of borrowed turns, return-home moves and legacy pins.
+Terminal view: the accounts table adds four fixed-width columns between the reset cells and
+the quota bars, in the Final Copy words: "Assigned to" (name, plus "only" when exclusive),
+"Used by" (people served in the last 10 minutes, "(borrowed)" after anyone who is not the
+assigned person, "+N" when the list outgrows the cell), "Next renewal" and "Next charge". Each
+shows only where it costs no quota-bar width (the 5hR rule, measured against barLayout): 153,
+176, 193 and 205 columns; below 153 the table is what it was. An empty cell is an en dash, never
+a default price. Renewal and charge reuse `subscriptionTermsFor`: the soonest renewal date still
+ahead (else the latest past one, greyed and marked "stale"), and that subscription's renew price
+or price with its currency; a price with no renewal date shows an en dash because it is not a
+"next charge". A Mac's cloud rows show the cloud's assignment from the link status, else an en
+dash. The header names the switch ("Per-person routing off") right after the routing mode so it
+shows whole at 80 columns; the routing screen gets a detail line "e Per-person routing on/off"
+(the footer fragment is cut off by the peak controls on a narrow terminal) and the key moved
+ahead of the peak controls in the footer. The web screen (screen.html) is a card view and has
+no such table, so it is unchanged.
 Branch: feat/per-person-routing.
 
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
