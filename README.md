@@ -212,6 +212,8 @@ Routing modes:
 
 Routing changes do not move requests already in flight.
 
+**Per-person routing** (team pools with `proxy.clients`). Each account belongs to at most one teammate per provider family, learned from use. A new chat goes to the person's own account when it has room, otherwise to an unassigned account (which becomes theirs), otherwise to a teammate's account at once — never a wait. A chat that had to use a teammate's account stays there and moves back once, at its next turn after the person's own account has room. Running chats are never moved for this. `e` on the routing screen (`m`) turns it off and on; off is the routing from before this setting existed. Each served request is logged as `[Maxpool] served person=<name> account=<account> …`, and `maxpool status` shows each account's assignment and who it served lately.
+
 ### Run Claude Code through the proxy
 
 ```bash
@@ -558,6 +560,14 @@ TEAMCLAUDE_CONFIG=./my-config.json maxpool server
 | `queue.pollMs` | How often queued requests check for a recovered account/provider |
 | `queue.heartbeatMs` | SSE heartbeat interval for queued streaming requests; defaults to 10s so Claude Code keeps the queued connection alive |
 | `shutdown.drainTimeoutMs` | Maximum time quit/Ctrl-C waits for active requests before exiting |
+| `routing.perPerson.enabled` | Per-person routing on a team pool (one with `proxy.clients`): each teammate's new chats go to that person's own accounts while they have room. Defaults to `true`; `false` is the routing from before this setting existed. Toggle with `e` on the routing screen |
+| `routing.perPerson.retentionDays` | Days an account stays a person's after their last use; defaults to `7` |
+| `routing.perPerson.resizeHours` | How often each person's share of accounts is re-sized from the last 7 days' use; defaults to `24` |
+| `routing.perPerson.room.inFlight` / `room.reserveInFlight` | An own account "has room" below this many requests in flight; defaults to `6`, and `4` on an account in its weekly reserve |
+| `routing.perPerson.returnHome` | A chat that had to use another person's account moves back once its own account has room; defaults to `true` |
+| `routing.perPerson.families` | Which provider families are routed per person: any of `anthropic`, `codex`, `zai`; defaults to all three |
+| `accounts[].assignedTo` | Give this account to a teammate by hand (a `proxy.clients` name); overrides what was learned. Also on `providers[]` entries |
+| `accounts[].exclusive` | With `assignedTo`: nobody else is ever served on this account, even when that leaves their request to wait or fail |
 
 Weekly Claude quota is treated as long-horizon budget, not the same as the 5-hour session cap:
 

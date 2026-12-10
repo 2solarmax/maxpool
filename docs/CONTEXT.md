@@ -16,6 +16,42 @@
 
 ---
 
+## 2026-12-10 — per-person account routing in the team pool
+
+Context: on the team pool every account served every teammate, so one person's long
+session filled the prompt cache and the 5-hour window of an account another person's chat
+was warm on. The owner approved (2026-12-10) "each person's chats on that person's
+accounts, while there is room", with an on/off switch.
+Decision: within each provider family (Claude, ChatGPT/Codex, GLM) an account belongs to
+at most one person, the authenticated `proxy.clients` name. Assignments are learned from
+use: a new chat goes to the person's own account with room (fewer than 6 requests in
+flight, 4 on a reserve account, and no worse weekly or 5-hour state than the best
+unassigned one), else to an unassigned account (claimed for them, up to their share), else
+to another person's account at once, never waiting. A chat that had to borrow stays on
+that one account and goes home once, at its next turn after home has room, even while
+warm. Running chats, the warm hold, the 60 s busy wait, the return after a GLM detour and
+Codex threads are untouched: it is a separate step after the selection loop that only
+re-orders candidates the loop accepted. An assignment lapses after 7 days unused; once a
+day each person's share of the last 7 days' use sets how many accounts they may hold (at
+least one). `accounts[].assignedTo` sets one by hand; `exclusive: true` keeps everyone
+else off it. Assignments ride in the state file (restart and takeover). Settings live in
+`routing.perPerson` and apply without a restart; `enabled: false` (TUI routing screen,
+`e`) is today's routing exactly, checked against picks recorded on v1.24.136
+(test/fixtures/affinity-baseline.json). `legacy-key`, `local-codex`, keyless callers and
+names outside `proxy.clients` keep today's routing.
+Link: the cloud says `x-maxpool-per-person: v1; hop=N` on every reply. A Mac then sends,
+beside its plain pin, every cloud row it would accept (`x-maxpool-pin-eligible`) and whether
+its pick is the chat's warm holder (`x-maxpool-pin-warm`); the cloud picks per person and
+names the account (`x-maxpool-served-account`), and the Mac books that row. A warm pick
+stays a plain pin (so the busy wait works) unless the chat is going home. An old Mac's bare
+pin is served as today and counted as a "legacy pin"; a new Mac toward an old cloud sends
+only the pin, so either side can be released first or rolled back.
+Observability: one `[Maxpool] served person=… account=… family=… placement=…` line per
+served request (no prompt text, no session ids); status carries each account's assignment,
+who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d, plus
+7-day counts of borrowed turns, return-home moves and legacy pins.
+Branch: feat/per-person-routing.
+
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
 
 Context: the owner's dashboard showed "slow connection to cloud" on many cloud rows while
