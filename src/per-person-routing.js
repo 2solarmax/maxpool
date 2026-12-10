@@ -45,7 +45,6 @@ const dayStart = (k) => Date.parse(`${k}T00:00:00Z`);
 
 /** Pool labels are printed in logs and the status: no control characters, bounded. */
 export function cleanLabel(s) {
-  // eslint-disable-next-line no-control-regex
   return String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 64);
 }
 

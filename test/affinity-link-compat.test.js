@@ -147,10 +147,10 @@ test('switch off on the cloud: a negotiated pin is served as a plain pin', async
 });
 
 test('a relayed capability header from a pool further down the chain is ignored', () => {
-  const h = new Headers({ [LINK_PER_PERSON_HEADER]: 'v1; hop=2' });
+  const h = new globalThis.Headers({ [LINK_PER_PERSON_HEADER]: 'v1; hop=2' });
   assert.equal(__serverTest.noteLinkPerPersonCapability('http://x', h, '1'), false);
-  assert.equal(__serverTest.noteLinkPerPersonCapability('http://x', new Headers({ [LINK_PER_PERSON_HEADER]: 'v1; hop=1' }), '1'), true);
-  assert.equal(__serverTest.noteLinkPerPersonCapability('http://x', new Headers(), '1'), false, 'a rolled-back cloud turns it off again');
+  assert.equal(__serverTest.noteLinkPerPersonCapability('http://x', new globalThis.Headers({ [LINK_PER_PERSON_HEADER]: 'v1; hop=1' }), '1'), true);
+  assert.equal(__serverTest.noteLinkPerPersonCapability('http://x', new globalThis.Headers(), '1'), false, 'a rolled-back cloud turns it off again');
 });
 
 test('eligible names: URI-encoded, bounded, malformed parts skipped', () => {
