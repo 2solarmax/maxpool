@@ -57,10 +57,46 @@ const posInt = (v, d) => { const n = Number(v); return Number.isFinite(n) && n >
 const dayKey = (t) => new Date(t).toISOString().slice(0, 10);
 const dayStart = (k) => Date.parse(`${k}T00:00:00Z`);
 
-/** Pool labels are printed in logs and the status: no control characters, bounded. */
+// Characters that break a one-line rendering or reorder what is shown: C0/C1 controls, the
+// soft hyphen and Arabic letter mark, zero-width and bidirectional marks, line and paragraph
+// separators, bidi embeddings/isolates, invisible operators, the BOM, interlinear marks.
+const DISPLAY_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+const hex4 = (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+const LABEL_MAX = 64;
+
+/** A label for DISPLAY (status, TUI): one line, every control shown as a visible \uXXXX
+ *  escape (never dropped, so `a\u202eb` and `ab` stay apart), bounded. A label cut to the
+ *  bound keeps a short hash of the whole, so two long names with a common prefix stay
+ *  distinct. */
 export function cleanLabel(s) {
-  return String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 64);
+  const raw = String(s ?? '');
+  const shown = raw.replace(DISPLAY_CONTROLS, hex4);
+  if (shown.length <= LABEL_MAX) return shown;
+  return `${shown.slice(0, LABEL_MAX - 8)}~${createHash('sha256').update(raw).digest('hex').slice(0, 7)}`;
 }
+
+// A bare audit field: what a label without spaces, quotes, `=` or controls looks like.
+const BARE_FIELD = /^[A-Za-z0-9._@+:/-]+$/;
+const AUDIT_FIELD_MAX = 256;
+
+/** A label as one AUDIT field of the served line, unambiguous and reversible: bare when it
+ *  is plain, else a JSON string with every display control escaped too (so a line separator
+ *  or bidi mark cannot split or reorder the line). Never cut short below the bound; past it,
+ *  the field keeps a hash of the whole so distinct identities never collapse. */
+export function auditField(s) {
+  const raw = String(s ?? '');
+  if (raw && raw.length <= AUDIT_FIELD_MAX && BARE_FIELD.test(raw)) return raw;
+  const kept = raw.length <= AUDIT_FIELD_MAX ? raw
+    : `${raw.slice(0, AUDIT_FIELD_MAX)}~${createHash('sha256').update(raw).digest('hex').slice(0, 12)}`;
+  return JSON.stringify(kept).replace(DISPLAY_CONTROLS, hex4);
+}
+
+const AUDIT_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[^\s"]+)`;
+const SERVED_HEAD = new RegExp(String.raw`\[Maxpool\] served person=${AUDIT_VALUE} account=${AUDIT_VALUE} family=(\S+)`);
+const readAuditField = (f) => {
+  if (!f.startsWith('"')) return f;
+  try { return JSON.parse(f); } catch { return null; }
+};
 
 /** routing.perPerson as the router reads it: every field present and valid. A missing or
  *  malformed value takes the default (the same tolerance as the scheduler knobs). */
@@ -81,6 +117,73 @@ export function sanitizePerPersonConfig(raw) {
     returnHome: r.returnHome !== false,
     families,
   };
+}
+
+/** The switch as a block sets it: off only on a literal `enabled: false`. */
+export const perPersonSwitchOf = (block) => sanitizePerPersonConfig(block).enabled;
+
+/** routing.perPerson for the disk, or null when the disk block must stay exactly as it is.
+ *  The switch is the ONE setting a running pool edits in memory (the TUI key); every other
+ *  setting is hand-edited on disk and reaches memory through the sync. So a save carries
+ *  a toggle only when memory's explicit switch differs from `applied`, the value memory
+ *  last took from the disk (boot, a sync, a committed toggle). It is then merged, alone,
+ *  into the disk's CURRENT block: a hand edit the pool has not synced yet is kept, never
+ *  replaced by the stale in-memory copy. */
+export function perPersonForDisk(disk, memory, applied) {
+  const enabled = memory && typeof memory === 'object' ? memory.enabled : undefined;
+  if (typeof enabled !== 'boolean' || enabled === applied) return null;
+  const base = disk && typeof disk === 'object' && !Array.isArray(disk) ? disk : {};
+  return { ...base, enabled };
+}
+
+/** routing for the disk from a TUI save: the pin (mode, preferred account) from memory as
+ *  before, and routing.perPerson from the DISK, with a toggle merged in when this save
+ *  carries one. The key is written only when the disk has it. */
+export function routingForDisk(diskRouting, memoryRouting, appliedSwitch) {
+  const current = diskRouting && typeof diskRouting === 'object' ? diskRouting.perPerson : undefined;
+  const block = perPersonForDisk(current, memoryRouting?.perPerson, appliedSwitch) ?? current;
+  return {
+    mode: memoryRouting?.mode || 'automatic',
+    preferredAccount: memoryRouting?.preferredAccount || null,
+    ...(block !== undefined ? { perPerson: block } : {}),
+  };
+}
+
+/** The TUI save hook's routing step, run INSIDE the config lock on the disk config just
+ *  read: writes routing (routingForDisk) and returns the committed per-person block when
+ *  this save carries a toggle, else null — hand it to adoptCommittedSwitch once the write
+ *  resolved. */
+export function routingToDisk(diskConfig, memConfig, switchState) {
+  const committed = perPersonForDisk(diskConfig.routing?.perPerson, memConfig.routing?.perPerson, switchState.applied);
+  diskConfig.routing = routingForDisk(diskConfig.routing, memConfig.routing, switchState.applied);
+  return committed;
+}
+
+/** routing for MEMORY from a disk sync: the disk's block, presence and absence alike (its
+ *  removal is the default, on), so a hand edit applies within one sync. `switchState.applied`
+ *  is the switch memory last took from the disk; while memory is ahead of it a TUI toggle is
+ *  on its way to disk, and a snapshot read before that save committed must not flip the
+ *  switch back — memory's own block is kept for this one sync. */
+export function routingFromDisk(diskRouting, memoryRouting, switchState) {
+  const onDisk = diskRouting && typeof diskRouting === 'object' ? diskRouting : {};
+  const inFlight = perPersonSwitchOf(memoryRouting?.perPerson) !== switchState.applied;
+  const block = inFlight ? memoryRouting?.perPerson : onDisk.perPerson;
+  if (!inFlight) switchState.applied = perPersonSwitchOf(block);
+  return {
+    mode: onDisk.mode || 'automatic',
+    preferredAccount: onDisk.preferredAccount || null,
+    ...(block !== undefined ? { perPerson: block } : {}),
+  };
+}
+
+/** After a toggle's own save committed `committed`: memory takes that block exactly (the
+ *  switch it asked for, every other setting as the disk has it now), unless a newer toggle
+ *  was made meanwhile — that one's own save carries it. A toggle is not done until memory,
+ *  disk and the router agree. */
+export function adoptCommittedSwitch(memConfig, committed, switchState) {
+  const pending = perPersonSwitchOf(memConfig.routing?.perPerson);
+  switchState.applied = perPersonSwitchOf(committed);
+  if (pending === switchState.applied) memConfig.routing = { ...(memConfig.routing || {}), perPerson: committed };
 }
 
 /** The provider family an account is routed in, or null when per-person routing never
@@ -104,13 +207,20 @@ const rankBefore = (a, b) => (a[0] - b[0]) || (a[1] - b[1]);
  *  a violation; a legacy pin (an old Mac's bare pin) is reported apart, never judged.
  *  The fixed fields come last, so a label with spaces or `=` cannot shift them. */
 export function auditServedLine(line) {
-  const m = / placement=(\S+)(?: pin=(\S+))?(?: turn=(new|cont) own_room=(\d+) free_room=(\d+))?$/.exec(String(line));
+  const text = String(line);
+  const m = / placement=(\S+)(?: pin=(\S+))?(?: turn=(new|cont) own_room=(\d+) free_room=(\d+))?$/.exec(text);
   if (!m) return null;
   const [, placement, pin = 'direct', turn = null, ownRoom = null, freeRoom = null] = m;
   const legacy = pin === 'legacy-pin';
   const violation = !legacy && placement === 'borrowed' && turn === 'new'
     && (Number(ownRoom) > 0 || Number(freeRoom) > 0);
-  return { placement, pin, turn, ownRoom: ownRoom == null ? null : Number(ownRoom), freeRoom: freeRoom == null ? null : Number(freeRoom), legacy, violation };
+  // person and account: the head is read only when it parses whole up to `family=` (a
+  // line from an older worker, which printed labels bare, may not; they stay null).
+  const h = SERVED_HEAD.exec(text);
+  const head = h && h.index + h[0].length === m.index ? h : null;
+  const person = head ? readAuditField(head[1]) : null;
+  const account = head ? readAuditField(head[2]) : null;
+  return { person, account, family: head ? head[3] : null, placement, pin, turn, ownRoom: ownRoom == null ? null : Number(ownRoom), freeRoom: freeRoom == null ? null : Number(freeRoom), legacy, violation };
 }
 
 export class PerPersonRouter {
@@ -180,13 +290,61 @@ export class PerPersonRouter {
     let manual = null;
     try { manual = this.getAccountSettings(name); } catch { manual = null; }
     if (manual && typeof manual.assignedTo === 'string' && manual.assignedTo) {
-      return { person: manual.assignedTo, exclusive: manual.exclusive === true, manual: true };
+      // EXACT identity (PP-2): a hand-set owner that names no client exactly (a typo, a
+      // case variant, a removed client) is UNRESOLVED. It stays the row's owner, so an
+      // exclusive row stays off for everyone until the name is corrected (never shared,
+      // never matched case-insensitively); the status and the log say so.
+      return { person: manual.assignedTo, exclusive: manual.exclusive === true, manual: true, unresolved: !this._isClient(manual.assignedTo) };
     }
     const learned = this.assignments.get(name);
     return learned ? { person: learned.person, exclusive: false, manual: false, since: learned.since, lastUse: learned.lastUse } : null;
   }
 
   ownerOf(name) { return this.assignmentOf(name)?.person ?? null; }
+
+  _isClient(name) {
+    let names;
+    try { names = this.getClientNames(); } catch { names = null; }
+    return Boolean(names && names.has(name));
+  }
+
+  /** Hand-set owners that name no client exactly (PP-2): { account, assignedTo, exclusive,
+   *  near } per row, `near` being a client whose name differs only in case (a hint, never
+   *  applied). */
+  unresolvedOwners() {
+    let names;
+    try { names = this.getClientNames(); } catch { names = null; }
+    const clients = names ? [...names] : [];
+    const out = [];
+    for (const a of this.getAccounts()) {
+      if (!a || a.remote) continue;
+      const as = this.assignmentOf(a.name);
+      if (!as?.manual || !as.unresolved) continue;
+      const near = clients.find(c => c.toLowerCase() === as.person.toLowerCase()) ?? null;
+      out.push({ account: a.name, assignedTo: as.person, exclusive: as.exclusive, near });
+    }
+    return out;
+  }
+
+  /** Validate the hand-set owners (boot and every config sync): log each unresolved one
+   *  once, and once more when it is corrected. Returns the current list. */
+  checkOwners() {
+    const bad = this.unresolvedOwners();
+    const key = (b) => `${b.account}\u0000${b.assignedTo}\u0000${b.exclusive}`;
+    const now = new Map(bad.map(b => [key(b), b]));
+    const before = this._unresolvedLogged || new Map();
+    for (const [k, b] of now) {
+      if (before.has(k)) continue;
+      const hint = b.near != null ? ` (a client is named ${auditField(b.near)}; names must match exactly)` : ' (no client has this name)';
+      const effect = b.exclusive ? 'the account stays off for everyone until it is corrected' : 'no client is its owner until it is corrected';
+      this.log(`[Maxpool] per-person owner not found: account=${auditField(b.account)} assignedTo=${auditField(b.assignedTo)}${hint}; ${effect}`);
+    }
+    for (const [k, b] of before) {
+      if (!now.has(k)) this.log(`[Maxpool] per-person owner resolved: account=${auditField(b.account)} no longer names an unknown client`);
+    }
+    this._unresolvedLogged = now;
+    return bad;
+  }
 
   /** HARD FILTER (SC 7, owner ruling 2026-12-10): an exclusive account serves ONLY its
    *  matching authenticated person. Every other caller is kept off it: another person, a
@@ -408,7 +566,6 @@ export class PerPersonRouter {
    *  person label, account, placement. Never prompt text or a session id. */
   noteServed({ caller, account, info = null, now = Date.now() }) {
     if (caller == null || !account) return;
-    const label = cleanLabel(caller);
     const family = perPersonFamily(account);
     const person = this.personOf(caller);
     const placement = info && info.account === account.name ? info.kind
@@ -416,7 +573,7 @@ export class PerPersonRouter {
     const pin = info?.category && info.category !== 'direct' ? ` pin=${info.category}` : '';
     const snap = info && info.account === account.name && info.snapshot ? info.snapshot : null;
     const decision = snap ? ` turn=${snap.turn} own_room=${snap.ownRoom} free_room=${snap.freeRoom}` : '';
-    this.log(`[Maxpool] served person=${label} account=${cleanLabel(account.name)} family=${family || 'other'} placement=${placement}${pin}${decision}`);
+    this.log(`[Maxpool] served person=${auditField(caller)} account=${auditField(account.name)} family=${family || 'other'} placement=${placement}${pin}${decision}`);
     if (!person || !family || account.remote) return;
     // The owner's own use keeps a learned assignment alive, switch on or off: an owner who
     // uses the account daily while the switch is off must not lose it on re-enable.
@@ -584,6 +741,7 @@ export class PerPersonRouter {
     return {
       family: perPersonFamily(account),
       assignedTo: as ? cleanLabel(as.person) : null,
+      ownerUnresolved: Boolean(as?.unresolved),
       exclusive: Boolean(as?.exclusive),
       setByHand: Boolean(as?.manual),
       since: as?.since ? new Date(as.since).toISOString() : null,
@@ -607,6 +765,7 @@ export class PerPersonRouter {
       settings: cfg,
       lastResizeAt: this.lastResizeAt ? new Date(this.lastResizeAt).toISOString() : null,
       targets: this.targets,
+      unresolvedOwners: this.unresolvedOwners().map(b => ({ account: cleanLabel(b.account), assignedTo: cleanLabel(b.assignedTo), exclusive: b.exclusive, near: b.near == null ? null : cleanLabel(b.near) })),
       today: { ...d7, ...Object.fromEntries(Object.keys(d7).map(f => [f, Number(this.counters[dayKey(now)]?.[f]) || 0])) },
       last7d: d7,
     };

@@ -73,6 +73,19 @@ shows whole at 80 columns; the routing screen gets a detail line "e Per-person r
 ahead of the peak controls in the footer. The web screen (screen.html) is a card view and has
 no such table, so it is unchanged.
 Branch: feat/per-person-routing.
+Round-1 review, config and status (2026-12-10): a TUI save writes routing.perPerson from the
+DISK, read under the config lock, merging only `enabled` when the save carries a toggle, so
+an unrelated save or a toggle never puts a stale in-memory copy over a hand edit; the 15 s
+sync follows the disk block, its removal included, except while a toggle's save is in flight;
+the toggle is reported once memory, disk and the router agree. `e` is the local pool's
+switch; a team pool's is set on its host with `maxpool per-person on|off` through the same
+locked write (no new endpoint, so a linked client cannot change it), and a Mac shows the
+team pool's switch as it reports it (`pools[].perPerson`). A hand-set owner that names no
+client exactly is "owner not found" in the log (at load and each sync) and the status; an
+exclusive row with one stays off for everyone. Served-line labels are JSON-quoted when not
+plain (auditServedLine reads person and account back); display labels escape controls,
+bidi marks and line separators visibly and keep a hash when cut. `maxpool status` prints
+the switch, the 7-day borrowed summary, and each account's assignment and recent people.
 
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
 

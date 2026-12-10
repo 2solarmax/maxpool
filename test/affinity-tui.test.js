@@ -336,6 +336,45 @@ test('the key is in the help text: the routing detail names it at 80 columns and
   assert.match(strip(tui._renderFooter()), /e Per-person: on/);
 });
 
+// TUI-01: on a Mac linked to a team pool, `e` is THIS pool's switch; the team pool has its
+// own, reported by it and set on its host. The screen and the log say which is which.
+function linkedTo(tui, teamEnabled) {
+  const status = teamEnabled === undefined ? { accounts: [] } : { accounts: [], perPerson: { enabled: teamEnabled } };
+  tui.am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status, lastOkAt: Date.now(), lastError: null }];
+}
+
+test('TUI-01: linked to a team pool, the header and the routing screen tell this pool\'s switch from the team pool\'s', () => {
+  const headerLine = lines => lines.find(l => l.startsWith(' Routing ')) || '';
+  const { tui } = wired({ enabled: true });
+  linkedTo(tui, false);
+  assert.match(headerLine(frameAt(tui, 140)), /Per-person routing off \(team pool\)/, 'the team pool\'s switch, as it reports it');
+  tui.mode = 'routing';
+  const detail = tui._renderRoutingDetail(100).map(strip);
+  assert.ok(detail.some(l => /^ e Per-person routing\s+on — this pool$/.test(l)), detail.join('\n'));
+  assert.ok(detail.some(l => /^ {3}Team pool team: off — set on its host: maxpool per-person on\|off$/.test(l)), detail.join('\n'));
+
+  const local = wired({ enabled: false });
+  linkedTo(local.tui, true);
+  assert.match(headerLine(frameAt(local.tui, 140)), /Per-person routing off \(this pool\)/);
+  linkedTo(local.tui, undefined);
+  local.tui.mode = 'routing';
+  assert.ok(local.tui._renderRoutingDetail(100).map(strip).some(l => /Team pool team: not reported/.test(l)), 'an older team pool reports nothing');
+});
+
+test('TUI-01: e on a linked Mac changes only this pool, and its log line says the team pool keeps its own', async () => {
+  const { tui, m, config } = wired({ enabled: true });
+  linkedTo(tui, true);
+  const logs = [];
+  tui._addLog = l => logs.push(l);
+  tui.mode = 'routing';
+  tui._key('e');
+  await new Promise(r => setImmediate(r));
+  assert.equal(config.routing.perPerson.enabled, false);
+  assert.equal(m.perPerson.config().enabled, false);
+  assert.equal(tui.am.poolLinks[0].status.perPerson.enabled, true, 'the team pool\'s switch is not touched');
+  assert.deepEqual(logs, ['Per-person routing off on this pool. Team pool team: on (set on its host)']);
+});
+
 test('a failed save leaves the switch and the screen as they were', async () => {
   const { tui, config } = wired({ enabled: true });
   tui.saveConfig = async () => { throw new Error('disk full'); };

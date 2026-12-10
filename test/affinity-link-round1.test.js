@@ -174,7 +174,8 @@ for (const shape of ['split', 'coalesced']) {
       assert.equal(r.status, 200, r.text);
       const servedLines = lines.filter(l => l.startsWith('[Maxpool] served '));
       assert.equal(servedLines.length, 1, servedLines.join('\n'));
-      assert.match(servedLines[0], / account=a2 ☁ /, 'the served line names the row that served');
+      // A mirror name has a space, so the audit field is JSON-quoted (PP-5).
+      assert.match(servedLines[0], / account="a2 ☁" /, 'the served line names the row that served');
       assert.deepEqual([...mac.am.conversationLastAccount.values()], ['a2 ☁']);
       assert.equal(mirror(mac.am, 'a2').completedRequests, 1);
       assert.equal(mirror(mac.am, 'a1').completedRequests || 0, 0);

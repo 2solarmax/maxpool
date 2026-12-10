@@ -2264,7 +2264,22 @@ export class TUI {
       this._addLog(`Could not save: ${e.message}`);
       return;
     }
-    this._addLog(next ? 'Per-person routing on' : 'Per-person routing off');
+    // SCOPE (TUI-01): `e` sets THIS pool's switch. A linked team pool keeps its own, set on
+    // its host (`maxpool per-person on|off`); say so, with the state it reports.
+    const team = this._teamPerPerson?.() ?? [];
+    const teamNote = team.length
+      ? ` on this pool. ${team.map(t => `Team pool ${t.name}: ${t.enabled == null ? 'not reported' : (t.enabled ? 'on' : 'off')}`).join(', ')} (set on its host)`
+      : '';
+    this._addLog(`${next ? 'Per-person routing on' : 'Per-person routing off'}${teamNote}`);
+  }
+
+  /** Each linked team pool's own per-person switch, as it last reported it (null: an older
+   *  pool that does not report one). */
+  _teamPerPerson() {
+    return (this.am.poolLinks || []).map(l => ({
+      name: cleanLabel(l.name),
+      enabled: typeof l.status?.perPerson?.enabled === 'boolean' ? l.status.perPerson.enabled : null,
+    }));
   }
 
   static STICKY_BUSY_STEPS = [15_000, 30_000, 60_000, 120_000, 0];
@@ -3316,7 +3331,15 @@ export class TUI {
     }
     // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off. It sits right
     // after the mode label so it still shows whole at 80 columns, where the line is cut.
-    if (this.am.perPerson?.config?.().enabled === false) routing += `  ·  ${yellow('Per-person routing off')}`;
+    // Linked to a team pool, the label names whose switch is off (TUI-01): this pool's
+    // (`e`) and the team pool's (set on its host) are separate.
+    {
+      const team = this._teamPerPerson();
+      const off = [];
+      if (this.am.perPerson?.config?.().enabled === false) off.push('this pool');
+      if (team.some(t => t.enabled === false)) off.push('team pool');
+      if (off.length) routing += `  ·  ${yellow(team.length ? `Per-person routing off (${off.join(', ')})` : 'Per-person routing off')}`;
+    }
     // WHERE CLAUDE CODE ROUTES (owner 2026-11-01: "can the app show where the Claude
     // Code app is routing to now?"). Reads the same switch file rc-gate re-reads per
     // request, so the header always agrees with the live path. Direct mode is RED —
@@ -4725,7 +4748,12 @@ export class TUI {
       out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
     }
     out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}`);
-    out.push(` ${bold('e')} Per-person routing  ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')} ${dim('— each person\'s chats stay on their own accounts')}`);
+    const teamPP = this._teamPerPerson();
+    out.push(` ${bold('e')} Per-person routing  ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')} ${dim(teamPP.length ? '— this pool' : '— each person\'s chats stay on their own accounts')}`);
+    for (const t of teamPP) {
+      const st = t.enabled == null ? dim('not reported') : (t.enabled ? cyan('on') : yellow('off'));
+      out.push(`   ${dim(`Team pool ${t.name}:`)} ${st} ${dim('— set on its host: maxpool per-person on|off')}`);
+    }
     if (this.am.accounts.some(a => a.provider === 'codex')) {
       const label = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'Stay on ChatGPT' : 'Allow provider switches';
       out.push(` ${bold('o')} ChatGPT sessions  ${cyan(label)}`);

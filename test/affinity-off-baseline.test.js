@@ -61,11 +61,10 @@ test('OFF flipped at runtime: picks follow the live config, no restart', () => {
   assert.equal(turn(m, ri('p', 'n3')).name, 'a3', 'ON again, same manager');
 });
 
-test('the switch persists: saveConfig and the 15 s disk sync carry routing.perPerson; the TUI key writes it', () => {
+// How the switch reaches the disk and comes back (save, toggle, hand edit, removal, an
+// overlapping sync) is exercised for real in test/affinity-config-sync.test.js.
+test('the learned state is snapshotted; the TUI key writes the switch', () => {
   const index = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
-  assert.match(index, /const perPerson = config\.routing\?\.perPerson !== undefined \? config\.routing\.perPerson : diskConfig\.routing\?\.perPerson;/);
-  assert.match(index, /\.\.\.\(perPerson !== undefined \? \{ perPerson \} : \{\}\)/);
-  assert.match(index, /\.\.\.\(syncedPerPerson !== undefined \? \{ perPerson: syncedPerPerson \} : \{\}\)/);
   assert.match(index, /perPerson: accountManager\.exportPerPersonState\?\.\(\) \|\| null/);
   const tui = readFileSync(new URL('../src/tui.js', import.meta.url), 'utf8');
   assert.match(tui, /k === 'e' \|\| k === 'E'/);

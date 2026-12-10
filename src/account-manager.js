@@ -8853,6 +8853,9 @@ export class AccountManager {
         lastError: l.lastError,
         lastOkAt: l.lastOkAt ? new Date(l.lastOkAt).toISOString() : null,
         summary: l.summary,
+        // The TEAM pool's own per-person switch, as it reports it (null: an older pool that
+        // does not report one). This pool's switch is `perPerson` above.
+        perPerson: typeof l.status?.perPerson?.enabled === 'boolean' ? { enabled: l.status.perPerson.enabled } : null,
         accounts: (l.status?.accounts || []).map(ra => ({
           name: ra.name,
           type: ra.type,
