@@ -4,6 +4,7 @@
 // only re-orders candidates the selection loop already accepted.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import { pool, claude, ri, turn, hold, busy, byName } from './affinity-fixture.js';
 
 test('own over unassigned over another person\'s; an unassigned account is claimed', () => {
