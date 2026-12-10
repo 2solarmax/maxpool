@@ -743,6 +743,9 @@ export class PerPersonRouter {
       assignedTo: as ? cleanLabel(as.person) : null,
       ownerUnresolved: Boolean(as?.unresolved),
       exclusive: Boolean(as?.exclusive),
+      // What routing actually enforces for this row now (TUI-07): the configured flag counts only
+      // while the switch is on and the row's family is in scope. `exclusive` stays the intent.
+      exclusiveEffective: Boolean(as?.exclusive) && this.config().enabled && this.familyEnabled(this.config(), perPersonFamily(account)),
       setByHand: Boolean(as?.manual),
       since: as?.since ? new Date(as.since).toISOString() : null,
       lastUse: as?.lastUse && Number.isFinite(as.lastUse) ? new Date(as.lastUse).toISOString() : null,

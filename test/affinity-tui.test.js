@@ -10,10 +10,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TUI, __tuiTest } from '../src/tui.js';
 import { rememberZaiTerms } from '../src/subscription-terms.js';
-import { DEFAULT_CLAUDE_PLAN } from '../src/account-manager.js';
+import { AccountManager, DEFAULT_CLAUDE_PLAN } from '../src/account-manager.js';
 import { claude, codex, glm, pool, byName } from './affinity-fixture.js';
 
-const { strip, acctHeader, barLayout, barStart, personCols, personCells, nextTerm } = __tuiTest;
+const { strip, acctHeader, barLayout, personCols, personCells, nextTerm, fitLine } = __tuiTest;
 const WIDE = 230;                       // every column fits
 const NOW = Date.now();
 const FUTURE = '2999-01-14';
@@ -168,33 +168,53 @@ test('row 33: a price without a renewal date is not a "next charge"', () => {
   assert.equal(nextTerm([{ price: 5, nextRenewal: null }], NOW), null);
 });
 
-// ── TEST PLAN row 34: width gates ─────────────────────────────────────────────────────────
+// ── TEST PLAN row 34: width, owner ruling 2026-12-10 (b) ──────────────────────────────────
+// The four columns sit in the main view. They take their room from the quota bars (the bars
+// keep their count and shrink to BAR_MIN_W) and are dropped in reverse order where even that is
+// not enough. First width of each column, with and without a session reading in the pool.
+const MIN_BAR = 5;
+const FIRST_WITH_SESSION = [118, 158, 175, 187];
+const FIRST_NO_SESSION = [107, 147, 164, 176];
+const barCount = l => Number(l.showSession) + Number(l.showBoth) + Number(l.showFable);
 
-test('row 34: each column appears from its own width, in order, and below 153 the table is what it was', () => {
-  const firstWidth = key => { for (let W = 80; W <= 260; W++) if (personCols(W).some(c => c.key === key)) return W; return null; };
-  assert.deepEqual(KEYS.map(firstWidth), [153, 176, 193, 205]);
-  for (let W = 40; W < 153; W++) {
-    assert.deepEqual(personCols(W), [], `W=${W}: nothing added`);
-    assert.ok(!WORDS.some(w => strip(acctHeader(W)).includes(w)), `W=${W}: no new header word`);
+test('row 34: each column appears from the width its bars can spare, in order, and none at 80 columns', () => {
+  const firstWidth = (key, session) => { for (let W = 60; W <= 260; W++) if (personCols(W, session).some(c => c.key === key)) return W; return null; };
+  assert.deepEqual(KEYS.map(k => firstWidth(k, true)), FIRST_WITH_SESSION);
+  assert.deepEqual(KEYS.map(k => firstWidth(k, false)), FIRST_NO_SESSION);
+  for (const session of [true, false]) {
+    for (let W = 40; W <= 260; W++) {
+      const l = barLayout(W, session);
+      const keys = l.cols.map(c => c.key);
+      assert.deepEqual(keys, KEYS.slice(0, keys.length), `W=${W}: a prefix of the order`);
+      assert.deepEqual(personCols(W, session), l.cols);
+    }
   }
-  for (let W = 153; W <= 260; W++) {
-    const keys = personCols(W).map(c => c.key);
-    assert.deepEqual(keys, KEYS.slice(0, keys.length), `W=${W}: a prefix of the order`);
+  for (const session of [true, false]) {
+    assert.deepEqual(personCols(80, session), [], 'at 80 columns the table is exactly what it was');
+    assert.ok(!WORDS.some(w => strip(acctHeader(80, personCols(80, session))).includes(w)), 'no new header word at 80');
   }
+  assert.deepEqual(barLayout(80), { showSession: true, showBoth: true, showFable: false, bw: MIN_BAR, cols: [], start: 79 });
 });
 
-test('row 34: a column costs no quota-bar width at any width', () => {
-  for (let W = 133; W <= 260; W++) {
-    const l = barLayout(W);
-    assert.equal(l.showFable, true, `W=${W}: the Fable bar shows`);
-    assert.equal(l.bw, 11, `W=${W}: bars keep their full width (${l.bw})`);
+test('row 34: bars keep their count and shrink to their minimum first; a column is dropped only where that is not enough', () => {
+  for (const session of [true, false]) {
+    for (let W = 70; W <= 260; W++) {
+      const l = barLayout(W, session);
+      // The Fable bar joins where it always did (127 with a session reading, 112 without).
+      assert.equal(l.showFable, W >= (session ? 127 : 112), `W=${W}: the Fable bar is not traded for a column`);
+      if (!l.cols.length) continue;
+      assert.ok(l.bw >= MIN_BAR, `W=${W}: bars never below the minimum (${l.bw})`);
+      const bars = barCount(l);
+      const end = l.start + bars * l.bw + (bars - 1) * 6;
+      assert.ok(end <= W, `W=${W}: the bars end inside the screen (${end})`);
+      if (l.cols.length < PERSON_KEYS_N) {
+        const next = __tuiTest.personCols(260).concat([])[l.cols.length];
+        assert.ok(l.start + next.w + 1 + bars * MIN_BAR + (bars - 1) * 6 > W, `W=${W}: ${next.key} would push a bar under the minimum`);
+      }
+    }
   }
-  // The span a newly shown column adds is exactly its width and its gap.
-  assert.equal(barStart(153) - barStart(152), 14);
-  assert.equal(barStart(176) - barStart(175), 23);
-  assert.equal(barStart(193) - barStart(192), 17);
-  assert.equal(barStart(205) - barStart(204), 12);
 });
+const PERSON_KEYS_N = KEYS.length;
 
 // The lines of a full frame, cut to the terminal as the screen is.
 function frameAt(tui, columns) {
@@ -205,19 +225,108 @@ function frameAt(tui, columns) {
   try { tui._render(); } finally { Object.assign(process.stdout, saved); }
   return strip(buf).split(/\r?\n/);
 }
+const { cellWidth } = __tuiTest;
+const rowsOf = lines => lines.filter(l => /^ {4}(c1|c2|x1|g1) /.test(l));
+const headerOf = lines => lines.find(l => /Account +Cache/.test(l));
+/** Cell offset of the first quota-bar label of an OAuth row. */
+const barAt = row => { const m = /(?:Fbl|Ses|Wk|Tok|Req) /.exec(row.slice(60)); return m ? cellWidth(row.slice(0, 60 + m.index)) : -1; };
+const withSession = m => { for (const a of m.accounts) if (a.type === 'oauth' && a.provider !== 'codex') a.quota = { ...a.quota, unified5h: 0.2, unified7d: 0.3, unified5hReset: NOW + 3600_000, unified7dReset: NOW + 3 * 86400_000 }; return m; };
 
-test('row 34: a full frame at 80 to 230 columns has no overflow and shows only the columns that fit', () => {
-  const tui = tuiFor(people());
-  for (const W of [80, 100, 139, 152, 153, 176, 193, 205, 230]) {
-    const lines = frameAt(tui, W);
-    const rows = lines.filter(l => /^ {4}(c1|c2|x1|g1) /.test(l));
-    const header = lines.find(l => /Account +Cache/.test(l));
-    assert.equal(rows.length, 4, `W=${W}: one row per account`);
-    for (const l of [...rows, header]) assert.ok(l.length <= W, `W=${W}: ${l.length} columns: ${l}`);
-    assert.deepEqual(WORDS.filter(w => header.includes(w)), personCols(W).map(c => WORDS[KEYS.indexOf(c.key)]),
-      `W=${W}: exactly the columns that fit`);
-    if (personCols(W).length) assert.match(rows.find(l => l.startsWith('    c1 ')), /p only/, `W=${W}: the row carries the cell`);
+test('row 34: frames at every threshold, one either side, with and without session readings, hold together', () => {
+  for (const session of [true, false]) {
+    const first = session ? FIRST_WITH_SESSION : FIRST_NO_SESSION;
+    const widths = new Set([80, 100, 120, 139, 140, 230]);
+    for (const f of first) { widths.add(f - 1); widths.add(f); widths.add(f + 1); }
+    const m = people();
+    if (session) withSession(m);
+    const tui = tuiFor(m);
+    for (const W of [...widths].sort((x, y) => x - y)) {
+      const lines = frameAt(tui, W);
+      const rows = rowsOf(lines);
+      const header = headerOf(lines);
+      assert.equal(rows.length, 4, `W=${W}: one row per account`);
+      for (const l of [...rows, header]) assert.ok(cellWidth(l) <= W, `W=${W}: ${cellWidth(l)} cells: ${l}`);
+      const shown = personCols(W, session);
+      assert.deepEqual(WORDS.filter(w => header.includes(w)), shown.map(c => WORDS[KEYS.indexOf(c.key)]), `W=${W}: exactly the columns that fit`);
+      if (shown.length) assert.match(rows.find(l => l.startsWith('    c1 ')), /p only/, `W=${W}: the row carries the cell`);
+      // Bars start where the header's Quota group starts, on every OAuth row (cells, not characters).
+      const quotaAt = cellWidth(header.slice(0, header.indexOf('Quota')));
+      for (const n of ['c1', 'c2']) assert.equal(barAt(rows.find(l => l.startsWith(`    ${n} `))), quotaAt, `W=${W} ${n}: bars start under their header`);
+    }
   }
+});
+
+test('TUI-08: a "needs login" note survives the new columns; a column that would take its room is dropped instead', () => {
+  const build = (login) => {
+    const m = withSession(people());
+    if (login) { const c2 = byName(m, 'c2'); c2.enabled = false; c2.refreshDead = true; }
+    return tuiFor(m);
+  };
+  const c2Row = lines => rowsOf(lines).find(l => l.startsWith('    c2 '));
+  // 155: the row had 16 cells to spare after its bars; the first column still fits next to the note.
+  const at155 = frameAt(build(true), 155);
+  assert.match(c2Row(at155), /needs login/, `the note stays whole: ${c2Row(at155)}`);
+  assert.match(headerOf(at155), /Assigned to/, 'the column is still there, bars narrower');
+  // 165: room for Used by only by cutting the note; the note wins and the column is dropped.
+  const noted = frameAt(build(true), 165);
+  assert.match(c2Row(noted), /needs login/);
+  assert.doesNotMatch(headerOf(noted), /Used by/, 'Used by gives way to the note');
+  assert.match(headerOf(frameAt(build(false), 165)), /Used by/, 'with nothing to protect the column shows');
+  // A disabled provider row says it too ("no sub" rides on the same tags).
+  assert.equal(__tuiTest.protectedNoteWidth(build(true).am, build(true).am.accounts), 2 + cellWidth('needs login'));
+});
+
+test('TUI-09: wide labels are measured in terminal cells, so every quota bar still lines up', () => {
+  const { m } = pool([claude('c1'), claude('c2'), claude('山田太郎w3')], { settings: { c1: { assignedTo: '山田太郎', exclusive: true } } });
+  m.perPerson.assignments.set('c2', { person: 'bob😀', since: NOW, lastUse: NOW });
+  m.perPerson.served.set('c2', new Map([['bob😀', { lastAt: NOW, borrowedAt: 0 }], ['山田太郎', { lastAt: NOW, borrowedAt: NOW }]]));
+  withSession(m);
+  const tui = tuiFor(m);
+  for (const W of [160, 176, 200, 230]) {
+    const lines = frameAt(tui, W);
+    const header = headerOf(lines);
+    const quotaAt = cellWidth(header.slice(0, header.indexOf('Quota')));
+    const rows = lines.filter(l => /^ {4}(c[12]|山田太郎w3) /.test(l));
+    assert.equal(rows.length, 3, 'a wide ACCOUNT name too');
+    for (const row of rows) {
+      assert.ok(cellWidth(row) <= W, `W=${W}: ${cellWidth(row)} cells`);
+      assert.equal(barAt(row), quotaAt, `W=${W}: the bar starts where the header says, after a wide label: ${row}`);
+    }
+    assert.match(rows.find(l => l.startsWith('    c1 ')), /山田太郎 only/);
+  }
+  // The cell measure itself: wide, combining, emoji sequences, plain.
+  assert.deepEqual(['abc', '山田', 'é', '😀', '👨‍👩‍👧', 'áb'].map(cellWidth), [3, 4, 1, 2, 2, 2]);
+  const cut = strip(fitLine('山田太郎x', 5));
+  assert.equal(cellWidth(cut), 5, `a wide character that does not fit is not split: ${JSON.stringify(cut)}`);
+  assert.ok(!cut.includes('郎'));
+});
+
+test('TUI-08: when the row is too wide the text in front of a protected note gives way, never the note', () => {
+  const { joinTails } = __tuiTest;
+  const head = ' head';
+  const tails = [['  Cap 50% weekly policy text', false], ['  needs login', true], ['  Fable maxed', false]];
+  assert.equal(strip(joinTails(head, tails, 40)), ' head  needs login  Fable maxed');
+  assert.equal(strip(joinTails(head, tails, 80)), ' head  Cap 50% weekly policy text  needs login  Fable maxed', 'with room nothing is dropped');
+  assert.equal(strip(joinTails(head, [['  a', false], ['  b', false]], 6)), ' head  a  b', 'no protected note: the screen cuts the line as before');
+});
+
+test('TUI-06: a long owner or borrower never makes a real borrower disappear from "Used by"', () => {
+  const w = 22;
+  const cell = status => strip(__tuiTest.usedByCell(status, w));
+  const long = 'a'.repeat(40);
+  const ownerAndBorrower = cell({ assignedTo: long, usedBy: [{ person: long, borrowed: false }, { person: 'q', borrowed: true }] });
+  assert.equal(cellWidth(ownerAndBorrower), w);
+  assert.match(ownerAndBorrower, /…/, 'the long name is clipped');
+  assert.match(ownerAndBorrower, /\+1\s*$/, `the other person is still counted: ${ownerAndBorrower}`);
+  const longBorrower = cell({ assignedTo: 'p', usedBy: [{ person: 'z'.repeat(40), borrowed: true }, { person: 'q', borrowed: true }, { person: 'r', borrowed: true }] });
+  assert.match(longBorrower, /\(borrowed\)/, 'the marker stays on the clipped name');
+  assert.match(longBorrower, /\+2\s*$/, `two more people: ${longBorrower}`);
+  const single = cell({ assignedTo: 'p', usedBy: [{ person: 'y'.repeat(40), borrowed: false }] });
+  assert.doesNotMatch(single, /\+\d/, 'one person alone has no suffix');
+  assert.equal(cellWidth(single), w);
+  const wide = cell({ assignedTo: 'p', usedBy: [{ person: '山'.repeat(20), borrowed: true }, { person: 'q', borrowed: true }] });
+  assert.equal(cellWidth(wide), w, 'a wide name is clipped by cells');
+  assert.match(wide, /\+1\s*$/);
 });
 
 // ── TEST PLAN row 35: renewal and charge sources ──────────────────────────────────────────
@@ -385,4 +494,96 @@ test('a failed save leaves the switch and the screen as they were', async () => 
   const lines = frameAt(tui, 100);
   assert.doesNotMatch(lines.find(l => l.startsWith(' Routing ')) || '', /Per-person routing off/);
   assert.ok(lines.some(l => /Could not save: disk full/.test(l)), 'the failure is said on screen');
+});
+
+// TUI-04: the approved OFF label is reserved before the manual preference is fitted.
+test('TUI-04: in manual-preference mode the switch label is whole at 80 columns; the preference gives way', () => {
+  const { tui, m } = wired({ enabled: false });
+  m.routingMode = 'preferred';
+  m.preferredAccountName = 'the-preferred-account@example.org';
+  const headerLine = lines => lines.find(l => l.startsWith(' Routing ')) || '';
+  const at80 = headerLine(frameAt(tui, 80));
+  assert.ok(at80.includes('Per-person routing off (this pool)') || at80.includes('Per-person routing off'), `the label is whole: ${at80}`);
+  assert.ok(at80.includes('Per-person routing off'), at80);
+  assert.match(at80, /Manual preference: the-/, 'the preference is still named, shortened');
+  assert.doesNotMatch(at80, /\(automatic failover\)/, 'the failover note is what went first');
+  const wide = headerLine(frameAt(tui, 160));
+  assert.match(wide, /Manual preference: the-preferred-account@example\.org \(automatic failover\)\s+·\s+Per-person routing off/, 'with room nothing is cut');
+  // With the switch on there is no label to reserve for, so the preference keeps today's text.
+  const on = wired({ enabled: true });
+  on.m.routingMode = 'preferred';
+  on.m.preferredAccountName = 'the-preferred-account@example.org';
+  assert.match(headerLine(frameAt(on.tui, 80)), /Manual preference: the-preferred-account@example\.org \(automatic failov/, 'today\'s text, cut by the screen only');
+});
+
+// TUI-07: the cell says "only" when routing enforces it, the same answer selection gives.
+test('TUI-07: "only" follows what routing enforces: switch on, switch off, family out of scope', () => {
+  const { m, cfg } = pool([claude('c1'), codex('x1')], { settings: { c1: { assignedTo: 'p', exclusive: true }, x1: { assignedTo: 'q', exclusive: true } } });
+  const c1 = byName(m, 'c1'), x1 = byName(m, 'x1');
+  const tui = tuiFor(m);
+  const only = name => cells(tui, name).assigned.endsWith('only');
+  const keepsOut = a => m.perPerson.excludes(a, { caller: 'zz' });
+  const answer = a => ({ label: only(a.name), selection: keepsOut(a), configured: m.perPerson.accountStatus(a).exclusive });
+  assert.deepEqual(answer(c1), { label: true, selection: true, configured: true }, 'on: both say exclusive');
+  cfg.routing.perPerson.families = ['codex'];
+  assert.deepEqual(answer(c1), { label: false, selection: false, configured: true }, 'Claude out of scope: it is open to everyone, and says so');
+  assert.deepEqual(answer(x1), { label: true, selection: true, configured: true }, 'ChatGPT in scope');
+  cfg.routing.perPerson.families = ['anthropic', 'codex', 'zai'];
+  cfg.routing.perPerson.enabled = false;
+  assert.deepEqual(answer(c1), { label: false, selection: false, configured: true }, 'off: nothing is exclusive');
+  assert.equal(m.perPerson.accountStatus(c1).exclusiveEffective, false);
+  assert.equal(m.perPerson.accountStatus(c1).exclusive, true, 'the configured intent is still reported');
+});
+
+// TUI-05: a mirror whose link is down shows no roster; it comes back with the link.
+test('TUI-05: an offline cloud row drops its "used by" roster and takes it back when the link recovers', () => {
+  const { m } = pool([claude('c1')]);
+  const link = { name: 'team', url: 'http://127.0.0.1:9', key: 'k', lastOkAt: Date.now(), lastError: null, status: { accounts: [
+    { name: 'cloud-a', type: 'oauth', accountUuid: 'U1', enabled: true, status: 'active', quota: {},
+      perPerson: { assignedTo: 'p', exclusive: false, exclusiveEffective: false, usedBy: [{ person: 'p', borrowed: false }, { person: 'q', borrowed: true }] } },
+  ] } };
+  m.syncRemoteMirrors(link);
+  const tui = tuiFor(m);
+  assert.equal(cells(tui, 'cloud-a').usedBy, 'p, q (borrowed)');
+  // The link has been down for more than ten minutes: the roster read at the last poll is gone.
+  link.lastError = 'connect ECONNREFUSED';
+  link.lastOkAt = Date.now() - 11 * 60_000;
+  m.syncRemoteMirrors(link);
+  const down = cells(tui, 'cloud-a');
+  assert.equal(down.usedBy, '–', 'no roster while the cloud cannot be asked');
+  assert.equal(down.assigned, 'p', 'who the row belongs to is configuration and stays');
+  // Recovered: the next poll repopulates it.
+  link.lastError = null;
+  link.lastOkAt = Date.now();
+  m.syncRemoteMirrors(link);
+  assert.equal(cells(tui, 'cloud-a').usedBy, 'p, q (borrowed)');
+  // A cloud that says its exclusive flag is not enforced is believed.
+  link.status.accounts[0].perPerson = { assignedTo: 'p', exclusive: true, exclusiveEffective: false, usedBy: [] };
+  m.syncRemoteMirrors(link);
+  assert.equal(cells(tui, 'cloud-a').assigned, 'p');
+  link.status.accounts[0].perPerson = { assignedTo: 'p', exclusive: true, exclusiveEffective: true, usedBy: [] };
+  m.syncRemoteMirrors(link);
+  assert.equal(cells(tui, 'cloud-a').assigned, 'p only');
+});
+
+// tests-F9: the footer of the routing screen keeps its old controls whole.
+test('tests-F9: with provider and peak controls in the footer, `w` and `Esc Back` stay whole where the old footer fit', () => {
+  const am = new AccountManager([
+    { name: 'a1', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'glm one', type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://x', profiles: ['all'] },
+  ], 0.90, { providers: { zai: { peakWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], startMin: 0, endMin: 1440 }], peakTimezone: 'UTC', peakCap: 0.5 } } });
+  am.setPerPersonSource({ getConfig: () => ({ enabled: true }) });
+  const config = { proxy: { port: 3456 } };
+  const tui = new TUI({ accountManager: am, config, saveConfig: async () => {} });
+  tui.mode = 'routing';
+  const footerAt = W => frameAt(tui, W).filter(l => /Routing: /.test(l)).pop().replace(/\u001b\[\?25[lh]/g, '');
+  // The footer as it was before the switch joined it: its width is where the old controls just fit.
+  const oldWidth = cellWidth(footerAt(260).replace(/ {2}e Per-person: on/, '').trimEnd());
+  const tightFrame = frameAt(tui, oldWidth + 1);
+  const tight = tightFrame.filter(l => /Routing: /.test(l)).pop().replace(/\u001b\[\?25[lh]/g, '');
+  assert.match(tight, /w score:\S+\s+Esc Back\s*$/, `the old controls are whole: ${tight}`);
+  assert.ok(!/Per-person: /.test(tight), 'the duplicate gives way (the routing detail above carries the full line)');
+  assert.ok(tightFrame.some(l => /e Per-person routing\s+on/.test(l)), "the switch is still on screen, in the detail");
+  // Room to spare: the footer carries it too.
+  assert.match(footerAt(230), /e Per-person: on.*Esc Back/);
 });

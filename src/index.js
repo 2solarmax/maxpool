@@ -2699,7 +2699,7 @@ function perPersonAccountLines(pp) {
   if (!pp || typeof pp !== 'object') return [];
   const out = [];
   if (pp.assignedTo) {
-    const notes = [pp.ownerUnresolved && 'owner not found', pp.exclusive && 'exclusive', pp.setByHand && 'set by hand'].filter(Boolean);
+    const notes = [pp.ownerUnresolved && 'owner not found', (pp.exclusiveEffective ?? pp.exclusive) && 'exclusive', pp.setByHand && 'set by hand'].filter(Boolean);
     out.push(`    Assigned: ${cleanLabel(pp.assignedTo)}${notes.length ? ` (${notes.join(', ')})` : ''}`);
   } else {
     out.push('    Assigned: nobody');

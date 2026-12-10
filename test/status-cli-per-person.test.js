@@ -133,3 +133,18 @@ test('PP-8: status prints the assignment, recent people and the borrowed summary
 test('PP-8: an older worker\'s status (no per-person fields) prints exactly what it printed before', async t => {
   assert.equal(await statusStdout(t, OLDER), OLDER_OUT);
 });
+
+// TUI-07: the note says "exclusive" only where routing enforces it (switch on, family in scope);
+// a worker that reports no separate flag keeps its configured one.
+test('TUI-07: status notes "exclusive" only for a row routing enforces', async t => {
+  const pp = extra => ({ family: 'anthropic', assignedTo: 'max', exclusive: true, setByHand: false, usedBy: [], people: { m10: 0, h5: 0, d7: 0 }, ...extra });
+  const out = await statusStdout(t, { ...OLDER, accounts: [
+    row('on', { perPerson: pp({ exclusiveEffective: true }) }),
+    row('off', { perPerson: pp({ exclusiveEffective: false }) }),
+    row('old', { perPerson: pp({}) }),
+  ] });
+  const assigned = name => out.split('\n\n').find(b => b.includes(`  ${name} (oauth)`)).split('\n').find(l => l.includes('Assigned:'));
+  assert.equal(assigned('on'), '    Assigned: max (exclusive)');
+  assert.equal(assigned('off'), '    Assigned: max');
+  assert.equal(assigned('old'), '    Assigned: max (exclusive)');
+});

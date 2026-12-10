@@ -8297,6 +8297,8 @@ export class AccountManager {
       a.remoteAssignment = ra.perPerson && typeof ra.perPerson === 'object' ? {
         assignedTo: typeof ra.perPerson.assignedTo === 'string' ? ra.perPerson.assignedTo : null,
         exclusive: ra.perPerson.exclusive === true,
+        // The cloud's own verdict on whether routing enforces it (an older cloud omits it).
+        ...(typeof ra.perPerson.exclusiveEffective === 'boolean' ? { exclusiveEffective: ra.perPerson.exclusiveEffective } : {}),
         usedBy: Array.isArray(ra.perPerson.usedBy) ? ra.perPerson.usedBy
           .filter(u => u && typeof u.person === 'string').slice(0, 16)
           .map(u => ({ person: u.person, borrowed: u.borrowed === true })) : [],
@@ -8334,6 +8336,11 @@ export class AccountManager {
       if (a.remote && a.remote.linkName === link.name && !seen.has(a.index)) {
         a.enabled = false;
         a._remoteCacheOffline = true;
+        // The "used in the last 10 minutes" roster is live data from the last poll: a row the
+        // cloud no longer reports (or a link that is down) must not keep showing it. The next
+        // successful poll repopulates it (TUI-05). Who the row belongs to is configuration, so
+        // that stays.
+        if (a.remoteAssignment?.usedBy?.length) a.remoteAssignment = { ...a.remoteAssignment, usedBy: [] };
       }
     }
   }

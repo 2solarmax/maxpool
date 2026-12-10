@@ -60,17 +60,30 @@ who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d,
 Terminal view: the accounts table adds four fixed-width columns between the reset cells and
 the quota bars, in the Final Copy words: "Assigned to" (name, plus "only" when exclusive),
 "Used by" (people served in the last 10 minutes, "(borrowed)" after anyone who is not the
-assigned person, "+N" when the list outgrows the cell), "Next renewal" and "Next charge". Each
-shows only where it costs no quota-bar width (the 5hR rule, measured against barLayout): 153,
-176, 193 and 205 columns; below 153 the table is what it was. An empty cell is an en dash, never
+assigned person, "+N" when the list outgrows the cell), "Next renewal" and "Next charge". Owner
+ruling 2026-12-10: they sit in the main view and take their room from the quota bars. The bars
+keep their count and shrink down to BAR_MIN_W (5) before a column is dropped; where even that
+is not enough the columns go in reverse order (Next charge, Next renewal, Used by, Assigned to).
+`barLayout(W, showSession, reserve)` is the one place that decides: with a session reading the
+columns first appear at 118, 158, 175 and 187 columns, without one at 107, 147, 164 and 176; at
+80 columns none show and the table is what it was. All four in one row cannot fit at 120 columns
+(the fixed columns, four labelled columns and the bars at their minimum need 187 with a session
+reading): at 120 the first column shows. One dip remains: when the Fable bar joins (127 columns
+with a session reading, 112 without) its minimum width takes the first column's room for
+2 (127-128) and 6 (112-117) columns. The notes after the bars that tell the
+operator what to do (needs login, no sub, preferred, cap) are protected: the row keeps the
+room it had for them, so a column that would take it is dropped first. Widths are measured in
+terminal cells (a CJK name takes two, an emoji two, a combining mark none) and never split a
+grapheme. "only" shows when routing enforces the exclusive flag (switch on, family in scope);
+an offline cloud row shows no "Used by" roster until the link is back. An empty cell is an en dash, never
 a default price. Renewal and charge reuse `subscriptionTermsFor`: the soonest renewal date still
 ahead (else the latest past one, greyed and marked "stale"), and that subscription's renew price
 or price with its currency; a price with no renewal date shows an en dash because it is not a
 "next charge". A Mac's cloud rows show the cloud's assignment from the link status, else an en
 dash. The header names the switch ("Per-person routing off") right after the routing mode so it
 shows whole at 80 columns; the routing screen gets a detail line "e Per-person routing on/off"
-(the footer fragment is cut off by the peak controls on a narrow terminal) and the key moved
-ahead of the peak controls in the footer. The web screen (screen.html) is a card view and has
+(the footer fragment is cut off by the peak controls on a narrow terminal) and the footer
+repeats the key only where the controls that were there before still fit whole. The web screen (screen.html) is a card view and has
 no such table, so it is unchanged.
 Branch: feat/per-person-routing.
 Round-1 review, config and status (2026-12-10): a TUI save writes routing.perPerson from the

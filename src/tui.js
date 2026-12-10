@@ -152,7 +152,49 @@ export async function reclaimRawModeLogged({ stdout = process.stdout, log = m =>
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = s => s.replace(ANSI_RE, '');
-const vw = s => strip(s).length;
+
+// ── Terminal cells ───────────────────────────────────────────
+// A string's width on screen is its CELLS, not its UTF-16 length: a CJK name or an emoji takes two
+// cells, a combining mark none. Every width, pad and clip below counts cells and never splits a
+// grapheme (a wide label used to shift every column after it, TUI-09).
+const GRAPHEMES = typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+const PLAIN_ASCII = /^[\x20-\x7e]*$/;
+const WIDE_CELL = /\p{Emoji_Presentation}|[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹯＀-｠￠-￦]|[\u{20000}-\u{3fffd}]/u;
+const ZERO_CELL = /^[\p{M}\p{Cf}\p{Cc}]+$/u;
+const PICTO_VS16 = /\p{Extended_Pictographic}️/u;
+function graphemesOf(text) {
+  return GRAPHEMES ? Array.from(GRAPHEMES.segment(text), x => x.segment) : Array.from(text);
+}
+function graphemeCells(g) {
+  if (ZERO_CELL.test(g)) return 0;
+  return WIDE_CELL.test(g) || PICTO_VS16.test(g) ? 2 : 1;
+}
+/** Cells a plain (colourless) string takes on screen. */
+function cellWidth(text) {
+  if (PLAIN_ASCII.test(text)) return text.length;
+  let n = 0;
+  for (const g of graphemesOf(text)) n += graphemeCells(g);
+  return n;
+}
+/** The longest prefix of a plain string that fits `w` cells, cut on a grapheme boundary. */
+function sliceCells(text, w) {
+  if (PLAIN_ASCII.test(text)) return text.slice(0, Math.max(0, w));
+  let out = '';
+  let n = 0;
+  for (const g of graphemesOf(text)) {
+    const c = graphemeCells(g);
+    if (n + c > w) break;
+    out += g;
+    n += c;
+  }
+  return out;
+}
+const vw = s => cellWidth(strip(s));
+/** A plain string cut or padded to exactly `w` cells. */
+function cellsPad(text, w) {
+  const cut = sliceCells(text, w);
+  return cut + ' '.repeat(Math.max(0, w - cellWidth(cut)));
+}
 
 // ── Accounts-table columns ───────────────────────────────────
 // Fixed column widths shared by the header row (acctHeader) AND every data row, so
@@ -229,25 +271,8 @@ const PERSON_COLS = [
   { key: 'renewal', label: 'Next renewal', w: 16 },   // '2027-01-14', or '2026-11-02 stale'
   { key: 'charge', label: 'Next charge', w: 11 },     // 'USD 200'
 ];
-/** The per-person columns that fit at width W, in order. Same rule as the 5hR column: a column
- *  is shown only where it costs no quota-bar width (MEASURED against barLayout: from
- *  fixedStart + FULL_BARS_W the bars keep 11 cells each). Each later column needs the room of
- *  all the earlier ones, so the set only ever grows from the left; at 80 columns it is empty. */
-function personCols(W) {
-  const shown = [];
-  let span = 0;
-  for (const col of PERSON_COLS) {
-    if (W < fixedStart(W) + span + col.w + 1 + FULL_BARS_W) break;
-    shown.push(col);
-    span += col.w + 1;
-  }
-  return shown;
-}
-function personColSpan(W) {
-  return personCols(W).reduce((n, c) => n + c.w + 1, 0);
-}
 
-function acctHeader(W) {
+function acctHeader(W, cols = personCols(W)) {
   const quota = W >= 88 ? 'Quota (used% · resets-in)' : 'Quota';
   return ROW_PREFIX
     + 'Account'.padEnd(nameWidth(W)) + ' '
@@ -258,7 +283,7 @@ function acctHeader(W) {
     + 'MRst'.padEnd(MRST_W) + ' '
     + 'ARst'.padEnd(ARST_W) + ' '
     + (show5hColumn(W) ? '5hR'.padEnd(FIVE_HOUR_RST_W) + ' ' : '')
-    + personCols(W).map(c => c.label.padEnd(c.w) + ' ').join('')
+    + cols.map(c => c.label.padEnd(c.w) + ' ').join('')
     + quota;
 }
 
@@ -281,29 +306,59 @@ function lpadVis(s, w) {
  * Narrower terminals keep today's two bars plus the "Fable NN%" tag.
  * When no account reports a session window, the session bar is left out: the
  * weekly bar always shows and the Fable bar joins it from 112 columns.
+ *
+ * The per-person columns (owner ruling 2026-12-10: in the main view at ordinary widths) take
+ * their room from the bars: the bars keep the same count and shrink down to BAR_MIN_W to make
+ * room, and the columns are dropped in reverse order (Next charge, Next renewal, Used by,
+ * Assigned to) where even that is not enough. `reserve` is the room the actionable notes after
+ * the bars need (see protectedNoteWidth): a column that would take more of it than the row had
+ * to spare is dropped before the note is.
  */
 const fixedStart = width => ROW_PREFIX.length + nameWidth(width) + 1 + CACHE_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + fiveHourColSpan(width) + 1 + 'Ses '.length;
-const barStart = width => fixedStart(width) + personColSpan(width);
 const BAR_GAP = '  Wk  '.length;
 const BAR_MIN_W = 5;
 const BAR_MAX_W = 20;
 const FABLE_BAR_MIN_W = 9;
 const THREE_BAR_MAX_W = 11;
-// Three quota bars at their full width (three bars stop growing at THREE_BAR_MAX_W) plus the
-// two gaps between them: the room the bars keep once the columns are in.
-const FULL_BARS_W = 3 * THREE_BAR_MAX_W + 2 * BAR_GAP;
-function barLayout(W, showSession = true) {
+const colSpan = cols => cols.reduce((n, c) => n + c.w + 1, 0);
+/** The bars as they were before the person columns: how many, and how wide when they fill the row. */
+function baseBarLayout(W, showSession = true) {
   const showBoth = W >= 70 || !showSession;
   const others = (showSession ? 1 : 0) + (showBoth ? 1 : 0);
-  const start = barStart(W);
-  const showFable = W >= start + (others + 1) * FABLE_BAR_MIN_W + others * BAR_GAP;
+  const base = fixedStart(W);
+  const showFable = W >= base + (others + 1) * FABLE_BAR_MIN_W + others * BAR_GAP;
   const bars = others + (showFable ? 1 : 0);
-  const free = W - start - (bars - 1) * BAR_GAP;
-  const fit = Math.floor(free / bars);
+  const gaps = (bars - 1) * BAR_GAP;
   const maxW = bars === 3 ? THREE_BAR_MAX_W : BAR_MAX_W;
-  const bw = Math.max(BAR_MIN_W, Math.min(maxW, fit));
-  return { showSession, showBoth, showFable, bw };
+  const bw = Math.max(BAR_MIN_W, Math.min(maxW, Math.floor((W - base - gaps) / bars)));
+  return { showSession, showBoth, showFable, bw, bars, gaps, base };
 }
+function barLayout(W, showSession = true, reserve = 0) {
+  const { showBoth, showFable, bw: bw0, bars, gaps, base } = baseBarLayout(W, showSession);
+  // What the row had to spare after its bars before any person column: the note room it keeps.
+  const keep = Math.min(Math.max(0, reserve), Math.max(0, W - (base + bars * bw0 + gaps)));
+  const cols = [];
+  for (const col of PERSON_COLS) {
+    const span = colSpan(cols) + col.w + 1;
+    if (base + span + bars * BAR_MIN_W + gaps + keep > W) break;
+    cols.push(col);
+  }
+  const start = base + colSpan(cols);
+  const bw = cols.length
+    ? Math.max(BAR_MIN_W, Math.min(bw0, Math.floor((W - start - keep - gaps) / bars)))
+    : bw0;
+  return { showSession, showBoth, showFable, bw, cols, start };
+}
+/** The layout without the person columns: the one that shipped before them. */
+function barLayoutWithoutPerson(W, showSession = true) {
+  const { showSession: s, showBoth, showFable, bw } = baseBarLayout(W, showSession);
+  return { showSession: s, showBoth, showFable, bw };
+}
+/** The per-person columns that fit at width W, in order (a prefix: Assigned to first). */
+const personCols = (W, showSession = true, reserve = 0) => barLayout(W, showSession, reserve).cols;
+const personColSpan = (W, showSession = true, reserve = 0) => colSpan(personCols(W, showSession, reserve));
+/** Where the first quota bar's label starts: the fixed columns plus the person columns shown. */
+const barStart = (W, showSession = true, reserve = 0) => barLayout(W, showSession, reserve).start;
 
 /** True when the account's first bar (Ses, or Tok for an API key) has a reading. */
 function hasSessionReading(a) {
@@ -330,9 +385,20 @@ function truncate(s, w) {
       const end = s.indexOf('m', i);
       if (end >= 0) { out += s.slice(i, end + 1); i = end + 1; continue; }
     }
-    out += s[i];
-    visible++;
-    i++;
+    // The next run of printable text, up to the next colour code.
+    let next = s.indexOf('\x1b', i + 1);
+    if (next < 0) next = s.length;
+    let stop = false;
+    const chunk = s.slice(i, next);
+    const ascii = PLAIN_ASCII.test(chunk);
+    for (const g of ascii ? chunk : graphemesOf(chunk)) {
+      const c = ascii ? 1 : graphemeCells(g);
+      if (visible + c > w) { stop = true; break; }
+      out += g;
+      visible += c;
+    }
+    if (stop) break;
+    i = next;
   }
   return visible < w ? out + ' '.repeat(w - visible) + RESET : out + RESET;
 }
@@ -495,7 +561,8 @@ function fiveHourResetCell(account, now = Date.now()) {
 // always a dim en dash, never a default price or a guessed owner.
 const NO_DATA = '–';
 const noData = w => rpad(gray(NO_DATA), w);
-const clipText = (text, w) => (text.length <= w ? text : text.slice(0, Math.max(0, w - 1)) + '…');
+// Clip a plain string to `w` terminal cells with an ellipsis, never splitting a grapheme.
+const clipText = (text, w) => (cellWidth(text) <= w ? text : sliceCells(text, Math.max(0, w - 1)) + '…');
 
 /** What the router knows about this row: the person it belongs to and the people it served in the
  *  last 10 minutes. A cloud mirror row shows what its cloud reported (null from an older cloud, or
@@ -511,7 +578,10 @@ function personStatusFor(am, account, now) {
 function assignedCell(status, w) {
   const name = status?.assignedTo ? cleanLabel(status.assignedTo) : '';
   if (!name) return noData(w);
-  const only = status.exclusive === true;
+  // Only an exclusive row that routing actually enforces says "only" (TUI-07): with the switch off
+  // or the family out of scope another caller can still use it. An older cloud reports no
+  // separate effective flag, so its configured flag stands.
+  const only = (status.exclusiveEffective ?? status.exclusive) === true;
   return rpad(clipText(name, only ? w - ' only'.length : w) + (only ? ' ' + yellow('only') : ''), w);
 }
 
@@ -526,26 +596,30 @@ function usedByCell(status, w) {
     .sort((a, b) => Number(a.borrowed) - Number(b.borrowed));
   if (!items.length) return noData(w);
   const MARK = ' (borrowed)';
+  const MARK_W = cellWidth(MARK);
   const plain = i => i.person + (i.borrowed ? MARK : '');
   const styled = i => i.person + (i.borrowed ? ' ' + yellow('(borrowed)') : '');
+  const more = n => ` +${n}`;
   const out = [];
   let used = 0;
   for (let n = 0; n < items.length; n++) {
-    const need = (out.length ? 2 : 0) + plain(items[n]).length;
-    const reserve = n < items.length - 1 ? ' +99'.length : 0;
+    const need = (out.length ? 2 : 0) + cellWidth(plain(items[n]));
+    const reserve = n < items.length - 1 ? cellWidth(more(99)) : 0;
     if (used + need + reserve > w) break;
     out.push(styled(items[n]));
     used += need;
   }
   if (!out.length) {
-    // Even the first name alone is too long: clip the name and keep its marker.
+    // Even the first name alone is too long: clip the NAME, keeping its borrowed marker and the
+    // "+N" that says more people used the row (TUI-06: a real borrower must never disappear).
     const first = items[0];
-    const room = w - (first.borrowed ? MARK.length : 0);
-    if (room < 2) return rpad(clipText(plain(first), w), w);
-    return rpad(styled({ ...first, person: clipText(first.person, room) }), w);
+    const suffix = items.length > 1 ? more(items.length - 1) : '';
+    const room = w - (first.borrowed ? MARK_W : 0) - cellWidth(suffix);
+    if (room < 2) return rpad(clipText(plain(first) + suffix, w), w);
+    return rpad(styled({ ...first, person: clipText(first.person, room) }) + (suffix ? gray(suffix) : ''), w);
   }
   const hidden = items.length - out.length;
-  return rpad(out.join(', ') + (hidden > 0 ? gray(` +${hidden}`) : ''), w);
+  return rpad(out.join(', ') + (hidden > 0 ? gray(more(hidden)) : ''), w);
 }
 
 /** The subscription whose date is next: the soonest one still ahead, else the latest one that has
@@ -789,6 +863,31 @@ function settingsTags(am, a) {
   return tags;
 }
 
+/** The line `head` followed by its trailing notes. Each note is [text, protected]. When the line
+ *  is wider than the screen, the unprotected notes in front of the last protected one are dropped
+ *  so that note stays whole; everything else keeps today's behaviour (the screen cuts the line). */
+function joinTails(head, tails, width) {
+  let last = -1;
+  tails.forEach(([, keep], i) => { if (keep) last = i; });
+  let use = tails;
+  if (last >= 0 && vw(head + tails.slice(0, last + 1).map(t => t[0]).join('')) > width) {
+    use = tails.filter(([, keep], i) => keep || i > last);
+  }
+  return head + use.map(t => t[0]).join('');
+}
+
+/** The room the protected notes after the bars need on the widest row on screen: two cells of gap
+ *  and the notes themselves. The person columns leave that much of what the row had to spare. */
+function protectedNoteWidth(am, accounts) {
+  let w = 0;
+  for (const a of accounts) {
+    let tags;
+    try { tags = settingsTags(am, a); } catch { tags = []; }
+    if (tags.length) w = Math.max(w, 2 + vw(tags.join('  ')));
+  }
+  return w;
+}
+
 /** The session (5h) window is what keeps traffic off this account: a pure mirror of
  *  the router's _isSessionQuotaUnavailable, without its expiry-clearing write.
  *  Which readings expire on their reset is the ROUTER's rule, copied here: it clears
@@ -1016,7 +1115,7 @@ export function applyProviderEnabledToConfig(config, name, enabled) {
   return { changed: true, previous };
 }
 
-export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm };
+export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm, cellWidth, sliceCells, protectedNoteWidth, joinTails, barLayoutWithoutPerson, fixedStart };
 
 function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -3320,26 +3419,36 @@ export class TUI {
     // Routing header: name the mode + show the one-line description the operator
     // picked when cycling. Under `preferred`, show the manual-preference line (still
     // available via the 'p' key on the routing screen).
+    // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off. It sits right
+    // after the mode label so it still shows whole at 80 columns, where the line is cut.
+    // Linked to a team pool, the label names whose switch is off (TUI-01): this pool's
+    // (`e`) and the team pool's (set on its host) are separate.
+    let ppOff = '';
+    {
+      const team = this._teamPerPerson();
+      const off = [];
+      if (this.am.perPerson?.config?.().enabled === false) off.push('this pool');
+      if (team.some(t => t.enabled === false)) off.push('team pool');
+      if (off.length) ppOff = team.length ? `Per-person routing off (${off.join(', ')})` : 'Per-person routing off';
+    }
     let routing;
     if (this.am.routingMode === 'preferred') {
-      routing = `Manual preference: ${this.am.preferredAccountName} (automatic failover)`;
+      // The switch label is reserved first (TUI-04): the preferred account's description gives
+      // way to it, shortest first (the failover note, then the account name), never the reverse.
+      const name = String(this.am.preferredAccountName);
+      const room = W - vw(this._routingLine('', '')) - (ppOff ? cellWidth(`  ·  ${ppOff}`) : 0) - 1;
+      const full = `Manual preference: ${name} (automatic failover)`;
+      const noNote = `Manual preference: ${name}`;
+      routing = !ppOff || cellWidth(full) <= room ? full
+        : cellWidth(noNote) <= room ? noNote
+        : `Manual preference: ${clipText(name, Math.max(4, room - 'Manual preference: '.length))}`;
     } else {
       // Label ONLY here. The one-line description belongs on the routing screen (and in
       // the log line when the mode changes) — inlining it here pushed the provider-volume
       // and cross-provider fragments off the right edge at 120 columns.
       routing = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
     }
-    // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off. It sits right
-    // after the mode label so it still shows whole at 80 columns, where the line is cut.
-    // Linked to a team pool, the label names whose switch is off (TUI-01): this pool's
-    // (`e`) and the team pool's (set on its host) are separate.
-    {
-      const team = this._teamPerPerson();
-      const off = [];
-      if (this.am.perPerson?.config?.().enabled === false) off.push('this pool');
-      if (team.some(t => t.enabled === false)) off.push('team pool');
-      if (off.length) routing += `  ·  ${yellow(team.length ? `Per-person routing off (${off.join(', ')})` : 'Per-person routing off')}`;
-    }
+    if (ppOff) routing += `  ·  ${yellow(ppOff)}`;
     // WHERE CLAUDE CODE ROUTES (owner 2026-11-01: "can the app show where the Claude
     // Code app is routing to now?"). Reads the same switch file rc-gate re-reads per
     // request, so the header always agrees with the live path. Direct mode is RED —
@@ -3461,7 +3570,6 @@ export class TUI {
       // abbreviation glossary is a FOOTER below the rows (a caption), never between
       // the header and the data (a left-aligned sentence there reads as a broken,
       // misaligned second header).
-      lines.push(dimUnderline(acctHeader(W)));
       // Sticky: once any account has reported a session window in this run, keep the
       // Ses column. A window that simply expires on an idle pool nulls its reading
       // until the next request or probe; dropping and re-adding the column then
@@ -3470,15 +3578,12 @@ export class TUI {
       // Below 70 columns only ONE bar fits: Wk (real data) wins over a latched-but-
       // expired Ses, so the collapse logic still applies at narrow widths.
       const latch = W >= 70 ? this._sessionColumnSeen : this.am.accounts.some(hasSessionReading);
-      const { showSession, showBoth, showFable, bw } = barLayout(W, latch);
-
-      // Claude/OAuth accounts first, providers (GLM/Kimi fallback) last — a stable
-      // display order over the canonical am.accounts array (which stays untouched so
-      // routing/index-keyed actions are unaffected). Selection navigation shares the
-      // SAME order via _selectableIndexes → _displayOrder.
-      let hidden = 0;
+      // The rows on screen, in display order. The notes they carry after the bars (needs login,
+      // preferred, cap) set how much room the person columns must leave.
       const showSelectedCodex = this.mode === 'select'
         && (this.selAction === 'codexLogin' || this.selAction === 'codexResets');
+      const visibleRows = [];
+      let hidden = 0;
       for (const i of this._displayOrder()) {
         // Same key also hides local copies guarded by the duplicate guard — they are
         // effectively off (owner 2026-10-29: "should it hide the local ones that are
@@ -3487,8 +3592,16 @@ export class TUI {
         const account = this.am.accounts[i];
         const hiddenByChoice = this.hideDisabled && !(showSelectedCodex && account.provider === 'codex');
         if (this.am.hiddenOnMainScreen(account, hiddenByChoice)) { hidden++; continue; }
-        lines.push(this._renderAcct(i, bw, showBoth, showFable, showSession, W));
+        visibleRows.push(i);
       }
+      const { showSession, showBoth, showFable, bw, cols } = barLayout(W, latch, protectedNoteWidth(this.am, visibleRows.map(i => this.am.accounts[i])));
+      lines.push(dimUnderline(acctHeader(W, cols)));
+
+      // Claude/OAuth accounts first, providers (GLM/Kimi fallback) last — a stable
+      // display order over the canonical am.accounts array (which stays untouched so
+      // routing/index-keyed actions are unaffected). Selection navigation shares the
+      // SAME order via _selectableIndexes → _displayOrder.
+      for (const i of visibleRows) lines.push(this._renderAcct(i, bw, showBoth, showFable, showSession, W, cols));
       if (hidden > 0) {
         lines.push(` ${dim(`… ${hidden} disabled account${hidden === 1 ? '' : 's'} hidden — press h to show`)}`);
       }
@@ -3615,7 +3728,7 @@ export class TUI {
     process.stdout.write(buf);
   }
 
-  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = 100) {
+  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = 100, cols = personCols(width, showSession)) {
     let a = this.am.accounts[idx];
     // A row benched by the duplicate guard renders the CLOUD's live copy (status,
     // bars, in-flight, request counts) — never the stale local snapshot. Identity
@@ -3676,7 +3789,7 @@ export class TUI {
     // A cloud row is named exactly like the account (the Where column says Cloud);
     // its internal name carries a suffix only to stay unique next to a local copy.
     const nameW = nameWidth(width);
-    const rawName = (a.remote ? a.remote.remoteName : a.name).slice(0, nameW).padEnd(nameW);
+    const rawName = cellsPad(String(a.remote ? a.remote.remoteName : a.name), nameW);
     // A disabled account reads as "off" — dim the whole name. Applied as a SINGLE SGR
     // (never dim(bold(...)) — bold()'s trailing RESET would cancel the dim mid-string),
     // so a disabled row is never also bold-selected.
@@ -3916,7 +4029,7 @@ export class TUI {
 
     // PER-PERSON columns ride at the end of the reset cells on EVERY row type, like 5hR, so all
     // rows stay aligned. Present only at widths where they cost no quota-bar width.
-    const shownPersonCols = personCols(width);
+    const shownPersonCols = cols;
     if (shownPersonCols.length) {
       const nowMs = Date.now();
       const needTerms = shownPersonCols.some(c => c.key === 'renewal' || c.key === 'charge');
@@ -3925,7 +4038,7 @@ export class TUI {
     }
 
     if (a.type === 'provider') {
-      return this._renderProviderAcct(sel, cur, name, type, status + ' ' + resetsCell, a, bw, showBoth, showFable, showSession);
+      return this._renderProviderAcct(sel, cur, name, type, status + ' ' + resetsCell, a, bw, showBoth, showFable, showSession, width);
     }
 
     // Quota ratios — prefer unified (Claude Max), fall back to standard (API key)
@@ -3952,7 +4065,8 @@ export class TUI {
     // The Fable bar comes first, before the session and weekly bars, on every row
     // type, so each bar starts at the same offset on OAuth, API-key and provider rows.
     const barCount = Number(showFable) + Number(showSession) + Number(showBoth);
-    const barsFit = width >= barStart(width) + barCount * BAR_MIN_W + (barCount - 1) * BAR_GAP;
+    const start = fixedStart(width) + colSpan(shownPersonCols);
+    const barsFit = width >= start + barCount * BAR_MIN_W + (barCount - 1) * BAR_GAP;
     if (a.provider === 'codex' && !barsFit) {
       // With the fixed account columns, an 80-column terminal only has five
       // cells for the reading. Put the percentage before an optional long label.
@@ -3960,7 +4074,7 @@ export class TUI {
       if (used != null) {
         const pct = `${Math.round(used * 100)}%`;
         const label = r2 != null ? 'Wk' : '5h';
-        const space = width - (barStart(width) - 4);
+        const space = width - (start - 4);
         bars.push(space >= pct.length + label.length ? label + pct : pct);
       } else bars.push(dim('—'));
     } else {
@@ -3975,9 +4089,13 @@ export class TUI {
           : `${l2} ${bar(r2, bw, t2)}`);
       }
     }
-    let line = ` ${sel}${cur} ${name} ${whereCell(a)} ${type} ${status} ${resetsCell} ${bars.join('  ')}`;
+    const head = ` ${sel}${cur} ${name} ${whereCell(a)} ${type} ${status} ${resetsCell} ${bars.join('  ')}`;
+    // What follows the bars, in order. The per-account settings and the "needs login" / "no sub"
+    // notes are PROTECTED: they say what the operator can do, so when the row is too wide the
+    // text in front of them gives way, never the note (TUI-08).
+    const tails = [];
     const weekly = weeklyPolicyText(this.am, a);
-    if (weekly) line += `  ${weekly}`;
+    if (weekly) tails.push([`  ${weekly}`, false]);
     // Per-account SETTINGS (preferred pin, usage cap), whatever the account is
     // doing. weeklyPolicyText renders "Cap 50%" only while the cap is the ACTIVE
     // weekly state; these are the standing properties, so a capped account that is
@@ -3985,7 +4103,7 @@ export class TUI {
     // weekly tag already IS the Cap label (no double tag).
     for (const tag of settingsTags(this.am, a)) {
       if (weekly.includes('Cap ') && tag.includes('cap ')) continue;
-      line += `  ${tag}`;
+      tails.push([`  ${tag}`, true]);
     }
     // Per-model weekly caps (e.g. Fable, while the unified weekly still has
     // headroom). Show the ACTUAL utilization — "Fable 90%" (yellow) while high but
@@ -4003,15 +4121,15 @@ export class TUI {
         ? red(`${Fam} maxed`)
         : yellow(`${Fam} ${Math.round(e.utilization * 100)}%`));
     }
-    if (scopedTags.length) line += `  ${scopedTags.join(' ')}`;
+    if (scopedTags.length) tails.push([`  ${scopedTags.join(' ')}`, false]);
     // Freshness: scoped caps are refreshed ONLY by the background probe (response
     // headers don't carry them). If the probe has gone stale, say so — and name the
     // cause (e.g. rate-limited) when a probe failure is on record — rather than imply
     // the last-known value is current.
-    line += this._probeHealthNote(a, showFable);
+    tails.push([this._probeHealthNote(a, showFable), false]);
     const act = loadText(this._accountLoad(a));
-    if (act) line += `  ${dim(act)}`;
-    return line;
+    if (act) tails.push([`  ${dim(act)}`, false]);
+    return joinTails(head, tails, width);
   }
 
   /** Freshness suffix for an account row. Empty when the probe is current. When
@@ -4086,7 +4204,7 @@ export class TUI {
     return interval > 0 ? 'on the next sweep' : 'shortly';
   }
 
-  _renderProviderAcct(sel, cur, name, type, status, a, bw = 11, showBoth = true, showFable = showBoth, showSession = true) {
+  _renderProviderAcct(sel, cur, name, type, status, a, bw = 11, showBoth = true, showFable = showBoth, showSession = true, width = 100) {
     const q = a.quota || {};
 
     // Ses/Wk bars in the SAME columns as OAuth rows (right after status) so the
@@ -4142,7 +4260,7 @@ export class TUI {
     // Settings ride OUTSIDE the quota-readable branch: an account with an
     // unreadable or not-yet-probed quota still HAS its reservation, and hiding the
     // setting whenever the probe is quiet is how a shipped feature reads as absent.
-    for (const tag of settingsTags(this.am, a)) note += `  ${tag}`;
+    const protectedTags = settingsTags(this.am, a).map(tag => [`  ${tag}`, true]);
 
     const bars = [];
     // Fable is an Anthropic model family: a provider (GLM, Kimi, …) has no such limit,
@@ -4152,28 +4270,28 @@ export class TUI {
     if (showFable) bars.push(' '.repeat(4 + bw));
     if (showSession) bars.push(`Ses ${sesCell}`);
     if (showBoth) bars.push(`Wk  ${wkCell}`);
-    let line = ` ${sel}${cur} ${name} ${whereCell(a)} ${type} ${status} ${bars.join('  ')}`;
-    line += note;
+    const head = ` ${sel}${cur} ${name} ${whereCell(a)} ${type} ${status} ${bars.join('  ')}`;
+    const tails = [[note, false], ...protectedTags];
     // Same recent-load columns as OAuth (providers track inFlight + load events),
     // plus a compact Last <status> <ms> — the one signal that matters for a
     // rarely-hit fallback. loadText renders empty when fully idle.
     const act = loadText(this._accountLoad(a));
-    if (act) line += `  ${dim(act)}`;
+    if (act) tails.push([`  ${dim(act)}`, false]);
     // "Last 200 6.4s" next to a live "17/h · 6.4s" said the same thing twice. Keep it
     // for the two cases where it is the ONLY thing that speaks: a non-2xx last result
     // (always worth seeing), or an idle row whose activity cell is blank.
     const lastOk = a.lastStatus >= 200 && a.lastStatus < 300;
     if (a.lastStatus && (!lastOk || !act)) {
-      line += `  ${dim('Last')} ${statusColor(a.lastStatus)} ${dim(formatMs(a.lastResponseMs))}`;
+      tails.push([`  ${dim('Last')} ${statusColor(a.lastStatus)} ${dim(formatMs(a.lastResponseMs))}`, false]);
     }
     // Header-derived generic rate-limit (distinct from the monitor-endpoint quota),
     // if the provider upstream returns x-ratelimit-* headers — only when present.
     if (q.genericLimit != null && q.genericRemaining != null) {
       const reset = formatReset(q.genericReset);
-      line += `  ${dim(`Lim ${q.genericLimit - q.genericRemaining}/${q.genericLimit}${reset ? ' ' + reset : ''}`)}`;
+      tails.push([`  ${dim(`Lim ${q.genericLimit - q.genericRemaining}/${q.genericLimit}${reset ? ' ' + reset : ''}`)}`, false]);
     }
-    if (a.lastError) line += `  ${red('Err ' + String(a.lastError).slice(0, 18))}`;
-    return line;
+    if (a.lastError) tails.push([`  ${red('Err ' + String(a.lastError).slice(0, 18))}`, false]);
+    return joinTails(head, tails, width);
   }
 
   _accountLoad(account) {
@@ -4821,8 +4939,13 @@ export class TUI {
         }
         // The pin and the account-cap pointer live in the DETAIL block above this line
         // (_renderRoutingDetail) — one footer line cannot carry them without truncating.
+        // The routing detail above carries the full `e` line; the footer repeats it only when the
+        // controls that were here before still show whole next to it (tests-F9), so the switch
+        // never pushes `w` score or `Esc Back` off the edge.
         const perPersonPart = `  ${bold('e')} Per-person: ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')}`;
-        return ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${perPersonPart}${peakPart}  ${bold('Esc')} Back`;
+        const footer = withPart => ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${withPart}${peakPart}  ${bold('Esc')} Back`;
+        const room = (process.stdout.columns || 80) - 1;
+        return vw(footer(perPersonPart)) <= room ? footer(perPersonPart) : footer('');
       }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {

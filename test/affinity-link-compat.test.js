@@ -126,7 +126,7 @@ test('the Mac\'s mirror rows show the cloud\'s assignment', async () => {
   const mac = await bootMac(cloud.port);
   try {
     const row = mirror(mac.am, 'a1');
-    assert.deepEqual(row.remoteAssignment, { assignedTo: 'ahmed', exclusive: false, usedBy: [] });
+    assert.deepEqual(row.remoteAssignment, { assignedTo: 'ahmed', exclusive: false, exclusiveEffective: false, usedBy: [] });
     const st = mac.am.getStatus().accounts.find(a => a.name === row.name);
     assert.deepEqual(st.perPerson, row.remoteAssignment);
   } finally { await mac.cleanup(); await cloud.cleanup(); }
