@@ -420,3 +420,69 @@ test('native inference analytics classify terminal errors, incomplete frames and
   const row = am.routingService.snapshot();
   assert.deepEqual([row.requests, row.completed, row.failed, row.incomplete, row.cancelled], [3, 0, 1, 2, 0]);
 });
+
+test('Maxbar can select a linked native pool and resume there without a local grant', async t => {
+  const model = { slug: body.model, visibility: 'list' };
+  const cloud = await createFixture(t, { config: { host: '0.0.0.0', clients: [
+    { name: 'team', key: 'team-key' }, { name: 'other', key: 'other-key' },
+  ] }, upstream: url => url.includes('/models') ? new Response(JSON.stringify({ models: [model] })) : streamed() });
+  const mac = await createFixture(t, { accounts: [] });
+  const link = { name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(),
+    status: { accounts: [native('a')] } };
+  mac.am.poolLinks = [link];
+  const headers = { authorization: 'Bearer owner-key' };
+  const catalog = await fetch(mac.url + '/models?allow_link=1&client_version=0.177.1', { headers });
+  assert.equal(catalog.status, 200);
+  assert.deepEqual(await catalog.json(), { models: [model] });
+  const id = catalog.headers.get('x-maxpool-codex-link');
+  assert.match(id, /^[a-f0-9]{64}$/);
+  const linked = mac.url.replace('/v1', `/linked/${id}/v1`);
+  const first = await response(linked, body, { 'thread-id': 'one', 'x-api-key': 'spoof' });
+  assert.equal(first.status, 200);
+  assert.match(await first.text(), /response.completed/);
+  assert.equal(first.headers.get('x-codex-turn-state'), 'continuation-state');
+  const next = { ...body, previous_response_id: 'resp_a' };
+  const followup = await response(linked, next, { 'thread-id': 'one' });
+  assert.equal(followup.status, 200);
+  await followup.text();
+  assert.equal(cloud.calls.at(-1).headers.authorization, 'Bearer upstream-grant-a');
+  assert.equal(cloud.calls.at(-1).headers['x-api-key'], undefined);
+  assert.equal(cloud.calls.at(-1).headers['x-maxpool-hops'], undefined);
+  assert.equal(cloud.am.callerStats.get('team').total.req, 2);
+  assert.equal(mac.calls.length, 0);
+  const before = cloud.calls.length;
+  const peer = cloud.url.replace('/v1', '/link/v1');
+  const hop = { 'x-api-key': 'team-key', 'x-maxpool-hops': '1', 'thread-id': 'one', authorization: '' };
+  for (const invalid of [{ 'x-api-key': '' }, { 'x-api-key': 'wrong' }, { 'x-maxpool-hops': '2' }, { origin: 'https://other.invalid' }]) {
+    assert.equal((await response(peer, next, { ...hop, ...invalid })).status, 401);
+  }
+  assert.equal((await response(peer, next, { ...hop, 'x-api-key': 'other-key' })).status, 409);
+  assert.equal((await response(linked, next, { authorization: 'Bearer team-key' })).status, 401);
+  link.probeDown = true;
+  assert.equal((await response(linked)).status, 503);
+  assert.equal(cloud.calls.length, before);
+});
+
+test('missing native accounts give an actionable error without five-second quota retries', async t => {
+  const mac = await createFixture(t, { accounts: [] });
+  const reply = await response(mac.url);
+  assert.equal(reply.status, 400);
+  assert.equal((await reply.json()).error.code, 'codex_route_unavailable');
+  assert.equal(reply.headers.has('retry-after'), false);
+});
+
+test('link discovery requires opt-in and one secure, authenticated destination', async t => {
+  const mac = await createFixture(t, { accounts: [] });
+  const cloud = await createFixture(t);
+  const link = { name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(),
+    status: { accounts: [native('a')] } };
+  const headers = { authorization: 'Bearer owner-key' };
+  mac.am.poolLinks = [link];
+  assert.equal((await fetch(mac.url + '/models', { headers })).status, 503);
+  for (const links of [[link, { ...link, name: 'second' }], [{ ...link, key: null }],
+    [{ ...link, url: 'http://example.invalid' }], [{ ...link, probeDown: true }], [{ ...link, key: 'wrong' }]]) {
+    mac.am.poolLinks = links;
+    assert.equal((await fetch(mac.url + '/models?allow_link=1', { headers })).status, 503);
+  }
+  assert.equal(cloud.calls.length, 0);
+});

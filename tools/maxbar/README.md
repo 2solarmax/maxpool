@@ -21,7 +21,7 @@ Ported from Max's personal SleepMenu; the hotspot name is now per-user configura
 | Battery: lid closed in sleep-on | If the Mac rides the phone hotspot with sleep ON and the lid closes, Wi-Fi is switched off (maintenance wakes would keep re-waking the phone's hotspot all night); switched back on when the lid opens |
 | Lock when lid closes | With sleep OFF, macOS no longer locks on lid close (its lock is tied to sleep). The app watches the lid every 2s and locks with the same call as Apple menu → Lock Screen. Skipped when an external monitor is connected. Checkbox, on by default |
 | Claude routing | Pool writes the local proxy, mkcert CA, and an opt-in for the gate's `all` profile to `~/.claude/settings.json`. Direct removes those settings. The gate updates its default without restarting. Explicit client profiles and `RC_GATE_PROFILE` take precedence. Restart the Claude Mac app to apply changed proxy settings |
-| Codex routing | Pool selects MaxPool's authenticated loopback Codex listener. Direct restores the previous provider setting. The switch uses Codex's configuration writer and preserves other settings. Restart the ChatGPT app's Codex client or open a new CLI process, then start a new chat |
+| Codex routing | Pool selects MaxPool's authenticated loopback Codex listener. Direct restores the previous provider setting. Restart Codex or open a new CLI process, then reopen your chat |
 | Launch at Login | Toggle in the menu (SMAppService) |
 
 ## Setup (per machine, ~5 minutes)
@@ -69,12 +69,19 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
    sessions keep the env they started with. If Pool was already selected before
    upgrading Maxbar, switch to Direct and back to Pool once to opt into `all`.
 
-5. **Codex routing (optional).** Start a MaxPool build that supports the loopback
-   Codex route and add a ChatGPT account locally. Choose Pool in the Codex routing
-   row, then restart the ChatGPT app's Codex client or open a new Codex CLI process.
-   Direct restores your previous provider even if MaxPool is offline. Maxbar leaves
-   the Codex login and unrelated configuration alone. Codex reads the current
-   MaxPool caller token from the existing MaxPool config when it needs one.
+5. **Codex routing (optional).** Start MaxPool with an authenticated loopback listener.
+   Pool uses local native ChatGPT accounts first. If none are available, Maxbar checks
+   for a single eligible linked pool. Both workers need native link support, a named
+   team key and HTTPS or a loopback tunnel. The team pool receives your Codex requests
+   and owns account selection. Maxbar checks the configured model before switching.
+
+   Restart the ChatGPT app's Codex client or open a new CLI process after switching.
+   Codex keeps the provider ID of each saved chat. When returning to the default OpenAI
+   provider, Direct keeps `maxbar_pool` as an alias using Codex's own login. Reopen the
+   same chat, or use `codex resume <thread-id>`. If an older version removed the alias,
+   run `/usr/bin/python3 /Applications/Maxbar.app/Contents/Resources/codex-routing.py direct`
+   while on Direct. Chats created on OpenAI stay on OpenAI. To use Pool for a new chat,
+   select Pool first. Custom defaults are restored without copying their credentials.
 
 ## Caveats
 
