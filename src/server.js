@@ -1967,7 +1967,10 @@ async function forwardRequest(
       // The answer's first real byte (not a keep-alive ping or an error frame) is where the
       // conversation, the per-person booking and the served row are fixed.
       const linkSse = /text\/event-stream/i.test(upRes.headers.get('content-type') || '');
+      // The switch read once for this reply, the same read the release below uses.
+      const linkOff = accountManager.perPerson?.config().enabled !== true;
       let linkAnswered = false;
+      let linkNoted = false;
       let linkBodyBytes = false;
       requestInfo._linkScan = null;
       if (upRes.body) {
@@ -2019,11 +2022,14 @@ async function forwardRequest(
                 }
                 linkAnswered = scan.payload;
               }
+              // The conversation now lives on this row, and its usage is read off the relayed
+              // bytes — figures only, never a booking. With the switch off it is noted on the
+              // first 2xx byte exactly as v1.24.136 did (a keep-alive included); with the switch
+              // on, only once the answer has begun, on the row that is really serving it.
+              const noteServed = () => { accountManager.stampMovedFrom?.(requestInfo); accountManager.noteConversationServed?.(requestInfo, account); };
+              if (linkOff && !linkNoted) { linkNoted = true; noteServed(); }
               if (linkAnswered) {
-                // The conversation now lives on this row (first answer byte), and its usage
-                // is read off the relayed bytes — figures only, never a booking.
-                accountManager.stampMovedFrom?.(requestInfo);
-                accountManager.noteConversationServed?.(requestInfo, account);
+                if (!linkOff) noteServed();
                 accountManager.commitPerPersonServed?.(requestInfo, account);
               }
               tapLinkUsage(value, requestInfo);
@@ -2069,7 +2075,7 @@ async function forwardRequest(
       // serving pool booked its own failure, and no row here served the conversation. That
       // is the feature's reading and applies only with the switch on; off, the reply is
       // released exactly as v1.24.136 released it.
-      if (upRes.status < 300 && linkBodyBytes && !linkAnswered && accountManager.perPerson?.config().enabled) {
+      if (upRes.status < 300 && linkBodyBytes && !linkAnswered && !linkOff) {
         finishLink({ neutral: true, status: ctx.status, error: 'link_no_answer' });
       } else finishLink({ success: ctx.status < 500, status: ctx.status });
       // SC22 no-double-count: this request was counted at auth; the serving pool
@@ -3300,7 +3306,7 @@ async function forwardRequest(
     // Per-person link protocol: the account this attempt serves on. When a keep-alive has
     // already sent the headers (naming an earlier attempt's account), streamResponse
     // carries it in band instead.
-    if (requestInfo.pinAccount != null && !account.remote) responseHeaders[SERVED_ACCOUNT_HEADER] = encodeURIComponent(account.name);
+    if (requestInfo.pinEligible && requestInfo.pinAccount != null && !account.remote) responseHeaders[SERVED_ACCOUNT_HEADER] = encodeURIComponent(account.name);
 
     if (!upstreamRes.body) {
       if (!res.headersSent) res.writeHead(upstreamRes.status, responseHeaders);

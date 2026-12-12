@@ -214,6 +214,66 @@ test('link-F1: a last event with no closing blank line is still the answer', asy
   } finally { await mac.cleanup(); await cloud.cleanup(); }
 });
 
+test('switch off: keep-alive pings and an error frame are the success v1.24.136 booked, and the conversation is noted on the first byte', async () => {
+  const cloud = await scriptedCloud([statusRow('a1'), statusRow('a2')], async (_pin, _n, req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...cap(req), [SERVED_ACCOUNT_HEADER]: 'a1' });
+    res.write(PING);
+    await sleep(20);
+    res.end('event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"x"}}\n\n');
+  });
+  const mac = await bootMac(cloud.port, { macConfig: { routing: { perPerson: { enabled: false } } } });
+  try {
+    const r = await postTurn(mac.port, bigBody(2000, true), { session: 's-off-pings' });
+    assert.equal(r.status, 200);
+    const row = mirror(mac.am, 'a1');
+    assert.equal(row.completedRequests, 1, 'OFF: booked as a completed request, as v1.24.136');
+    assert.deepEqual([...mac.am.conversationLastAccount.values()], [row.name], 'OFF: the conversation is noted on the first 2xx byte, a ping included');
+    // A mirror row is only logged, never counted (no family, not a local row): 0 before and after.
+    assert.equal(mac.am.getStatus().perPerson.last7d.served, 0);
+  } finally { await mac.cleanup(); await cloud.cleanup(); }
+});
+
+test('switch on: the same stream books nothing and names no served row (unchanged feature behaviour)', async () => {
+  const cloud = await scriptedCloud([statusRow('a1'), statusRow('a2')], async (_pin, _n, req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...cap(req), [SERVED_ACCOUNT_HEADER]: 'a1' });
+    res.write(PING);
+    await sleep(20);
+    res.end('event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"x"}}\n\n');
+  });
+  const mac = await bootMac(cloud.port);
+  try {
+    const r = await postTurn(mac.port, bigBody(2000, true), { session: 's-on-pings' });
+    assert.equal(r.status, 200);
+    assert.equal(mirror(mac.am, 'a1').completedRequests, 0, 'ON: no row is booked as served');
+    assert.equal(mac.am.conversationLastAccount.size, 0, 'ON: no row holds the conversation');
+  } finally { await mac.cleanup(); await cloud.cleanup(); }
+});
+
+test('a cloud row whose owner names no client is no assignee on the Mac either', async () => {
+  // The cloud has a client named ahmed; its a1 row says "Ahmed" (a case variant), exclusive.
+  const cloud = await bootCloud({ accounts: [{ name: 'a1', assignedTo: 'Ahmed', exclusive: true }, { name: 'a2' }] });
+  const mac = await bootMac(cloud.port);
+  try {
+    await mac.link.poll();
+    const row = mirror(mac.am, 'a1');
+    assert.equal(row.remoteAssignment?.ownerUnresolved, true, 'the cloud\'s verdict reaches the Mac');
+    const { TUI } = await import('../src/tui.js');
+    const tui = new TUI({ accountManager: mac.am, config: { proxy: { port: 3456 } }, saveConfig: async () => {} });
+    const saved = { columns: process.stdout.columns, rows: process.stdout.rows, write: process.stdout.write };
+    let buf = '';
+    process.stdout.columns = 230; process.stdout.rows = 30;
+    process.stdout.write = s => { buf += s; return true; };
+    try { tui._render(); } finally { Object.assign(process.stdout, saved); }
+    const plain = buf.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
+    const line = plain.split(/\r?\n/).find(l => l.includes('a1 ☁'));
+    assert.ok(line, 'the cloud row is on screen');
+    assert.doesNotMatch(line, /Ahmed only|Assigned to *Ahmed/, 'an unresolved owner is never shown as the assignee');
+    assert.match(line, /owner not found: Ahmed/, 'the note names the configured owner so it can be fixed');
+    const shown = mac.am.getStatus().accounts.find(a => a.name === row.name).perPerson;
+    assert.equal(shown.ownerUnresolved, true, '`maxpool status` sees it too');
+  } finally { await mac.cleanup(); await cloud.cleanup(); }
+});
+
 test('link-F1: the chunk scanner re-joins split events and skips pings, comments and errors', () => {
   const ri = { stream: true };
   const enc = s => Buffer.from(s);

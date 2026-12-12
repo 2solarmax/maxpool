@@ -66,7 +66,9 @@ test('old Mac, new cloud: a bare pin is served as today and counted as a legacy 
     assert.equal(r.status, 200);
     assert.deepEqual(cloud.tokens, ['tok-a1'], 'served on the pinned account, even though it is Ahmed\'s');
     assert.equal(r.headers.get(LINK_PER_PERSON_HEADER), 'v1; hop=1', 'the cloud says it reads an eligible set');
-    assert.equal(r.headers.get(SERVED_ACCOUNT_HEADER), 'a1');
+    // v1.24.136 named the account only for a provider that sends the served-route headers;
+    // a plain pin to a Claude row names none, before and after per-person routing.
+    assert.equal(r.headers.get(SERVED_ACCOUNT_HEADER), null);
     const pp = cloud.am.getStatus().perPerson.last7d;
     assert.equal(pp.legacyPin, 1);
     assert.equal(pp.legacyPinBorrowed, 1);

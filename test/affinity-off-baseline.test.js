@@ -9,7 +9,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { TUI } from '../src/tui.js';
 import { sanitizePerPersonConfig, PER_PERSON_DEFAULTS } from '../src/per-person-routing.js';
 import { runAffinityScenarios } from './fixtures/affinity-scenarios.js';
-import { pool, claude, ri, turn, hold, busy } from './affinity-fixture.js';
+import { pool, claude, ri, turn, hold, busy, byName } from './affinity-fixture.js';
 
 const BASELINE = JSON.parse(readFileSync(new URL('./fixtures/affinity-baseline.json', import.meta.url), 'utf8')).scenarios;
 const quiet = (fn) => { const o = console.log; const e = console.error; console.log = () => {}; console.error = () => {}; try { return fn(); } finally { console.log = o; console.error = e; } };
@@ -34,6 +34,38 @@ test('ON: unattributed and unknown callers still get the 4f62a6a picks; named pe
     assert.deepEqual(on[i].picks, BASELINE[i].picks, on[i].scenario);
   }
   assert.ok(named > 0, 'the switch is not inert: named people are routed per person when ON');
+});
+
+// Round-3 review: v1.24.136 never cleared a pin's refusal evidence between two selections of
+// the same request. A plain pin refused as busy at the first selection, then found throttled
+// at a later one, still reported busy (503 pinned_account_busy, retry-after 2). With the
+// switch off that must hold; only a negotiated pin (its set re-derived each selection)
+// starts each selection with no evidence.
+test('OFF: a plain pin keeps the busy evidence of its first selection, as v1.24.136', () => {
+  for (const enabled of [false, true]) {
+    const { m } = pool([claude('a1'), claude('a2')], { perPerson: { enabled } });
+    const r = ri('p', 'pin', { pinAccount: 'a1' });
+    busy(m, 'a1', m._pinBusyLimit(byName(m, 'a1')));
+    assert.equal(m.getActiveAccount(r), null, 'the pinned row is busy');
+    assert.equal(r.pinRefusedBusy, true);
+    assert.equal(r.pinRefusal, 'busy');
+    byName(m, 'a1').inFlight = 0;
+    m.markUpstreamThrottled(30);
+    assert.equal(m.getActiveAccount(r), null, 'now this pool\'s egress is throttled');
+    assert.equal(r.pinRefusedBusy, true, `switch ${enabled ? 'on' : 'off'}: a plain pin keeps its first refusal`);
+    assert.equal(r.pinRefusal, 'throttled', 'the later cause is still recorded as it was');
+  }
+});
+
+test('a negotiated pin starts each selection with no refusal evidence', () => {
+  const { m } = pool([claude('a1'), claude('a2')]);
+  const r = ri('p', 'neg', { pinAccount: 'a1', pinEligible: new Set(['a1']) });
+  r.pinRefusedBusy = true;
+  r.pinRefusal = 'busy';
+  m.markUpstreamThrottled(30);
+  assert.equal(m.getActiveAccount(r), null);
+  assert.equal(r.pinRefusedBusy, false, 'cleared: the set is re-derived for this selection');
+  assert.equal(r.pinRefusal, 'throttled');
 });
 
 test('the affinity key is never person-prefixed, ON or OFF', () => {

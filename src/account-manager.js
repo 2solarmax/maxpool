@@ -3634,9 +3634,14 @@ export class AccountManager {
     // (null = a plain pin, today's behaviour; always null with the switch off).
     if (requestInfo.pinEligible) requestInfo.pinSetActive = this._linkPinSet(requestInfo, excludedIndexes, now);
     if (requestInfo._ppChoice) requestInfo._ppChoice = null;
-    // A pin's refusal evidence describes THIS selection only, never an earlier scan.
-    requestInfo.pinRefusedBusy = false;
-    requestInfo.pinRefusal = null;
+    // A pin's refusal evidence describes THIS selection only, never an earlier scan — for a
+    // NEGOTIATED pin (per-person link protocol), whose set is re-derived here. A plain pin keeps
+    // the evidence of its first scan, as v1.24.136 did: a later selection that finds nothing to
+    // refuse must not turn a recorded "busy" into "unavailable".
+    if (requestInfo.pinEligible) {
+      requestInfo.pinRefusedBusy = false;
+      requestInfo.pinRefusal = null;
+    }
     // Why the pick was made: a forced retry pin or the operator's preferred account is sent
     // to a linked pool as that one row (linkEligibleNames), never as a balancing choice.
     requestInfo._linkPickForced = false;
@@ -8299,6 +8304,7 @@ export class AccountManager {
         exclusive: ra.perPerson.exclusive === true,
         // The cloud's own verdict on whether routing enforces it (an older cloud omits it).
         ...(typeof ra.perPerson.exclusiveEffective === 'boolean' ? { exclusiveEffective: ra.perPerson.exclusiveEffective } : {}),
+        ...(ra.perPerson.ownerUnresolved === true ? { ownerUnresolved: true } : {}),
         usedBy: Array.isArray(ra.perPerson.usedBy) ? ra.perPerson.usedBy
           .filter(u => u && typeof u.person === 'string').slice(0, 16)
           .map(u => ({ person: u.person, borrowed: u.borrowed === true })) : [],
