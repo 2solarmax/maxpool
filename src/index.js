@@ -698,10 +698,17 @@ async function serverWorkerCommand() {
   const logTo = argValue('--log-to');
   if (logTo) config.logDir = logTo;
 
-  // A provider-only fleet is valid: a teammate may have a GLM/Kimi key and no Claude
-  // account at all. Counting only `accounts` refused to start for them — the exact
-  // onboarding case this config-provider feature exists to serve.
-  if (config.accounts.length === 0 && !(Array.isArray(config.providers) && config.providers.length > 0)) {
+  // Providers and team mirrors load after the AccountManager exists. A Mac
+  // with an authenticated loopback listener may have no local grants at all.
+  const hasProviders = Array.isArray(config.providers) && config.providers.length > 0;
+  const secureLinks = ['127.0.0.1', 'localhost', '::1'].includes(config.proxy?.host || '127.0.0.1')
+    && config.proxy?.apiKey && Array.isArray(config.pools) ? config.pools.filter(p => {
+      if (!p?.name || !p.url || !(p.key || p.keySecret)) return false;
+      try { codexPoolEndpoint(p.url, '/maxpool/status'); return true; }
+      catch { return false; }
+    }) : [];
+  const hasOtherSources = hasProviders || secureLinks.length > 0;
+  if (config.accounts.length === 0 && !hasOtherSources) {
     console.error('No accounts configured.\n');
     console.error('Add an account first:');
     console.error('  maxpool login            OAuth login via browser');
@@ -714,7 +721,7 @@ async function serverWorkerCommand() {
   // Config providers are loaded further below (they need an AccountManager first), so
   // a provider-only fleet legitimately has zero accounts HERE. Only bail when there is
   // nothing to load at all.
-  if (accounts.length === 0 && !(Array.isArray(config.providers) && config.providers.length > 0)) {
+  if (accounts.length === 0 && !hasOtherSources) {
     console.error('No valid accounts after initialization');
     process.exit(1);
   }
@@ -825,7 +832,9 @@ async function serverWorkerCommand() {
   if (Array.isArray(config.pools) && config.pools.length > 0) {
     try {
       const { PoolLink } = await import('./pool-link.js');
-      const defs = config.pools.filter(p => p && p.name && p.url);
+      // Link-only startup must only resolve keys and poll the validated links.
+      const defs = accounts.length === 0 && !hasProviders
+        ? secureLinks : config.pools.filter(p => p && p.name && p.url);
       const secretNames = defs.map(p => p.keySecret).filter(Boolean);
       let resolved = {};
       if (secretNames.length) {

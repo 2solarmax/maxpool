@@ -58,11 +58,18 @@ read access to the secret: if access was removed, a restart leaves that account 
 
 ## Current focus
 
-MaxPool serves Claude Code and native Codex. The account analytics change adds cache measurements by account and provider and an operator-only subscription view.
+MaxPool serves Claude Code and native Codex. Native Codex link support needs updated workers at both ends and the matching Maxbar app.
 
 ---
 
 ## Decisions
+
+### 2026-12-12 · #11 — Linked Codex and saved Maxbar chats
+
+A Mac with only linked Codex accounts retried local 429s. Removing the provider on Direct also stranded saved chats because Codex binds them to their original provider ID.
+Maxbar now discovers one authenticated team link when no local grant is available. The Mac pins the loopback route to that link. The team worker scopes owners by caller and serves the request locally. A missing local account gives a configuration error.
+An authenticated loopback worker can start with just a team link over HTTPS or a local tunnel. Previously both startup checks exited before the first link poll. In that mode only validated links start. Status polls refuse redirects to keep keys on their configured origin. Preserve these checks when integrating per-person routing in #37.
+Direct restores the previous default and retains a native OpenAI login alias for saved Maxbar chats. A removed owner returns 409 so the client stops retrying. Restart the client to reload provider settings. See `tools/maxbar/README.md` for upgrade and recovery.
 
 ### 2026-12-02 · A throttle on a full week reads "exhausted"; exhausted is gray, reauth is red
 

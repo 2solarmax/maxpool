@@ -54,3 +54,20 @@ jobs:
         run: bash tools/maxbar/build.sh
       - name: Built app exists
         run: test -x tools/maxbar/Maxbar.app/Contents/MacOS/Maxbar
+      - name: Codex routing and saved chat recovery
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex" --ignore-scripts @openai/codex@0.177.1
+          export PATH="$RUNNER_TEMP/codex/node_modules/.bin:$PATH"
+          codex --version
+          /usr/bin/python3 tools/maxbar/test_codex_routing.py
+      - name: Package the tested Mac app with its executable permissions
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: ditto -c -k --keepParent tools/maxbar/Maxbar.app "$RUNNER_TEMP/Maxbar.zip"
+      - name: Retain the main build for installation
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Maxbar-arm64
+          path: ${{ runner.temp }}/Maxbar.zip
+          if-no-files-found: error
+          retention-days: 7

@@ -2,6 +2,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { ReadableStream } from 'node:stream/web';
 import { AccountManager } from '../src/account-manager.js';
@@ -272,7 +278,8 @@ test('a re-provisioned workspace cannot receive encrypted state from the old wor
   am.accounts[0].organizationUuid = 'replacement-workspace';
   am.accounts[0].credential = 'replacement-grant';
   const next = await response(url, { ...body, previous_response_id: 'old-owner-state' });
-  assert.equal(next.status, 429);
+  assert.equal(next.status, 409);
+  assert.equal(next.headers.has('retry-after'), false);
   assert.match(await next.text(), /owning local Codex account/);
   assert.equal(calls.length, 1);
 });
@@ -419,4 +426,114 @@ test('native inference analytics classify terminal errors, incomplete frames and
   for (let i = 0; i < 3; i++) await (await response(url, body, { 'thread-id': 'analytics-thread-' + i })).text();
   const row = am.routingService.snapshot();
   assert.deepEqual([row.requests, row.completed, row.failed, row.incomplete, row.cancelled], [3, 0, 1, 2, 0]);
+});
+
+test('Maxbar can select a linked native pool and resume there without a local grant', async t => {
+  const model = { slug: body.model, visibility: 'list' };
+  const cloud = await createFixture(t, { config: { host: '0.0.0.0', clients: [
+    { name: 'team', key: 'team-key' }, { name: 'other', key: 'other-key' },
+  ] }, upstream: url => url.includes('/models') ? new Response(JSON.stringify({ models: [model] })) : streamed() });
+  const mac = await createFixture(t, { accounts: [] });
+  const link = { name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(),
+    status: { accounts: [native('a')] } };
+  mac.am.poolLinks = [link];
+  const headers = { authorization: 'Bearer owner-key' };
+  const catalog = await fetch(mac.url + '/models?allow_link=1&client_version=0.177.1', { headers });
+  assert.equal(catalog.status, 200);
+  assert.deepEqual(await catalog.json(), { models: [model] });
+  const id = catalog.headers.get('x-maxpool-codex-link');
+  assert.match(id, /^[a-f0-9]{64}$/);
+  const linked = mac.url.replace('/v1', `/linked/${id}/v1`);
+  const first = await response(linked, body, { 'thread-id': 'one', 'x-api-key': 'spoof' });
+  assert.equal(first.status, 200);
+  assert.match(await first.text(), /response.completed/);
+  assert.equal(first.headers.get('x-codex-turn-state'), 'continuation-state');
+  const next = { ...body, previous_response_id: 'resp_a' };
+  const followup = await response(linked, next, { 'thread-id': 'one' });
+  assert.equal(followup.status, 200);
+  await followup.text();
+  assert.equal(cloud.calls.at(-1).headers.authorization, 'Bearer upstream-grant-a');
+  assert.equal(cloud.calls.at(-1).headers['x-api-key'], undefined);
+  assert.equal(cloud.calls.at(-1).headers['x-maxpool-hops'], undefined);
+  assert.equal(cloud.am.callerStats.get('team').total.req, 2);
+  assert.equal(mac.calls.length, 0);
+  const before = cloud.calls.length;
+  const peer = cloud.url.replace('/v1', '/link/v1');
+  const hop = { 'x-api-key': 'team-key', 'x-maxpool-hops': '1', 'thread-id': 'one', authorization: '' };
+  for (const invalid of [{ 'x-api-key': '' }, { 'x-api-key': 'wrong' }, { 'x-maxpool-hops': '2' }, { origin: 'https://other.invalid' }]) {
+    assert.equal((await response(peer, next, { ...hop, ...invalid })).status, 401);
+  }
+  assert.equal((await response(peer, next, { ...hop, 'x-api-key': 'other-key' })).status, 409);
+  assert.equal((await response(linked, next, { authorization: 'Bearer team-key' })).status, 401);
+  link.probeDown = true;
+  assert.equal((await response(linked)).status, 503);
+  assert.equal(cloud.calls.length, before);
+});
+
+test('missing native accounts give an actionable error without five-second quota retries', async t => {
+  const mac = await createFixture(t, { accounts: [] });
+  const reply = await response(mac.url);
+  assert.equal(reply.status, 400);
+  assert.equal((await reply.json()).error.code, 'codex_route_unavailable');
+  assert.equal(reply.headers.has('retry-after'), false);
+});
+
+test('a Mac with just a team link boots and completes a native turn through its real status poll', async t => {
+  const cloud = await createFixture(t, { upstream: url => url.includes('/models')
+    ? new Response(JSON.stringify({ models: [{ slug: body.model, visibility: 'list' }] })) : streamed() });
+  const dir = await mkdtemp(join(tmpdir(), 'maxpool-link-only-'));
+  const config = join(dir, 'config.json');
+  const socket = http.createServer().listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const port = socket.address().port;
+  await writeFile(config, JSON.stringify({
+    proxy: { host: '127.0.0.1', port, apiKey: 'owner-key' }, updateCheck: false, accounts: [], providers: [],
+    pools: [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin },
+      { name: 'unsafe', key: 'unused', url: 'http://example.invalid' }],
+  }));
+  await new Promise(resolve => socket.close(resolve));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url)), 'server'],
+    { env: { ...process.env, MAXPOOL_CONFIG: config }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let errors = '';
+  child.stderr.on('data', chunk => { errors += chunk; });
+  const closed = once(child, 'close');
+  t.after(async () => {
+    if (child.exitCode == null) child.kill();
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const root = `http://127.0.0.1:${port}/maxpool/codex`;
+  for (let i = 0; i < 100 && child.exitCode == null; i++) {
+    await delay(100);
+    const catalog = await fetch(root + '/v1/models?allow_link=1', {
+      headers: { authorization: 'Bearer owner-key' }, signal: AbortSignal.timeout(2000),
+    }).catch(() => null);
+    if (!catalog) continue;
+    await catalog.text();
+    if (!catalog.ok) continue;
+    const status = await fetch(`http://127.0.0.1:${port}/maxpool/status`, { headers: { 'x-api-key': 'owner-key' } });
+    assert.deepEqual((await status.json()).pools.map(p => p.name), ['team']);
+    const id = catalog.headers.get('x-maxpool-codex-link');
+    const result = await response(`${root}/linked/${id}/v1`);
+    assert.equal(result.status, 200);
+    assert.match(await result.text(), /response.completed/);
+    return;
+  }
+  assert.fail('Linked worker did not become ready: ' + errors);
+});
+
+test('link discovery requires opt-in and one secure, authenticated destination', async t => {
+  const mac = await createFixture(t, { accounts: [] });
+  const cloud = await createFixture(t);
+  const link = { name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(),
+    status: { accounts: [native('a')] } };
+  const headers = { authorization: 'Bearer owner-key' };
+  mac.am.poolLinks = [link];
+  assert.equal((await fetch(mac.url + '/models', { headers })).status, 503);
+  for (const links of [[link, { ...link, name: 'second' }], [{ ...link, key: null }],
+    [{ ...link, url: 'http://example.invalid' }], [{ ...link, probeDown: true }], [{ ...link, key: 'wrong' }]]) {
+    mac.am.poolLinks = links;
+    assert.equal((await fetch(mac.url + '/models?allow_link=1', { headers })).status, 503);
+  }
+  assert.equal(cloud.calls.length, 0);
 });
