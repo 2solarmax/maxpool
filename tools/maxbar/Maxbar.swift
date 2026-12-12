@@ -277,22 +277,23 @@ func claudeRoutingIsPool() -> Bool? {
     return env["HTTPS_PROXY"] as? String == kPoolProxy
 }
 
-/// What the menu tells the user after a Claude routing switch. Only the profile
-/// default moves live: the rc-gate watches this settings file (tools/rc-gate/rc-gate.js
-/// watchDesktopProfile, polled every second), so Claude traffic already going through
-/// the gate changes on its next request. A Claude process pins HTTPS_PROXY when it
-/// starts, so it can neither join the gate (Pool) nor leave it (Direct) without a restart.
+/// What the menu tells the user after a Claude routing switch. claude-routing.py writes
+/// the settings file and the rc-gate route switch (~/.config/rc-gate-route, the file
+/// `maxpool route` also sets). The gate re-reads the switch on every request, so open chats
+/// that already go through the gate move in both directions with no restart. Only a Claude
+/// process started without HTTPS_PROXY cannot join the gate until it restarts (Pool).
 func claudeRoutingNote(isPool: Bool?) -> String? {
     switch isPool {
     case .some(true):  return "Applies to open chats now. Restart Claude once if it was started without the proxy"
-    case .some(false): return "Open chats keep their current route until Claude restarts"
+    case .some(false): return "Applies to open chats now"
     case .none:        return nil
     }
 }
 
 /// Read-modify-write via python so every other key keeps its order and formatting
 /// (the file round-trips byte-exact through json indent=2, ensure_ascii=False).
-/// Atomic: write a sibling temp file with the same mode, then rename over.
+/// Atomic: write a sibling temp file with the same mode, then rename over. The helper
+/// also sets the gate's route switch and rolls it back if the settings write fails.
 func setClaudeRouting(pool: Bool) -> String? {
     guard let helper = Bundle.main.path(forResource: "claude-routing", ofType: "py") else {
         return "Claude routing helper is missing"
