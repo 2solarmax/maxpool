@@ -16,6 +16,26 @@
 
 ---
 
+## 2026-12-12 — a live cloud row covers its provider: no extra "glm-fallback"/"kimi-fallback" rows
+
+Context: after the owner's ~/.config cleanup, his Mac config held 2 Claude accounts and no
+GLM/Kimi; all 17 GLM rows and the Kimi row came from the team pool. The dashboard still
+showed "glm-fallback" (Local z.ai) and "kimi-fallback" (Local Moonshot), which he did not
+recognise. `cc all` sends the company z.ai/Kimi keys on every request, and
+`prepareRuntimeProviders` built rows from them because only keyed local config accounts
+counted as covering a provider; cloud rows carry no key on the Mac. Neither session key
+matches any cloud row's key fingerprint (checked on the live team pool, 2026-12-12).
+Decision: `managedProviderKinds` (server.js) also counts a cloud row that can take a request:
+enabled, link up (no error, no dead-link probe, at least one good poll) and not in error.
+Quota/throttle does not matter, same as a local key. The session key is then ignored and an
+idle fallback is dropped on the next `cc all` request. `cc all` keeps sending the keys: the
+shell cannot see the pool's live state, and the keys are the safety net when the cloud is
+down or every GLM/Kimi account is unresolved.
+Consequences: on a Mac served by the team pool the fallback rows disappear on the next
+`cc all` request (a row restored from state.json shows until then). If the link goes down,
+a fallback row is made again from the session key and dropped once the link recovers; a
+recreated row starts enabled. Branch: fix/fallback-rows-cloud-covered.
+
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
 
 Context: the owner's dashboard showed "slow connection to cloud" on many cloud rows while

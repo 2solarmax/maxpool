@@ -5313,6 +5313,33 @@ function getMaxpoolProfile(headers) {
   return profile || 'claude';
 }
 
+/**
+ * Provider kinds the pool already serves with accounts of its own, so a `cc all`
+ * session key for that kind is not needed. Two sources count:
+ *  - a config account holding a key (its key lives on this machine);
+ *  - a cloud row from a linked team pool (2026-12-12): its key stays in the cloud,
+ *    so the row carries no credential here. A Mac whose GLM/Kimi accounts all came
+ *    from the team pool otherwise showed an extra "glm-fallback"/"kimi-fallback" row
+ *    built from the company key the shell sends, which the owner did not recognise.
+ * A cloud row counts only while it can take a request: enabled, its link up (same
+ * test as _isAvailable, plus the dead-link probe) and the cloud row itself not in
+ * error. Quota or throttle state does not matter, as for a local key.
+ */
+function managedProviderKinds(accounts) {
+  const kinds = new Set();
+  for (const a of accounts || []) {
+    if (!a.provider) continue;
+    if (a.remote) {
+      const link = a.remote.link;
+      const linkUp = Boolean(link && link.lastOkAt != null && !link.lastError && !link.probeDown);
+      if (linkUp && a.enabled !== false && !a.refreshDead && a.status !== 'error') kinds.add(a.provider);
+    } else if (a.configSourced && a.credential) {
+      kinds.add(a.provider);
+    }
+  }
+  return kinds;
+}
+
 function prepareRuntimeProviders(accountManager, headers) {
   if (getMaxpoolProfile(headers) !== 'all') return;
 
@@ -5330,24 +5357,23 @@ function prepareRuntimeProviders(accountManager, headers) {
   // token alone was not enough: a session launched before a key rotation keeps sending
   // the OLD key for its whole life, and it surfaced as a duplicate "glm-fallback"
   // account for the same z.ai login (1,578 requests on the old key in 2 days).
-  // A kind counts as proxy-managed only while at least one of its config accounts
-  // HOLDS a key: if every one is unresolved (the secret-unresolved outages of
-  // 2026-10-05/08) the session key still stands in as the safety net.
-  const configKinds = new Set(
-    (accountManager.accounts || []).filter(a => a.configSourced && a.credential).map(a => a.provider),
-  );
-  // Self-clean: a fallback created before the config keys loaded (or restored from
-  // state) is dropped as soon as it is idle — no restart, no waiting for old sessions.
-  // (removeAccount itself refuses an account with a request in flight.)
+  // A kind counts as proxy-managed only while at least one of its accounts can serve:
+  // a config account HOLDING a key, or a live cloud row (managedProviderKinds). If every
+  // one is unresolved (the secret-unresolved outages of 2026-10-05/08) or the cloud is
+  // unreachable, the session key still stands in as the safety net.
+  const managedKinds = managedProviderKinds(accountManager.accounts);
+  // Self-clean: a fallback created before the config keys loaded or while the cloud
+  // was down (or restored from state) is dropped as soon as it is idle — no restart,
+  // no waiting for old sessions. (removeAccount refuses an account with a request in flight.)
   for (const a of [...(accountManager.accounts || [])]) {
-    if (a.runtime && !a.configSourced && a.type === 'provider' && configKinds.has(a.provider)
+    if (a.runtime && !a.configSourced && a.type === 'provider' && managedKinds.has(a.provider)
         && accountManager.removeAccount(accountManager.accounts.indexOf(a))) {
-      console.log(`[Maxpool] Dropped session-supplied "${a.name}" — ${a.provider} keys are managed by the pool config`);
+      console.log(`[Maxpool] Dropped session-supplied "${a.name}" — ${a.provider} keys are managed by the pool`);
     }
   }
 
   const zaiToken = headerValue(headers, 'x-maxpool-zai-token');
-  if (zaiToken && !configKinds.has('zai') && !configTokens.has(zaiToken)) {
+  if (zaiToken && !managedKinds.has('zai') && !configTokens.has(zaiToken)) {
     const opus = headerValue(headers, 'x-maxpool-zai-opus-model') || headerValue(headers, 'x-maxpool-zai-model') || 'glm-5.3';
     const sonnet = headerValue(headers, 'x-maxpool-zai-sonnet-model') || headerValue(headers, 'x-maxpool-zai-model') || opus;
     const haiku = headerValue(headers, 'x-maxpool-zai-haiku-model') || 'glm-5.3';
@@ -5366,7 +5392,7 @@ function prepareRuntimeProviders(accountManager, headers) {
   }
 
   const kimiToken = headerValue(headers, 'x-maxpool-kimi-token');
-  if (kimiToken && !configKinds.has('kimi') && !configTokens.has(kimiToken)) {
+  if (kimiToken && !managedKinds.has('kimi') && !configTokens.has(kimiToken)) {
     // Fallback only — `cc all` always sends x-maxpool-kimi-model from the llm_config SSOT,
     // so this is what a bare/older client gets. Kept current deliberately: it read
     // 'kimi-k2.7' while the fleet had moved to k3.
