@@ -277,6 +277,19 @@ func claudeRoutingIsPool() -> Bool? {
     return env["HTTPS_PROXY"] as? String == kPoolProxy
 }
 
+/// What the menu tells the user after a Claude routing switch. Only the profile
+/// default moves live: the rc-gate watches this settings file (tools/rc-gate/rc-gate.js
+/// watchDesktopProfile, polled every second), so Claude traffic already going through
+/// the gate changes on its next request. A Claude process pins HTTPS_PROXY when it
+/// starts, so it can neither join the gate (Pool) nor leave it (Direct) without a restart.
+func claudeRoutingNote(isPool: Bool?) -> String? {
+    switch isPool {
+    case .some(true):  return "Applies to open chats now. Restart Claude once if it was started without the proxy"
+    case .some(false): return "Open chats keep their current route until Claude restarts"
+    case .none:        return nil
+    }
+}
+
 /// Read-modify-write via python so every other key keeps its order and formatting
 /// (the file round-trips byte-exact through json indent=2, ensure_ascii=False).
 /// Atomic: write a sibling temp file with the same mode, then rename over.
@@ -617,7 +630,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         title: "Claude routing: …", action: #selector(toggleClaudeRouting), keyEquivalent: "")
 
     private lazy var claudeNoteItem: NSMenuItem = {
-        let i = NSMenuItem(title: "Takes effect when the Claude app is next restarted", action: nil, keyEquivalent: "")
+        let i = NSMenuItem(title: claudeRoutingNote(isPool: true) ?? "", action: nil, keyEquivalent: "")
         i.isEnabled = false
         return i
     }()
@@ -626,7 +639,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         title: "Codex routing: …", action: #selector(toggleCodexRouting), keyEquivalent: "")
 
     private lazy var codexNoteItem: NSMenuItem = {
-        let item = NSMenuItem(title: "Restart Codex, then reopen your chat", action: nil, keyEquivalent: "")
+        let item = NSMenuItem(title: "New chats use this now. Open chats keep their route", action: nil, keyEquivalent: "")
         item.isEnabled = false
         return item
     }()
@@ -1167,11 +1180,15 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         errorItem.isHidden = lastError == nil
         if let err = lastError { errorItem.title = "! \(err)" }
         screenLockItem.state = lockOnLid ? .on : .off
-        switch claudeRoutingIsPool() {
+        let claudeIsPool = claudeRoutingIsPool()
+        switch claudeIsPool {
         case .some(true):  claudeRoutingItem.title = "Claude routing: Pool (click for Direct)"
         case .some(false): claudeRoutingItem.title = "Claude routing: Direct (click for Pool)"
         case .none:        claudeRoutingItem.title = "Claude routing: settings unreadable"
         }
+        let claudeNote = claudeRoutingNote(isPool: claudeIsPool)
+        claudeNoteItem.isHidden = claudeNote == nil
+        if let claudeNote { claudeNoteItem.title = claudeNote }
         codexRoutingItem.isEnabled = codexRoutingMode != nil && !codexRoutingBusy
         switch codexRoutingMode {
         case "Pool":   codexRoutingItem.title = "Codex routing: Pool (click for Direct)"
