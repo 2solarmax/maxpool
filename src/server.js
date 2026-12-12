@@ -1108,7 +1108,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           // NEGOTIATED PIN (per-person link protocol): a new Mac sends the cloud rows it
           // would accept beside its pick, and whether its pick is the conversation's warm
           // holder. Selection decides per person; with the switch off the pin is plain.
-          const eligible = parseEligibleNames(headerValue(req.headers, PIN_ELIGIBLE_HEADER));
+          // Read only while this pool's switch is on: off, the set is ignored and the pin is
+          // plain in every respect (refusal evidence, served-account ping), as v1.24.136.
+          const eligible = accountManager.perPerson?.config().enabled === true
+            ? parseEligibleNames(headerValue(req.headers, PIN_ELIGIBLE_HEADER)) : null;
           if (eligible) {
             requestInfo.pinEligible = eligible;
             requestInfo.pinWarm = String(headerValue(req.headers, PIN_WARM_HEADER) || '') === '1';

@@ -186,6 +186,55 @@ for (const shape of ['split', 'coalesced']) {
   });
 }
 
+test('a plain pin whose headers a keep-alive already sent gets no in-band served-account ping', async () => {
+  const cloud = await bootCloud({
+    queue: { enabled: false, streamForwardGraceMs: 30, heartbeatMs: 1000 },
+    upstreamPlan: async (tok, _req, res) => {
+      if (tok !== 'tok-a1') return false;
+      await sleep(200);   // past the grace: the cloud's keep-alive commits the headers first
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(SSE_OK);
+      return true;
+    },
+  });
+  try {
+    const r = await fetch(`http://127.0.0.1:${cloud.port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'mp-max', 'x-maxpool-pin-account': 'a1', [HOP_HEADER]: '1' },
+      body: bigBody(2000, true),
+    });
+    const text = await r.text();
+    assert.equal(r.status, 200);
+    assert.match(text, /message_start/, 'the answer arrived');
+    assert.doesNotMatch(text, /"account":/, `a plain pin carries no account-only ping:\n${text}`);
+  } finally { await cloud.cleanup(); }
+});
+
+test('switch off on the cloud: an eligible set is ignored, so the pin stays plain (no account-only ping)', async () => {
+  const cloud = await bootCloud({
+    perPerson: { enabled: false },
+    queue: { enabled: false, streamForwardGraceMs: 30, heartbeatMs: 1000 },
+    upstreamPlan: async (tok, _req, res) => {
+      if (tok !== 'tok-a1') return false;
+      await sleep(200);   // past the grace: the cloud's keep-alive commits the headers first
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(SSE_OK);
+      return true;
+    },
+  });
+  try {
+    const r = await fetch(`http://127.0.0.1:${cloud.port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'mp-max', 'x-maxpool-pin-account': 'a1', [HOP_HEADER]: '1', [PIN_ELIGIBLE_HEADER]: 'a1,a2' },
+      body: bigBody(2000, true),
+    });
+    const text = await r.text();
+    assert.equal(r.status, 200);
+    assert.deepEqual(cloud.tokens, ['tok-a1'], 'served on the pin, as a plain pin');
+    assert.doesNotMatch(text, /"account":/, `switch off: the set is not read, so no account-only ping:\n${text}`);
+  } finally { await cloud.cleanup(); }
+});
+
 test('link-F1: keep-alive pings and an error frame commit nothing', async () => {
   const cloud = await scriptedCloud([statusRow('a1'), statusRow('a2')], async (_pin, _n, req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', ...cap(req), [SERVED_ACCOUNT_HEADER]: 'a1' });
