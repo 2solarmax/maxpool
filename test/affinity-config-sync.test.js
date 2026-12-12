@@ -117,9 +117,17 @@ async function bootWorker(t, config) {
     await rm(dir, { recursive: true, force: true });
   });
   const logPath = configPath.replace(/\.json$/, '.log');
+  // Each served line reaches the test twice: on the worker's stdout, and in its event log
+  // with an ISO timestamp in front (src/event-log.js), written asynchronously and later.
+  // Merging both sources counted one event twice, and a late log copy of an EARLIER turn
+  // looked like the next turn's line (Node 22, main CI 2026-12-12). Read ONE source, so each
+  // event is one line: stdout when it carries served lines, else the event log. (Removing
+  // duplicates by text instead would merge two real turns whose lines read the same.)
+  const isServed = l => l.includes('[Maxpool] served person=');
   const served = async () => {
-    const fromLog = (await readFile(logPath, 'utf8').catch(() => '')).split('\n');
-    return [...new Set([...lines, ...fromLog])].filter(l => l.includes('[Maxpool] served person='));
+    const fromStdout = lines.filter(isServed);
+    if (fromStdout.length) return fromStdout;
+    return (await readFile(logPath, 'utf8').catch(() => '')).split('\n').filter(isServed);
   };
   await until(async () => {
     try { await statusOf(port, config.proxy.apiKey); return true; } catch { return false; }
