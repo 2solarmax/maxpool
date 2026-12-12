@@ -208,7 +208,14 @@ test('TUI account writes preserve a disk-only enrollment and remove only the sel
       term.cmd('keys 6b');
       await sleep(100);
       term.cmd('keys 0d');
-      await waitFor(async () => (await term.screen()).includes(title), 4_000, title);
+      try {
+        await waitFor(async () => (await term.screen()).includes(title), 4_000, title);
+      } catch (error) {
+        // DIAGNOSTIC (throwaway branch): what the terminal showed instead.
+        const plain = (await term.screen()).replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').replace(/\u001b[()][A-Z0-9]/g, '');
+        const prompts = [...plain.matchAll(/(Delete|Disable|Enable) "[^"]*"\?|No configurable account[^\n]*|Select an account[^\n]*/g)].map(m => m[0]);
+        throw new Error(`${error.message}\nprompts seen: ${JSON.stringify(prompts)}\nscreen tail:\n${plain.slice(-2500)}`);
+      }
       term.cmd('keys 79');
     }
 

@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ${{ github.event_name == 'pull_request' && fromJSON('[18]') || fromJSON('[18, 20, 22]') }}
+        node: ${{ github.event_name == 'pull_request' && fromJSON('[20]') || fromJSON('[18, 20, 22]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
