@@ -83,6 +83,14 @@ async function linkedPool(teamPort) {
 
 const names = am => am.accounts.map(a => a.name);
 
+// PoolLink.poll() silently does nothing while another poll is in flight, and
+// setPoolLinks() starts one it does not await. Wait for it, then poll: no await sits
+// between the check and the call, so no timer poll can slip in.
+async function pollNow(link) {
+  while (link._polling) await new Promise(r => setTimeout(r, 5));
+  await link.poll();
+}
+
 test('cloud-only GLM covers z.ai: the session key makes no row, a restored idle "glm-fallback" is dropped, the request goes to the cloud', async () => {
   const team = teamPoolStub();
   const zai = zaiStub();
@@ -162,7 +170,8 @@ test('safety net: local GLM key unresolved and the cloud GLM row in error → th
 
     // The cloud account recovers: the next request drops the idle fallback and goes to it.
     team.state.glmStatus = 'active';
-    await link.poll();
+    await pollNow(link);
+    assert.equal(link.status.accounts[0].status, 'active', 'fixture: the poll saw the recovery');
     am.applyPoolLinks();
     const res2 = await send();
     assert.equal(res2.status, 200);
@@ -188,7 +197,7 @@ test('safety net: the team pool unreachable and no local GLM → the session key
     am.setPoolLinks([link]);
     assert.ok(am.accounts.some(a => a.remote && a.provider === 'zai' && a.enabled !== false), 'fixture: cloud GLM row live');
     await close(team.server);                               // the tunnel goes away
-    for (let i = 0; i < FAILS_BEFORE_DOWN; i++) await link.poll();
+    for (let i = 0; i < FAILS_BEFORE_DOWN; i++) await pollNow(link);
     assert.ok(link.lastError, 'fixture: link is down');
     am.applyPoolLinks();
 
@@ -200,5 +209,33 @@ test('safety net: the team pool unreachable and no local GLM → the session key
   } finally {
     am.setPoolLinks([]);
     await close(proxy); await close(zai.server);
+  }
+});
+
+test('safety net: the tunnel just died (cloud rows on the link-fault bench, link not yet declared down) → the session key serves', async () => {
+  // Between the first transport fault and the link being declared down (2 missed polls
+  // or 3 missed probes) the cloud rows sit on a 30 s link-fault bench and cannot route.
+  const team = teamPoolStub();
+  const zai = zaiStub();
+  const teamPort = await listen(team.server);
+  const zaiPort = await listen(zai.server);
+  const am = new AccountManager([], 0.9, { routingMode: 'balance' });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', queue: { enabled: false } });
+  const proxyPort = await listen(proxy);
+  try {
+    const link = await linkedPool(teamPort);
+    am.setPoolLinks([link]);
+    const cloudGlm = am.accounts.find(a => a.remote && a.provider === 'zai');
+    am.markLinkMirrorsCooldown(cloudGlm, 30_000, { includeProviders: true });   // what a dead-tunnel probe does
+    assert.equal(link.lastError, null, 'fixture: the link is not declared down yet');
+
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, { method: 'POST', headers: ccAllHeaders(zaiPort), body: msgBody });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).via, 'zai');
+    assert.deepEqual(zai.auth, [`Bearer ${SESSION_ZAI_KEY}`], 'GLM stays reachable during the link-fault bench');
+    assert.equal(team.state.forwarded, 0);
+  } finally {
+    am.setPoolLinks([]);
+    await close(proxy); await close(team.server); await close(zai.server);
   }
 });

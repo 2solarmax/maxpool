@@ -5322,17 +5322,20 @@ function getMaxpoolProfile(headers) {
  *    from the team pool otherwise showed an extra "glm-fallback"/"kimi-fallback" row
  *    built from the company key the shell sends, which the owner did not recognise.
  * A cloud row counts only while it can take a request: enabled, its link up (same
- * test as _isAvailable, plus the dead-link probe) and the cloud row itself not in
- * error. Quota or throttle state does not matter, as for a local key.
+ * test as _isAvailable, plus the dead-link probe), not on the link-fault bench (the
+ * up-to-30 s window after a dead tunnel is found, before the link is declared down)
+ * and the cloud row itself not in error. Quota or throttle state does not matter,
+ * as for a local key.
  */
-function managedProviderKinds(accounts) {
+function managedProviderKinds(accounts, now = Date.now()) {
   const kinds = new Set();
   for (const a of accounts || []) {
     if (!a.provider) continue;
     if (a.remote) {
       const link = a.remote.link;
       const linkUp = Boolean(link && link.lastOkAt != null && !link.lastError && !link.probeDown);
-      if (linkUp && a.enabled !== false && !a.refreshDead && a.status !== 'error') kinds.add(a.provider);
+      const linkFaultBenched = a._linkFaultUntil != null && a._linkFaultUntil > now;
+      if (linkUp && !linkFaultBenched && a.enabled !== false && !a.refreshDead && a.status !== 'error') kinds.add(a.provider);
     } else if (a.configSourced && a.credential) {
       kinds.add(a.provider);
     }

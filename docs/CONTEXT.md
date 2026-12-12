@@ -26,7 +26,8 @@ recognise. `cc all` sends the company z.ai/Kimi keys on every request, and
 counted as covering a provider; cloud rows carry no key on the Mac. Neither session key
 matches any cloud row's key fingerprint (checked on the live team pool, 2026-12-12).
 Decision: `managedProviderKinds` (server.js) also counts a cloud row that can take a request:
-enabled, link up (no error, no dead-link probe, at least one good poll) and not in error.
+enabled, link up (no error, no dead-link probe, at least one good poll), not on the 30 s
+link-fault bench a dead tunnel puts it on, and not in error.
 Quota/throttle does not matter, same as a local key. The session key is then ignored and an
 idle fallback is dropped on the next `cc all` request. `cc all` keeps sending the keys: the
 shell cannot see the pool's live state, and the keys are the safety net when the cloud is
