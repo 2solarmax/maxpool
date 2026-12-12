@@ -1171,6 +1171,11 @@ export function decideLoginTarget({ mirror, links, existing, accountUuid }) {
   return { kind: 'ask-team', link };
 }
 
+/** The most keys one terminal read may carry and still be handled key by key (a burst of
+ *  typing while the screen was busy). A longer chunk outside text input is a paste and is
+ *  ignored, as before. */
+const MAX_COALESCED_KEYS = 4;
+
 export class TUI {
   constructor({ accountManager, config, saveConfig, syncAccounts, onQuotaRecheck, onQuit, onRestart, spawnDetached,
     codexResetDetails, redeemCodexReset, onSetCodexAutoRedeem }) {
@@ -1497,6 +1502,22 @@ export class TUI {
 
     if (d === '\r' || d === '\n') return this._key('enter');
     if (d.length === 1 && d >= ' ') return this._key(d);
+    // Several keys in ONE read. A terminal hands over everything typed since the last read,
+    // so keys pressed while the event loop was busy (a heavy frame, a burst of log lines)
+    // arrive together ("ad", "k\r"). Treating that chunk as one unknown key dropped every
+    // key in it. Split it into the keys it holds and handle each in order; a mode a key
+    // switches to (accounts, select, input) applies to the keys after it. An escape
+    // sequence stays one token, so an unhandled one (e.g. a right arrow) is still ignored
+    // and never read as Esc followed by letters.
+    // A PASTE is never replayed as keys: outside text input, pasted text that happened to
+    // hold "d", Enter and "y" would delete an account. So a chunk carrying paste markers,
+    // or longer than a burst of typing (MAX_COALESCED_KEYS keys), is still ignored whole.
+    if (d.length > 1 && !d.includes('\x1b[200~')) {
+      const tokens = d.match(/\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1bO.|\x1b|\r\n|[\s\S]/g) || [];
+      if (tokens.length > 1 && tokens.length <= MAX_COALESCED_KEYS) {
+        for (const token of tokens) this._onData(token === '\r\n' ? '\r' : token);
+      }
+    }
   }
 
   _key(k) {
