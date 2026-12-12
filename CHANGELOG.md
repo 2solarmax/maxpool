@@ -5,6 +5,45 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.138] - 2026-12-12
+
+### Added
+
+- Per-person account routing in the account manager
+- Negotiated pin between Mac and cloud for per-person routing
+- Persist routing.perPerson and add the TUI switch
+- Per-person columns in the accounts table and the switch on the routing screen
+
+### Changed
+
+- Say what is live after a Claude or Codex routing switch, not 'restart'
+- Claude toggle also sets the gate's live route switch, so it applies without a restart both ways
+- Run the Claude routing helper tests
+- Per-person routing tests and the v1.24.136 baseline
+- Lint-clean per-person routing tests
+- Lint-clean the link test and the label cleaner
+- Fix two round-3 pins
+- Read served lines from one source, so a late log copy is not the next turn
+
+### Documentation
+
+- Per-person routing in README and CONTEXT (2026-12-10)
+- Per-person columns and switch key in README and CONTEXT (2026-12-10)
+
+### Fixed
+
+- Keep Maxbar running when macOS replies to notification permission requests
+- Show the gate's real route; never delete an unreadable route file
+- Per-person round-1 review fixes, booking at first deliverable byte
+- Per-person round-1 review fixes, book the cloud row that really served
+- Round-1 config and status fixes, switch scope and owner checks
+- Per-person columns in the main view, protected notes, cell widths, round-1 TUI fixes
+- Book only answers, keep one line per account, restore switch-off parity
+- Round-3 review, cloud-row owner verdict and three switch-off parity gaps
+- Ignore an eligible set while the cloud's switch is off
+- Retry the failed file, not a file named "file"
+- Handle keys that arrive together in one read; keep ignoring pastes
+
 ## [1.24.137] - 2026-12-12
 
 ### Changed
