@@ -16,6 +16,23 @@
 
 ---
 
+## 2026-12-12 — secret scan knows z.ai and Kimi keys, and runs before commit and push
+
+Context: a real z.ai key sat in a public test fixture from 2026-08-10 (7b40cde) to
+2026-10-27 (89b8115) and an outsider used it. Since then a test fails on key-shaped
+literals and CI runs gitleaks over the whole history, but both run after the push, and
+neither gitleaks' default rules nor GitHub push protection know the z.ai or Kimi formats.
+Decision: `.gitleaks.toml` gains `zai-api-key` (32 hex "." 16 letters/digits, the shape of
+all 18 keys the project holds), `kimi-code-api-key` (`sk-kimi-…`) and `moonshot-api-key`
+(`sk-` + 32-100 letters/digits; Anthropic and OpenAI project keys stay with the default
+rules). `.githooks/pre-commit` scans staged changes and `.githooks/pre-push` scans the
+commits a push publishes; both refuse when gitleaks is missing. The 2026-08-10 key stays in
+public history, so `.gitleaksignore` skips its two findings by fingerprint (it matches no
+current key). `test/gitleaks-rules.test.js` proves the rules on synthetic keys and the hooks;
+the Secret scan workflow runs it with gitleaks required.
+Consequences: a clone needs `git config core.hooksPath .githooks` and gitleaks installed, or
+it cannot commit. Branch: fix/secret-scan-glm-kimi.
+
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
 
 Context: the owner's dashboard showed "slow connection to cloud" on many cloud rows while

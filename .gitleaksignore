@@ -1,0 +1,9 @@
+# Findings gitleaks must skip, by fingerprint (commit:file:rule:line). A
+# fingerprint names where a finding is, never the secret itself.
+#
+# The z.ai key committed in 7b40cde (2026-08-10) and removed in 89b8115
+# (2026-10-27). It was stolen from this public repo and has been revoked; it
+# matches none of the project's current keys (checked 2026-12-12). It stays in
+# public history, so the full-history scan must not fail on it forever.
+7b40cdeed2888326f85da5e6218e677b418754d9:test/add-account-unified-flow.test.js:zai-api-key:79
+7b40cdeed2888326f85da5e6218e677b418754d9:test/add-account-unified-flow.test.js:zai-api-key:80

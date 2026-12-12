@@ -1,0 +1,32 @@
+#!/bin/bash
+# Secret scan of the STAGED changes before they become a commit (2026-12-12).
+# This repo is public: a z.ai key committed on 2026-08-10 was found and used by an
+# outsider. CI scans only after the push, when the key is already public.
+# Rules: .gitleaks.toml (default gitleaks rules + z.ai and Kimi/Moonshot keys).
+# Fails closed: without a working gitleaks the commit is refused.
+set -uo pipefail
+
+root=$(git rev-parse --show-toplevel) || exit 1
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "❌ SECRET SCAN: gitleaks is not installed, so this commit is refused." >&2
+  echo "   Install it (macOS: brew install gitleaks; others:" >&2
+  echo "   https://github.com/gitleaks/gitleaks/releases), then commit again." >&2
+  exit 1
+fi
+if ! gitleaks git --help 2>/dev/null | grep -q -- '--staged'; then
+  echo "❌ SECRET SCAN: this gitleaks is too old to scan staged changes (needs 8.19+," >&2
+  echo "   CI uses 8.30.1). Upgrade it, then commit again." >&2
+  exit 1
+fi
+
+if gitleaks git --pre-commit --staged --redact --no-banner \
+     --config "$root/.gitleaks.toml" --gitleaks-ignore-path "$root" "$root"; then
+  exit 0
+fi
+echo "" >&2
+echo "❌ SECRET SCAN: the staged change contains what looks like a secret (above," >&2
+echo "   redacted). Unstage it (git restore --staged <file>), replace it with a fake" >&2
+echo "   such as the FAKE fixtures in test/, and revoke the key if it was real." >&2
+echo "   A false positive: add its exact literal to the allowlist in .gitleaks.toml." >&2
+exit 1

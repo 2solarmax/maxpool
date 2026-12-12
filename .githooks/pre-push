@@ -1,0 +1,42 @@
+#!/bin/bash
+# Secret scan of every commit a push would publish (2026-12-12). The pre-commit
+# hook scans what you stage; this catches commits that skipped it (made before the
+# hook existed, with --no-verify, or by a tool that bypasses hooks). This repo is
+# public, so a pushed key is a leaked key. Fails closed like pre-commit.
+set -uo pipefail
+
+root=$(git rev-parse --show-toplevel) || exit 1
+remote="${1:-origin}"
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "❌ SECRET SCAN: gitleaks is not installed, so this push is refused." >&2
+  echo "   Install it (macOS: brew install gitleaks; others:" >&2
+  echo "   https://github.com/gitleaks/gitleaks/releases), then push again." >&2
+  exit 1
+fi
+
+status=0
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac   # branch deletion: nothing to scan
+  remote_known=0
+  case "${remote_sha:-0}" in *[!0]*) git cat-file -e "$remote_sha^{commit}" 2>/dev/null && remote_known=1 ;; esac
+  if [ "$remote_known" = 1 ]; then
+    range="$remote_sha..$local_sha"
+  else
+    range="$local_sha --not --remotes=$remote"   # new ref: only commits the remote lacks
+  fi
+  if ! gitleaks git --log-opts="$range" --redact --no-banner \
+       --config "$root/.gitleaks.toml" --gitleaks-ignore-path "$root" "$root"; then
+    status=1
+  fi
+done
+
+if [ "$status" -ne 0 ]; then
+  echo "" >&2
+  echo "❌ SECRET SCAN: a commit in this push contains what looks like a secret (above," >&2
+  echo "   redacted). Rewrite that commit without it before pushing (the key would be" >&2
+  echo "   public on GitHub), and revoke the key if it was real." >&2
+  exit 1
+fi
+exit 0
