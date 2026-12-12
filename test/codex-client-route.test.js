@@ -272,7 +272,8 @@ test('a re-provisioned workspace cannot receive encrypted state from the old wor
   am.accounts[0].organizationUuid = 'replacement-workspace';
   am.accounts[0].credential = 'replacement-grant';
   const next = await response(url, { ...body, previous_response_id: 'old-owner-state' });
-  assert.equal(next.status, 429);
+  assert.equal(next.status, 409);
+  assert.equal(next.headers.has('retry-after'), false);
   assert.match(await next.text(), /owning local Codex account/);
   assert.equal(calls.length, 1);
 });

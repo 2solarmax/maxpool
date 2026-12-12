@@ -107,7 +107,10 @@ class CodexRoutingTest(unittest.TestCase):
         for value in ('# user comment', 'model = "gpt-6.2-sol"', 'model_provider = "custom"',
                       '[model_providers.custom]', '[features]'):
             self.assertIn(value, config)
-        self.assertNotIn('maxbar_pool', config)
+        self.assertIn('[model_providers.maxbar_pool]', config)
+        self.assertIn('requires_openai_auth = true', config)
+        self.assertNotIn('/maxpool/', config)
+        self.assertNotIn('plutil', config)
 
     def test_missing_user_provider_roundtrips_and_unreachable_pool_leaves_config(self):
         self.config.write_text('model = "gpt-6.2-sol"\n')

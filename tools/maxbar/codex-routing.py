@@ -212,13 +212,13 @@ def route(action, home):
             if not is_pool:
                 # Repair an orphan left by older Maxbar releases. Never replace
                 # a foreign definition or change a user's custom default.
-                if definition is None and provider in (None, 'openai') and client.call(
+                if definition is None and client.call(
                     'thread/list', {'modelProviders': [PROVIDER], 'limit': 1}
                 )['data']:
                     client.write(user, provider, DIRECT)
                 return 'Direct'
             previous = state.get('previousProvider')
-            client.write(user, previous, DIRECT if previous in (None, 'openai') else None)
+            client.write(user, previous, DIRECT)
             state_path.unlink(missing_ok=True)
             return 'Direct'
         if definition is not None and not owned and definition != DIRECT:

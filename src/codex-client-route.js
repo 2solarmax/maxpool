@@ -354,6 +354,10 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
         if (draining) return handoff(res);
         const lease = manager.acquireAccount(info, excluded);
         if (!lease) {
+          if (owner && !manager.accounts.some(account => nativeCodexOwnerIdentity(account) === owner)) {
+            return routeError(res, 409, 'conversation_owner_unavailable',
+              'The owning local Codex account is no longer in the pool. Add it back to resume this conversation.');
+          }
           if (!owner && !localCandidates().length) {
             return routeError(res, 400, 'codex_route_unavailable',
               'No local Codex account is enabled. Choose Direct or reselect Pool in Maxbar to check for a linked account.');
@@ -363,11 +367,9 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
             excluded.clear();
             continue;
           }
-          const error = owner && !manager.accounts.some(account => nativeCodexOwnerIdentity(account) === owner)
-            ? 'The owning local Codex account is no longer in the pool. Add it back to resume this conversation.'
-            : 'No eligible local Codex account is available for this model or conversation.';
           if (ctx.service) ctx.service.denied ||= capacityDenial(manager.nextRetryForRequest?.(info, excluded));
-          return routeError(res, 429, 'rate_limit_exceeded', error, { 'retry-after': '5' });
+          return routeError(res, 429, 'rate_limit_exceeded',
+            'No eligible local Codex account is available for this model or conversation.', { 'retry-after': '5' });
         }
         const { account } = lease;
         if (ctx.service) {

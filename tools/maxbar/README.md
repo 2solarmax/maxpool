@@ -76,8 +76,8 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
    and owns account selection. Maxbar checks the configured model before switching.
 
    Restart the ChatGPT app's Codex client or open a new CLI process after switching.
-   Codex keeps the provider ID of each saved chat. When returning to the default OpenAI
-   provider, Direct keeps `maxbar_pool` as an alias using Codex's own login. Reopen the
+   Codex keeps the provider ID of each saved chat. Direct restores your previous default.
+   Saved Pool chats use `maxbar_pool` as an alias for Codex's own OpenAI login. Reopen the
    same chat, or use `codex resume <thread-id>`. If an older version removed the alias,
    run `/usr/bin/python3 /Applications/Maxbar.app/Contents/Resources/codex-routing.py direct`
    while on Direct. Chats created on OpenAI stay on OpenAI. To use Pool for a new chat,
