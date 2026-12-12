@@ -5,6 +5,20 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.137] - 2026-12-12
+
+### Changed
+
+- Reproduce unavailable native Codex routing on a linked Mac
+- Retain the tested Maxbar main build for installation
+
+### Fixed
+
+- Keep Codex chats resumable on Direct and route linked-only Macs through their team pool
+- Preserve saved Pool chats with custom defaults and stop retrying removed owners
+- Let a Mac start MaxPool with an authenticated team link alone
+- Keep link-only startup and status polling on trusted destinations
+
 ## [1.24.136] - 2026-12-08
 
 ### Changed
