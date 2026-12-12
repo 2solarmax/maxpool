@@ -16,6 +16,95 @@
 
 ---
 
+## 2026-12-10 — per-person account routing in the team pool
+
+Context: on the team pool every account served every teammate, so one person's long
+session filled the prompt cache and the 5-hour window of an account another person's chat
+was warm on. The owner approved (2026-12-10) "each person's chats on that person's
+accounts, while there is room", with an on/off switch.
+Decision: within each provider family (Claude, ChatGPT/Codex, GLM) an account belongs to
+at most one person, the authenticated `proxy.clients` name. Assignments are learned from
+use: a new chat goes to the person's own account with room (fewer than 6 requests in
+flight, 4 on a reserve account, and no worse weekly or 5-hour state than the best
+unassigned one), else to an unassigned account (claimed for them, up to their share), else
+to another person's account at once, never waiting. A chat that had to borrow stays on
+that one account and goes home once, at its next turn after home has room, even while
+warm. Running chats, the warm hold, the 60 s busy wait, the return after a GLM detour and
+Codex threads are untouched: it is a separate step after the selection loop that only
+re-orders candidates the loop accepted. An assignment lapses after 7 days unused; once a
+day each person's share of the last 7 days' use sets how many accounts they may hold (at
+least one). `accounts[].assignedTo` sets one by hand; `exclusive: true` keeps everyone
+else off it. Assignments ride in the state file (restart and takeover). Settings live in
+`routing.perPerson` and apply without a restart; `enabled: false` (TUI routing screen,
+`e`) is today's routing exactly, checked against picks recorded on v1.24.136
+(test/fixtures/affinity-baseline.json). `legacy-key`, `local-codex`, keyless callers and
+names outside `proxy.clients` keep today's routing.
+Link: the cloud says `x-maxpool-per-person: v1; hop=N` on every reply. A Mac then sends,
+beside its plain pin, every cloud row it would accept (`x-maxpool-pin-eligible`) and whether
+its pick is the chat's warm holder (`x-maxpool-pin-warm`); the cloud picks per person and
+names the account (`x-maxpool-served-account`; once its keep-alive has sent the headers,
+in a `maxpool_served.account` ping before the first answer byte), and the Mac books that
+row, errors included, at the first answer byte (never on a ping). A no-acquire refusal names
+no row; `x-maxpool-pin-refusal: ineligible` (another person's exclusive row) cools nothing.
+Status marks each row `perPerson.linkUsable` for the polling key's person; the Mac skips a
+row marked false. The operator's preferred row or a forced retry goes as that one row. An
+error reply without the capability header leaves the protocol on; a success without it
+turns it off. A warm pick
+stays a plain pin (so the busy wait works) unless the chat is going home. An old Mac's bare
+pin is served as today and counted as a "legacy pin"; a new Mac toward an old cloud sends
+only the pin, so either side can be released first or rolled back.
+Observability: one `[Maxpool] served person=… account=… family=… placement=…` line per
+served request (no prompt text, no session ids); status carries each account's assignment,
+who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d, plus
+7-day counts of borrowed turns, return-home moves and legacy pins.
+Terminal view: the accounts table adds four fixed-width columns between the reset cells and
+the quota bars, in the Final Copy words: "Assigned to" (name, plus "only" when exclusive),
+"Used by" (people served in the last 10 minutes, "(borrowed)" after anyone who is not the
+assigned person, "+N" when the list outgrows the cell), "Next renewal" and "Next charge". Keep one
+line per account. Quota bars shrink before detail columns drop, but retain 9 cells with
+Fable and 5 otherwise so a maxed week still shows its percentage. Details drop in reverse
+order (Next charge, Next renewal, Used by, Assigned to). With no reserved notes,
+`barLayout(W, showSession, reserve)` first admits the four columns at 118, 170, 187 and 199
+cells with a session reading or 107, 155, 172 and 184 without one. Assigned to disappears
+when Fable joins at 127–146 cells (112–125 without a session reading). An unknown owner is
+not displayed as an assignment; the inline warning appears only where it fits in full.
+The notes after the bars that tell the
+operator what to do (needs login, no sub, preferred, cap) are protected: the row keeps the
+room it had for them, so a column that would take it is dropped first. Widths are measured in
+terminal cells (a CJK name takes two, an emoji two, a combining mark none) and never split a
+grapheme. "only" shows when routing enforces the exclusive flag (switch on, family in scope);
+an offline cloud row shows no "Used by" roster until the link is back. An empty cell is an en dash, never
+a default price. Renewal and charge reuse `subscriptionTermsFor`: the soonest renewal date still
+ahead (else the latest past one, greyed and marked "stale"), and that subscription's renew price
+or price with its currency; a price with no renewal date shows an en dash because it is not a
+"next charge". A Mac's cloud rows show the cloud's assignment from the link status, else an en
+dash. The header names the switch ("Per-person routing off") right after the routing mode so it
+shows whole at 80 columns; the routing screen gets a detail line "e Per-person routing on/off"
+(the footer fragment is cut off by the peak controls on a narrow terminal) and the footer
+repeats the key only where the controls that were there before still fit whole. The web screen (screen.html) is a card view and has
+no such table, so it is unchanged.
+Branch: feat/per-person-routing.
+Round-1 review, config and status (2026-12-10): a TUI save writes routing.perPerson from the
+DISK, read under the config lock, merging only `enabled` when the save carries a toggle, so
+an unrelated save or a toggle never puts a stale in-memory copy over a hand edit; the 15 s
+sync follows the disk block, its removal included, except while a toggle's save is in flight;
+the toggle is reported once memory, disk and the router agree. `e` is the local pool's
+switch; a team pool's is set on its host with `maxpool per-person on|off` through the same
+locked write (no new endpoint, so a linked client cannot change it), and a Mac shows the
+team pool's switch as it reports it (`pools[].perPerson`). A hand-set owner that names no
+client exactly is "owner not found" in the log (at load and each sync) and the status; an
+exclusive row with one stays off for everyone. Served-line labels are JSON-quoted when not
+plain (auditServedLine reads person and account back); display labels escape controls,
+bidi marks and line separators visibly and keep a hash when cut. `maxpool status` prints
+the switch, the 7-day borrowed summary, and each account's assignment and recent people.
+Switch off keeps v1.24.136's accounting of a relayed reply (2026-12-11): a 2xx that carried
+only keep-alive pings and then an error frame used to end every link reply as a success
+(`finishLink({ success: status < 500 })`). The feature reads that stream as "no answer" and
+releases it neutral (`link_no_answer`), and did so with the switch off too. That reading now
+applies only with the switch on; off, the reply is released as v1.24.136 released it. Pinned
+in test/affinity-link-off-outcome.test.js through the normal relay path (switch off and on).
+That test was added and syntax-checked only: executing it was not admissible on this run.
+
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
 
 Context: the owner's dashboard showed "slow connection to cloud" on many cloud rows while
