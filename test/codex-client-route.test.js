@@ -2,6 +2,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { ReadableStream } from 'node:stream/web';
 import { AccountManager } from '../src/account-manager.js';
@@ -470,6 +476,47 @@ test('missing native accounts give an actionable error without five-second quota
   assert.equal(reply.status, 400);
   assert.equal((await reply.json()).error.code, 'codex_route_unavailable');
   assert.equal(reply.headers.has('retry-after'), false);
+});
+
+test('a Mac with just a team link boots and completes a native turn through its real status poll', async t => {
+  const cloud = await createFixture(t, { upstream: url => url.includes('/models')
+    ? new Response(JSON.stringify({ models: [{ slug: body.model, visibility: 'list' }] })) : streamed() });
+  const dir = await mkdtemp(join(tmpdir(), 'maxpool-link-only-'));
+  const config = join(dir, 'config.json');
+  const socket = http.createServer().listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const port = socket.address().port;
+  await writeFile(config, JSON.stringify({
+    proxy: { host: '127.0.0.1', port, apiKey: 'owner-key' }, updateCheck: false, accounts: [], providers: [],
+    pools: [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin }],
+  }));
+  await new Promise(resolve => socket.close(resolve));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url)), 'server'],
+    { env: { ...process.env, MAXPOOL_CONFIG: config }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let errors = '';
+  child.stderr.on('data', chunk => { errors += chunk; });
+  const closed = once(child, 'close');
+  t.after(async () => {
+    if (child.exitCode == null) child.kill();
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const root = `http://127.0.0.1:${port}/maxpool/codex`;
+  for (let i = 0; i < 100 && child.exitCode == null; i++) {
+    await delay(100);
+    const catalog = await fetch(root + '/v1/models?allow_link=1', {
+      headers: { authorization: 'Bearer owner-key' }, signal: AbortSignal.timeout(2000),
+    }).catch(() => null);
+    if (!catalog) continue;
+    await catalog.text();
+    if (!catalog.ok) continue;
+    const id = catalog.headers.get('x-maxpool-codex-link');
+    const result = await response(`${root}/linked/${id}/v1`);
+    assert.equal(result.status, 200);
+    assert.match(await result.text(), /response.completed/);
+    return;
+  }
+  assert.fail('Linked worker did not become ready: ' + errors);
 });
 
 test('link discovery requires opt-in and one secure, authenticated destination', async t => {
