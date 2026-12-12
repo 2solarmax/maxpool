@@ -176,6 +176,8 @@ export class RoutingServiceAnalytics {
     else { arrived.total.arrivals++; this.active++; }
     arrived.total.peakOutstanding = Math.max(arrived.total.peakOutstanding, this.active + this.activePeer);
     let account = null, serving = false, waitingSince = null, waitMs = 0, waited = false, ended = false, firstWaitAt = null, routedAt = null;
+    // The per-account peak this trace's latest route() raised, so a reroute can take it back.
+    let routePeak = null;
     const waiterKey = {};
     const leave = () => {
       if (!serving) return;
@@ -224,7 +226,27 @@ export class RoutingServiceAnalytics {
         if (!peer && session) this.sessions.set(session, (this.sessions.get(session) || 0) + 1);
         const bucket = this.observe(now);
         const stats = accountStats(bucket, name);
+        const before = stats.peakServing;
         stats.peakServing = Math.max(stats.peakServing, this.servingAccounts.get(name));
+        routePeak = { stats, name, before, set: stats.peakServing };
+      },
+      // A relaying pool's provisional pick was not the row that served (the linked pool
+      // chose another): the in-service count, the peak and the terminal booking move to the
+      // confirmed row. The pick keeps no peak this request alone raised.
+      reroute: name => {
+        if (ended || !serving || !name || name === account) return;
+        const from = account;
+        const n = (this.servingAccounts.get(from) || 1) - 1;
+        if (n) this.servingAccounts.set(from, n); else this.servingAccounts.delete(from);
+        if (routePeak?.name === from && routePeak.stats.peakServing === routePeak.set && routePeak.set > routePeak.before) {
+          routePeak.stats.peakServing = Math.max(routePeak.before, n);
+        }
+        account = name;
+        this.servingAccounts.set(name, (this.servingAccounts.get(name) || 0) + 1);
+        const stats = accountStats(this.observe(this.now()), name);
+        const before = stats.peakServing;
+        stats.peakServing = Math.max(stats.peakServing, this.servingAccounts.get(name));
+        routePeak = { stats, name, before, set: stats.peakServing };
       },
       wait: () => {
         if (ended || waitingSince !== null) return;

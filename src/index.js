@@ -27,6 +27,7 @@ import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
 import { AccountManager, combineEfficiency } from './account-manager.js';
+import { perPersonSwitchOf, routingToDisk, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { createProxyServer, REQUEST_IDLE_MAX_MS } from './server.js';
@@ -180,6 +181,10 @@ switch (command) {
   case 'status':
     await statusCommand();
     process.exit(0);
+    break;
+  case 'per-person':
+    await perPersonCommand();
+    process.exit(process.exitCode ?? 0);
     break;
   case 'accounts':
     await accountsCommand();
@@ -738,6 +743,12 @@ async function serverWorkerCommand() {
     config.routing?.mode,
     config.routing?.preferredAccount,
   );
+  // PER-PERSON SWITCH (owner 2026-12-10, SC 9): the switch as memory last took it from the
+  // disk — at boot, at each disk sync, and when a TUI toggle's own save commits. It is what
+  // tells a toggle on its way to disk (memory ahead of it) from memory that is merely
+  // behind a hand edit (the disk ahead): the first is saved, the second is never written
+  // back over the edit.
+  const switchState = { applied: perPersonSwitchOf(config.routing?.perPerson) };
 
   // Supervised = spawned by the TTY supervisor over IPC (handle-based listen +
   // baton). A reload worker boots HEADLESS without the writer lease and waits
@@ -782,6 +793,8 @@ async function serverWorkerCommand() {
   // final flush and restores fully (the reported zero-request case).
   if (savedState?.runtimeProviders) accountManager.restoreRuntimeProviders(savedState.runtimeProviders);
   if (savedState?.callerStats) accountManager.restoreCallerStats?.(savedState.callerStats);
+  // Per-person assignments + last use (unreadable or missing = relearn from traffic).
+  if (savedState?.perPerson) accountManager.restorePerPersonState?.(savedState.perPerson);
 
   // ── config-sourced providers (GCP Secret Manager) ──────────────────────────
   // Provider keys (GLM, Kimi) defined in the config's `providers` section, each
@@ -898,6 +911,9 @@ async function serverWorkerCommand() {
           callerStats: accountManager.exportCallerStats?.() || {},
           // 24h efficiency rollup (hourly buckets) — the Cache line's long window.
           efficiencyHours: accountManager.exportEfficiencyHours?.() || null,
+          // PER-PERSON ROUTING: account assignments, last use and per-person use, so a
+          // restart keeps who holds which account (SC 6). Same guarded payload.
+          perPerson: accountManager.exportPerPersonState?.() || null,
           // Last-good remote identity maps — the boot-time single-writer guard reads
           // these (see restore above). Rides the same generation-guarded payload.
           poolIdentities: accountManager.exportPoolIdentities?.() || null,
@@ -1547,48 +1563,64 @@ async function serverWorkerCommand() {
         const entry = config.accounts[findAccountConfigIndex(config.accounts, account)];
         if (entry) entry.autoRedeemReset = autoRedeemReset;
       },
-      saveConfig: (_config, accountChange) => atomicConfigUpdate(diskConfig => {
-        diskConfig.routing = {
-          mode: config.routing?.mode || 'automatic',
-          preferredAccount: config.routing?.preferredAccount || null,
-        };
-        // Persist live-toggled scheduler policy (e.g. the cross-provider fallback
-        // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
-        // in memory but silently reverts on the next config write / restart. Merge
-        // onto the existing disk scheduler block so other scheduler keys survive.
-        if (config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
-          || config.scheduler?.weeklyAwareScoring !== undefined
-          || config.scheduler?.stickyBusyBudgetMs !== undefined) {
-          diskConfig.scheduler = {
-            ...diskConfig.scheduler,
-            ...(config.scheduler.crossProviderFallbackPolicy
-              ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
-            // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
-            // here explicitly or the toggle takes effect in memory and silently reverts.
-            ...(config.scheduler.providers ? { providers: config.scheduler.providers } : {}),
-            // Weekly-aware scoring (TUI routing w). Red-team 2026-09-16: omitting it
-            // made the OFF direction memory-only — it silently reverted to the ON
-            // default on the next restart.
-            ...(config.scheduler.weeklyAwareScoring !== undefined
-              ? { weeklyAwareScoring: config.scheduler.weeklyAwareScoring } : {}),
-            // Wait for busy account (TUI routing b) — same reason as above.
-            ...(config.scheduler.stickyBusyBudgetMs !== undefined
-              ? { stickyBusyBudgetMs: config.scheduler.stickyBusyBudgetMs } : {}),
-          };
-        }
-        // Persist live-toggled automatic-update flags (the TUI 'u' Updates menu). Same
-        // reason as the policy above: without this the toggle takes effect in memory but
-        // silently reverts on the next config write / restart. Only write keys defined
-        // in-memory so a disk value is never clobbered with undefined.
-        for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
-          if (config[key] !== undefined) diskConfig[key] = config[key];
-        }
-        if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
-      }),
+      saveConfig: (_config, accountChange) => {
+        // routing.perPerson (the per-person switch + settings, TUI routing `e`) rides with
+        // the pin so a toggle survives a restart. The pin comes from memory; the per-person
+        // block comes from the DISK, read here under the write lock, with the toggle merged
+        // in when this save carries one (perPersonForDisk). Memory is NOT copied over it: an
+        // unrelated save made while memory is behind a hand edit used to write that stale
+        // copy back over the edit, and a hand edit made between the TUI's flip and this
+        // updater (memory is read here, after the lock) was lost the same way.
+        let committed = null;   // routing.perPerson as a toggle's save committed it
+        const saved = atomicConfigUpdate(diskConfig => {
+          committed = routingToDisk(diskConfig, config, switchState);
+          // Persist live-toggled scheduler policy (e.g. the cross-provider fallback
+          // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
+          // in memory but silently reverts on the next config write / restart. Merge
+          // onto the existing disk scheduler block so other scheduler keys survive.
+          if (config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
+            || config.scheduler?.weeklyAwareScoring !== undefined
+            || config.scheduler?.stickyBusyBudgetMs !== undefined) {
+            diskConfig.scheduler = {
+              ...diskConfig.scheduler,
+              ...(config.scheduler.crossProviderFallbackPolicy
+                ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
+              // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
+              // here explicitly or the toggle takes effect in memory and silently reverts.
+              ...(config.scheduler.providers ? { providers: config.scheduler.providers } : {}),
+              // Weekly-aware scoring (TUI routing w). Red-team 2026-09-16: omitting it
+              // made the OFF direction memory-only — it silently reverted to the ON
+              // default on the next restart.
+              ...(config.scheduler.weeklyAwareScoring !== undefined
+                ? { weeklyAwareScoring: config.scheduler.weeklyAwareScoring } : {}),
+              // Wait for busy account (TUI routing b) — same reason as above.
+              ...(config.scheduler.stickyBusyBudgetMs !== undefined
+                ? { stickyBusyBudgetMs: config.scheduler.stickyBusyBudgetMs } : {}),
+            };
+          }
+          // Persist live-toggled automatic-update flags (the TUI 'u' Updates menu). Same
+          // reason as the policy above: without this the toggle takes effect in memory but
+          // silently reverts on the next config write / restart. Only write keys defined
+          // in-memory so a disk value is never clobbered with undefined.
+          for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
+            if (config[key] !== undefined) diskConfig[key] = config[key];
+          }
+          if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
+        });
+        // A committed toggle is not done until memory, disk and the router agree. Memory
+        // takes the block exactly as committed — the switch it asked for, every other
+        // setting as the disk has it now — unless a newer toggle was made meanwhile (that
+        // one's own save carries it). Until then the router would answer with a state the
+        // operator already flipped away from.
+        return saved.then(result => {
+          if (committed) adoptCommittedSwitch(config, committed, switchState);
+          return result;
+        });
+      },
       syncAccounts: async () => {
         const diskConfig = await loadConfig();
         if (!diskConfig) return 0;
-        return syncAccountsFromDisk(diskConfig, config, accountManager);
+        return syncAccountsFromDisk(diskConfig, config, accountManager, switchState);
       },
       onQuit: () => {
         shutdownGracefully('quit');
@@ -1601,6 +1633,8 @@ async function serverWorkerCommand() {
   }
 
   server = createProxyServer(accountManager, config, hooks);
+  // Hand-set owners are validated at load (PP-2), then after every sync.
+  accountManager.perPerson?.checkOwners?.();
   let syncInFlight = false;
   const syncIntervalMs = config.sync?.accountsIntervalMs ?? 15_000;
   syncTimer = setInterval(async () => {
@@ -1609,7 +1643,7 @@ async function serverWorkerCommand() {
     try {
       const diskConfig = await loadConfig();
       if (!diskConfig) return;
-      const added = await syncAccountsFromDisk(diskConfig, config, accountManager);
+      const added = await syncAccountsFromDisk(diskConfig, config, accountManager, switchState);
       if (added && tui) tui._addLog(`Auto-loaded ${added} account(s) from config`);
     } catch (err) {
       console.error(`[Maxpool] Account auto-sync failed: ${err.message}`);
@@ -1753,7 +1787,7 @@ async function serverWorkerCommand() {
     // invalidated token on its first refresh → invalid_grant → bricked account.
     try {
       const diskConfig = await loadConfig();
-      if (diskConfig) await syncAccountsFromDisk(diskConfig, config, accountManager);
+      if (diskConfig) await syncAccountsFromDisk(diskConfig, config, accountManager, switchState);
     } catch (err) {
       console.error(`[Maxpool] Token re-sync at takeover failed: ${err.message}`);
     }
@@ -1769,6 +1803,8 @@ async function serverWorkerCommand() {
     }
     accountManager.restoreSessionProviders(finalState?.sessionProviders);
     accountManager.restoreNativeCodexConversationOwners(finalState?.nativeCodexConversationOwners);
+    // The old worker's final assignments (it may have claimed accounts after our boot).
+    if (finalState?.perPerson) accountManager.restorePerPersonState?.(finalState.perPerson);
   };
 
   const becomePrimary = async ({ viaTakeover }) => {
@@ -2494,6 +2530,7 @@ async function statusCommand() {
     }
 
     for (const line of efficiencyLines(data)) console.log(line);
+    for (const line of perPersonSummaryLines(data)) console.log(line);
 
     for (const acct of data.accounts) {
       // A benched duplicate exports quota: null (its local numbers are stale by design —
@@ -2517,6 +2554,7 @@ async function statusCommand() {
       if (acct.quotaSource === 'cloud-mirror') {
         console.log('    Quota:    from team pool (this local copy is benched)');
       }
+      for (const line of perPersonAccountLines(acct.perPerson)) console.log(line);
       // Cloud rows merge server-side: cache + served from the serving pool's export
       // (team-wide on that account), bounced from this pool's own refusals on it.
       const eff = acct.load?.last1h?.efficiency;
@@ -2555,6 +2593,122 @@ async function statusCommand() {
     console.error('Is the server running? Start with: maxpool server');
     process.exit(1);
   }
+}
+
+// ── per-person ──────────────────────────────────────────────
+
+/** The key this machine's CLI reads its own pool's status with: the admin key, else (a
+ *  team pool with named clients only) the first client's. */
+function localStatusKey(config) {
+  if (config.proxy?.apiKey) return config.proxy.apiKey;
+  const c = (Array.isArray(config.proxy?.clients) ? config.proxy.clients : []).find(x => x && typeof x.key === 'string' && x.key);
+  return c ? c.key : undefined;
+}
+
+async function fetchLocalStatus(config) {
+  const url = `http://${config.proxy.host === '0.0.0.0' ? '127.0.0.1' : (config.proxy.host || '127.0.0.1')}:${config.proxy.port}/maxpool/status`;
+  try {
+    const key = localStatusKey(config);
+    const res = await fetch(url, { headers: key ? { 'x-api-key': key } : {}, signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
+    return { ok: true, data: await res.json() };
+  } catch {
+    return { ok: false, reason: 'not reachable' };
+  }
+}
+
+/** `maxpool per-person [on|off]` (TUI-01). Sets THIS machine's per-person switch in its
+ *  config — on a team pool's host, the team pool's switch for every client — through the
+ *  same locked config write the TUI uses (only `enabled` changes; the rest of the block is
+ *  kept), then waits for the running pool to apply it at its next config sync. No restart,
+ *  no new endpoint: only someone on the host can change it. No argument prints the saved
+ *  and running state, and each linked team pool's as it reports it. */
+async function perPersonCommand() {
+  const arg = String(args[1] || 'status').toLowerCase();
+  if (!['on', 'off', 'status'].includes(arg)) {
+    console.error('Usage: maxpool per-person [on|off]');
+    process.exitCode = 1;
+    return;
+  }
+  if (arg !== 'status') {
+    const enabled = arg === 'on';
+    await atomicConfigUpdate(disk => {
+      const routing = disk.routing && typeof disk.routing === 'object' && !Array.isArray(disk.routing) ? disk.routing : {};
+      const block = routing.perPerson && typeof routing.perPerson === 'object' && !Array.isArray(routing.perPerson) ? routing.perPerson : {};
+      disk.routing = { ...routing, perPerson: { ...block, enabled } };
+    });
+  }
+  const config = await loadOrCreateConfig();
+  const saved = perPersonSwitchOf(config.routing?.perPerson);
+  console.log(`Saved:         Per-person routing ${saved ? 'on' : 'off'}`);
+  // The running pool reads the config at its next sync; wait one interval and a margin.
+  const waitMs = arg === 'status' ? 0 : (config.sync?.accountsIntervalMs ?? 15_000) + 5_000;
+  const deadline = Date.now() + waitMs;
+  let live = await fetchLocalStatus(config);
+  while (live.ok && live.data?.perPerson?.enabled !== saved && typeof live.data?.perPerson?.enabled === 'boolean' && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 250));
+    live = await fetchLocalStatus(config);
+  }
+  if (!live.ok) {
+    console.log(`Running pool:  ${live.reason} at ${config.proxy.host || '127.0.0.1'}:${config.proxy.port} (the saved setting applies when it starts)`);
+    return;
+  }
+  const running = live.data?.perPerson?.enabled;
+  if (typeof running !== 'boolean') {
+    console.log('Running pool:  does not report per-person routing (an older version)');
+  } else {
+    console.log(`Running pool:  Per-person routing ${running ? 'on' : 'off'}${running === saved ? '' : ' (not applied yet)'}`);
+    if (running !== saved && arg !== 'status') process.exitCode = 1;
+  }
+  for (const p of live.data?.pools || []) {
+    const st = typeof p.perPerson?.enabled === 'boolean' ? `Per-person routing ${p.perPerson.enabled ? 'on' : 'off'}` : 'not reported';
+    console.log(`Team pool ${cleanLabel(p.name)}: ${st} (set on its host)`);
+  }
+}
+
+/** PP-8: the per-person block of `maxpool status` (the switch, the 7-day borrowed
+ *  summary, hand-set owners that name no client, each team pool's switch). Empty for an
+ *  older worker whose status carries no per-person block, so its output is unchanged. */
+function perPersonSummaryLines(data) {
+  const pp = data?.perPerson;
+  const out = [];
+  if (pp && typeof pp === 'object' && typeof pp.enabled === 'boolean') {
+    out.push(`Per-person routing ${pp.enabled ? 'on' : 'off'}`);
+    const w = pp.last7d;
+    if (w && typeof w === 'object') {
+      const n = (k) => Number(w[k]) || 0;
+      const pins = [n('explicitPinBorrowed') && `${n('explicitPinBorrowed')} pinned`, n('legacyPinBorrowed') && `${n('legacyPinBorrowed')} by an older Mac`].filter(Boolean);
+      out.push(`  Last 7 days:  ${n('served')} served, ${n('borrowed')} borrowed${pins.length ? ` (also ${pins.join(', ')})` : ''}, ${n('returnHome')} returned home`);
+    }
+    for (const b of Array.isArray(pp.unresolvedOwners) ? pp.unresolvedOwners : []) {
+      const hint = b.near ? ` (a client is named ${cleanLabel(b.near)}; names must match exactly)` : ' (no client has this name)';
+      out.push(`  Owner not found: ${cleanLabel(b.account)} is assigned to ${cleanLabel(b.assignedTo)}${hint}; ${b.exclusive ? 'off for everyone until corrected' : 'no owner until corrected'}`);
+    }
+  }
+  for (const p of Array.isArray(data?.pools) ? data.pools : []) {
+    if (!p || !('perPerson' in p)) continue;
+    const st = typeof p.perPerson?.enabled === 'boolean' ? `Per-person routing ${p.perPerson.enabled ? 'on' : 'off'}` : 'per-person routing not reported';
+    out.push(`  Team pool ${cleanLabel(p.name)}: ${st}`);
+  }
+  if (out.length) out.push('');
+  return out;
+}
+
+/** PP-8: one account's assignment and recent people, when its status carries them. */
+function perPersonAccountLines(pp) {
+  if (!pp || typeof pp !== 'object') return [];
+  const out = [];
+  if (pp.assignedTo) {
+    const notes = [pp.ownerUnresolved && 'owner not found', (pp.exclusiveEffective ?? pp.exclusive) && 'exclusive', pp.setByHand && 'set by hand'].filter(Boolean);
+    out.push(`    Assigned: ${cleanLabel(pp.assignedTo)}${notes.length ? ` (${notes.join(', ')})` : ''}`);
+  } else {
+    out.push('    Assigned: nobody');
+  }
+  const used = Array.isArray(pp.usedBy) ? pp.usedBy.filter(u => u && typeof u.person === 'string') : [];
+  if (used.length) out.push(`    Used by:  ${used.map(u => `${cleanLabel(u.person)}${u.borrowed ? ' (borrowed)' : ''}`).join(', ')} in the last 10 min`);
+  const pe = pp.people;
+  if (pe && typeof pe === 'object') out.push(`    People:   ${Number(pe.m10) || 0} in 10 min, ${Number(pe.h5) || 0} in 5h, ${Number(pe.d7) || 0} in 7 days`);
+  return out;
 }
 
 // ── accounts ────────────────────────────────────────────────
@@ -2792,6 +2946,7 @@ Commands:
   session-cap         Arm, inspect, or disarm a local terminal request limit (session-cap for usage)
   run [-- args...]    Run Claude Code through the proxy
   status              Show proxy & account status (live)
+  per-person [on|off] Show or set per-person routing for this machine's pool (on a team pool's host: for the whole team)
   accounts            List configured accounts
   remove <name>       Remove an account
   rename <name|#> <new>  Rename an account (by name or list number)
@@ -2855,11 +3010,22 @@ async function upsertOAuthAccount(name, creds, profile) {
  * Sync accounts from disk config: add new accounts and refresh credentials
  * for existing ones (handles re-imported OAuth tokens, rotated API keys, etc.).
  * Returns the number of new accounts added.
+ *
+ * `switchState` ({ applied }) is the per-person switch as memory last took it from the
+ * disk; this sync moves it to what the disk says now (see routing.perPerson below).
  */
-async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
+async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switchState) {
   let added = 0;
   for (const diskAcct of diskConfig.accounts) {
     const memIdx = findAccountConfigIndex(memConfig.accounts, diskAcct);
+    // Per-person hand settings (accounts[].assignedTo / exclusive) follow the disk,
+    // including their removal, whatever else this entry carries.
+    if (memIdx >= 0) {
+      const mem = memConfig.accounts[memIdx];
+      for (const key of ['assignedTo', 'exclusive']) {
+        if (diskAcct[key] === undefined) delete mem[key]; else mem[key] = diskAcct[key];
+      }
+    }
 
     if (memIdx < 0) {
       // The normal enrollment path gives new owners distinct names. A hand-edited
@@ -2949,16 +3115,16 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
   }
-  memConfig.routing = {
-    mode: diskConfig.routing?.mode || 'automatic',
-    preferredAccount: diskConfig.routing?.preferredAccount || null,
-  };
+  // routing.perPerson follows the disk, presence and absence alike (routingFromDisk): a
+  // hand edit, or the block's removal, applies within one sync, no restart — except while a
+  // TUI toggle is still on its way to disk.
+  memConfig.routing = routingFromDisk(diskConfig.routing, memConfig.routing, switchState);
   const preferredApplied = accountManager.setRoutingMode(
     memConfig.routing.mode,
     memConfig.routing.preferredAccount,
   );
   if (memConfig.routing.mode === 'preferred' && !preferredApplied) {
-    memConfig.routing = { mode: 'automatic', preferredAccount: null };
+    memConfig.routing = { ...memConfig.routing, mode: 'automatic', preferredAccount: null };
   }
 
   // Config PROVIDERS (GLM/Kimi) sync too. Without this a provider added to config —
@@ -2992,6 +3158,8 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
     }
   }
 
+  // A hand-set assignedTo must name a client exactly (PP-2): validated after every sync.
+  accountManager.perPerson?.checkOwners?.();
   return added;
 }
 
