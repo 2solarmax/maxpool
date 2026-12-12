@@ -1,0 +1,4 @@
+#!/bin/bash
+# A merge that completes without conflicts runs this hook, not pre-commit. Same
+# staged-changes secret scan (see pre-commit).
+exec "$(dirname "$0")/pre-commit" "$@"

@@ -1,7 +1,7 @@
 // Secret-scan proof (2026-12-12). The custom .gitleaks.toml rules must catch
 // z.ai and Kimi/Moonshot keys, must not flag the repo's allowlisted fixtures,
-// and the .githooks pre-commit / pre-push hooks must refuse a key and fail closed
-// without gitleaks. Every key here is synthetic, generated at run time: no
+// and the .githooks pre-commit / pre-merge-commit / pre-push hooks must refuse a
+// key and fail closed without gitleaks. Every key here is synthetic, generated at run time: no
 // key-shaped literal is committed (test/no-live-keys-in-repo.test.js).
 //
 // Needs the gitleaks binary. The "Secret scan" workflow installs the pinned one
@@ -67,6 +67,17 @@ test('each custom rule catches its synthetic key, bare and in config/code', { sk
     'kimi-code.md': ['kimi-code-api-key', `use ${k} for the coding plan\n`],
     'moonshot.js': ['moonshot-api-key', `fetch(url, { headers: { authorization: 'Bearer ${m}' } });\n`],
     'moonshot.txt': ['moonshot-api-key', `${m}\n`],
+    // Glued to "_" or "." (a \b boundary would miss these), and over-long bodies.
+    'zai-underscore-before.env': ['zai-api-key', `glm_${z}\n`],
+    'zai-underscore-after.txt': ['zai-api-key', `${z}_old\n`],
+    'zai-after-dot.txt': ['zai-api-key', `x.${z}\n`],
+    'kimi-code-underscore.env': ['kimi-code-api-key', `x_${k}\n`],
+    'kimi-code-long.txt': ['kimi-code-api-key', `sk-kimi-${alnum(150)}\n`],
+    'moonshot-underscore.env': ['moonshot-api-key', `k_${m}\n`],
+    'moonshot-long.txt': ['moonshot-api-key', `sk-${alnum(120)}\n`],
+    // Two keys joined by one character: the separator is consumed, so only the
+    // first is reported, which still refuses the commit.
+    'zai-pair.txt': ['zai-api-key', `${z},${zaiKey()}\n`],
   };
   const found = scanFiles(Object.fromEntries(Object.entries(cases).map(([f, [, body]]) => [f, body])));
   for (const [file, [rule]] of Object.entries(cases)) {
@@ -163,7 +174,84 @@ test('pre-push refuses a commit that skipped pre-commit', { skip }, () => {
   }
 });
 
-test('both hooks fail closed when gitleaks is missing', () => {
+test('pre-merge-commit refuses a clean merge that brings in a key', { skip }, () => {
+  const { dir, git } = scratchRepo();
+  try {
+    writeFileSync(join(dir, 'README'), 'clean\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'clean');
+    git('checkout', '-q', '-b', 'side');
+    const key = zaiKey();
+    writeFileSync(join(dir, 'side.txt'), `${key}\n`);
+    git('add', 'side.txt');
+    git('commit', '-q', '--no-verify', '-m', 'side');
+    git('checkout', '-q', 'main');
+    writeFileSync(join(dir, 'main.txt'), 'main\n');
+    git('add', 'main.txt');
+    git('commit', '-q', '-m', 'main');
+    const r = run(dir, ['merge', '--no-ff', '-m', 'merge side', 'side']);
+    assert.notEqual(r.status, 0, 'merge bringing in a key went through');
+    assert.match(r.stderr, /SECRET SCAN/);
+    assert.ok(!(r.stdout + r.stderr).includes(key), 'the hook printed the key');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('pre-push refuses a key in a merge resolution, a message, a tag or a file name', { skip }, () => {
+  const cases = {
+    'conflict resolution committed without hooks': (dir, git, key) => {
+      git('checkout', '-q', '-b', 'side');
+      writeFileSync(join(dir, 'README'), 'side\n');
+      git('commit', '-q', '-am', 'side');
+      git('checkout', '-q', 'main');
+      writeFileSync(join(dir, 'README'), 'main\n');
+      git('commit', '-q', '-am', 'main');
+      run(dir, ['merge', 'side']); // conflicts
+      writeFileSync(join(dir, 'README'), `resolved ${key}\n`);
+      git('add', 'README');
+      git('-c', 'core.hooksPath=/dev/null', 'commit', '-q', '--no-edit');
+      return ['main'];
+    },
+    'commit message': (dir, git, key) => {
+      writeFileSync(join(dir, 'b.txt'), 'b\n');
+      git('add', 'b.txt');
+      git('commit', '-q', '-m', `fix: thing\n\nkey ${key}`);
+      return ['main'];
+    },
+    'annotated tag message': (dir, git, key) => {
+      git('tag', '-a', 'v9.9.9', '-m', `release ${key}`);
+      return ['v9.9.9'];
+    },
+    'file name': (dir, git, key) => {
+      writeFileSync(join(dir, `k_${key}`), 'x\n');
+      git('add', '.');
+      git('-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'add');
+      return ['main'];
+    },
+  };
+  for (const [name, setup] of Object.entries(cases)) {
+    const { dir, git } = scratchRepo();
+    const remote = tmp('remote');
+    try {
+      execFileSync('git', ['init', '-q', '--bare', remote]);
+      git('remote', 'add', 'origin', remote);
+      writeFileSync(join(dir, 'README'), 'clean\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'clean');
+      assert.equal(run(dir, ['push', '-q', 'origin', 'main']).status, 0, `${name}: clean first push refused`);
+      const key = zaiKey();
+      const refs = setup(dir, git, key);
+      const r = run(dir, ['push', '-q', 'origin', ...refs]);
+      assert.notEqual(r.status, 0, `${name}: push of a key went through`);
+      assert.match(r.stderr, /SECRET SCAN/, name);
+      assert.ok(!(r.stdout + r.stderr).includes(key), `${name}: the hook printed the key`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(remote, { recursive: true, force: true });
+    }
+  }
+});
+
+test('both hooks fail closed when gitleaks is missing', (t) => {
   const { dir, git } = scratchRepo();
   const bin = tmp('bin');
   try {
@@ -173,7 +261,8 @@ test('both hooks fail closed when gitleaks is missing', () => {
     const path = [bin, '/usr/bin', '/bin'].join(delimiter);
     const env = { ...process.env, PATH: path, GIT_EXEC_PATH: gitPath };
     if (spawnSync('sh', ['-c', 'command -v gitleaks'], { env }).status === 0) {
-      return; // gitleaks lives in a system dir here; this check cannot remove it
+      t.skip('gitleaks lives in /usr/bin or /bin here, so it cannot be hidden');
+      return;
     }
     writeFileSync(join(dir, 'README'), 'clean\n');
     git('add', '.');

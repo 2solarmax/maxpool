@@ -18,17 +18,21 @@ brew install gitleaks              # or a release from github.com/gitleaks/gitle
 git config core.hooksPath .githooks
 ```
 
-- `.githooks/pre-commit` scans what you stage, and `.githooks/pre-push` scans
-  every commit a push would publish (including ones made with `--no-verify`).
-  Both refuse the commit or push when they find a key, and when gitleaks is not
-  installed. The output is redacted, so the key is never printed.
+- `.githooks/pre-commit` (and `pre-merge-commit`, for merges without
+  conflicts) scans what you stage. `.githooks/pre-push` scans everything a push
+  would publish: every new commit (including ones made with `--no-verify`), the
+  changes a merge commit adds, commit and tag messages, and file names. Each
+  refuses when it finds a key, and when gitleaks is not installed. The output
+  is redacted, so the key is never printed.
 - The rules are in `.gitleaks.toml`: gitleaks' defaults plus z.ai (GLM),
   Kimi Code and Moonshot keys. `test/gitleaks-rules.test.js` proves each rule
   on synthetic keys; CI runs it in the Secret scan workflow.
 - Test fixtures use obvious fakes (see the `FAKE` fixtures in `test/`). Never
   paste a real key, even briefly.
-- A false positive: add its exact literal, anchored with `^...$`, to the
-  allowlist in `.gitleaks.toml`. Never allowlist a path or a whole rule.
+- A false positive (for example a generated `<32 hex>.<16 hex>` hash pair,
+  which has the z.ai key's shape): add its exact literal, anchored with
+  `^...$`, to the allowlist in `.gitleaks.toml`. Never allowlist a path or a
+  whole rule.
 - A real key already in history: revoke it first, then add the finding's
   fingerprint (`commit:file:rule:line`, never the key) to `.gitleaksignore`.
 
