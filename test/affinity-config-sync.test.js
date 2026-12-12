@@ -251,8 +251,12 @@ class Terminal {
     const i = this.lines.findIndex(l => l.startsWith(prefix));
     if (i >= 0) return Promise.resolve(this.lines.splice(i, 1)[0]);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`harness never said ${prefix.trim()}`)), timeoutMs);
-      this.waiting.push({ prefix, resolve, timer });
+      const waiter = { prefix, resolve };
+      waiter.timer = setTimeout(() => {
+        this.waiting = this.waiting.filter(w => w !== waiter);
+        reject(new Error(`harness never said ${prefix.trim()}`));
+      }, timeoutMs);
+      this.waiting.push(waiter);
     });
   }
 
@@ -309,8 +313,9 @@ test('Off-F4 + TUI-03: in the real TUI an unrelated save keeps a hand edit, and 
 
   // hand edit → unrelated save (routing screen, b = wait for busy account)
   await setDisk({ enabled: true, retentionDays: 3, room: { inFlight: 4 } });
+  await until(async () => (await term.screen()).includes('m Routing'), 10_000, 'the main screen before opening routing');
   term.key('m');
-  await sleep(400);
+  await until(async () => (await term.screen()).includes('b Wait for busy account'), 10_000, 'the routing controls before toggling');
   term.key('b');
   await until(async () => (await readJson(configPath)).scheduler?.stickyBusyBudgetMs !== undefined, 10_000, 'the unrelated save');
   assert.deepEqual((await readJson(configPath)).routing.perPerson, { enabled: true, retentionDays: 3, room: { inFlight: 4 } },

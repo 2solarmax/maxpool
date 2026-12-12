@@ -27,8 +27,8 @@ async function statusStdout(t, body) {
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({ proxy: { host: '127.0.0.1', port, apiKey: 'tc-test' }, accounts: [] }) + '\n');
   const { stdout } = await promisify(execFile)(process.execPath, [cliPath, 'status'], {
-    env: { ...process.env, MAXPOOL_CONFIG: configPath },
-    timeout: 5000,
+    env: { ...process.env, MAXPOOL_CONFIG: configPath, NODE_OPTIONS: '' },
+    timeout: 15_000,  // Match the CLI subprocess budget in affinity-config-sync.test.js.
   });
   return stdout;
 }

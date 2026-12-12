@@ -13,7 +13,7 @@ import { rememberZaiTerms } from '../src/subscription-terms.js';
 import { AccountManager, DEFAULT_CLAUDE_PLAN } from '../src/account-manager.js';
 import { claude, codex, glm, pool, byName } from './affinity-fixture.js';
 
-const { strip, acctHeader, barLayout, personCols, personCells, nextTerm, fitLine } = __tuiTest;
+const { strip, acctHeader, barLayout, personCols, personCells, nextTerm, fitLine, show5hColumn } = __tuiTest;
 const WIDE = 230;                       // every column fits
 const NOW = Date.now();
 const FUTURE = '2999-01-14';
@@ -170,12 +170,19 @@ test('row 33: a price without a renewal date is not a "next charge"', () => {
 
 // ── TEST PLAN row 34: width, owner ruling 2026-12-10 (b) ──────────────────────────────────
 // The four columns sit in the main view. They take their room from the quota bars (the bars
-// keep their count and shrink to BAR_MIN_W) and are dropped in reverse order where even that is
-// not enough. First width of each column, with and without a session reading in the pool.
+// keep their count and shrink to their minimum) and are dropped in reverse order where even that
+// is not enough. First width of each column, with and without a session reading in the pool.
+// The bars' minimum is 5, or 9 where the Fable bar is on (FABLE_BAR): a narrower Fable bar
+// loses its used percentage, so from 127 with a session reading (112 without) a column needs
+// the bars at 9, and each one starts 8 to 12 columns later than it did at 5.
 const MIN_BAR = 5;
-const FIRST_WITH_SESSION = [118, 158, 175, 187];
-const FIRST_NO_SESSION = [107, 147, 164, 176];
+const FABLE_BAR = 9;
+const FIRST_WITH_SESSION = [118, 170, 187, 199];
+const FIRST_NO_SESSION = [107, 155, 172, 184];
 const barCount = l => Number(l.showSession) + Number(l.showBoth) + Number(l.showFable);
+/** The smallest a bar may be in this layout: 9 with the Fable bar on, else 5. */
+const barMin = l => (l.showFable ? FABLE_BAR : MIN_BAR);
+const range = (a, b) => { const r = []; for (let W = a; W <= b; W++) r.push(W); return r; };
 
 test('row 34: each column appears from the width its bars can spare, in order, and none at 80 columns', () => {
   const firstWidth = (key, session) => { for (let W = 60; W <= 260; W++) if (personCols(W, session).some(c => c.key === key)) return W; return null; };
@@ -202,14 +209,17 @@ test('row 34: bars keep their count and shrink to their minimum first; a column 
       const l = barLayout(W, session);
       // The Fable bar joins where it always did (127 with a session reading, 112 without).
       assert.equal(l.showFable, W >= (session ? 127 : 112), `W=${W}: the Fable bar is not traded for a column`);
+      // With the Fable bar on no bar goes under 9, whatever columns are shown: a narrower Fable
+      // bar prints its reset date and drops the used percentage.
+      if (l.showFable) assert.ok(l.bw >= FABLE_BAR, `W=${W}: bars are ${l.bw} wide with the Fable bar on`);
       if (!l.cols.length) continue;
-      assert.ok(l.bw >= MIN_BAR, `W=${W}: bars never below the minimum (${l.bw})`);
+      assert.ok(l.bw >= barMin(l), `W=${W}: bars never below the minimum for this layout (${l.bw})`);
       const bars = barCount(l);
       const end = l.start + bars * l.bw + (bars - 1) * 6;
       assert.ok(end <= W, `W=${W}: the bars end inside the screen (${end})`);
       if (l.cols.length < PERSON_KEYS_N) {
         const next = __tuiTest.personCols(260).concat([])[l.cols.length];
-        assert.ok(l.start + next.w + 1 + bars * MIN_BAR + (bars - 1) * 6 > W, `W=${W}: ${next.key} would push a bar under the minimum`);
+        assert.ok(l.start + next.w + 1 + bars * barMin(l) + (bars - 1) * 6 > W, `W=${W}: ${next.key} would push a bar under its minimum (${barMin(l)})`);
       }
     }
   }
@@ -263,21 +273,145 @@ test('TUI-08: a "needs login" note survives the new columns; a column that would
     return tuiFor(m);
   };
   const c2Row = lines => rowsOf(lines).find(l => l.startsWith('    c2 '));
-  // 155: the row had 16 cells to spare after its bars; the first column still fits next to the note.
-  const at155 = frameAt(build(true), 155);
-  assert.match(c2Row(at155), /needs login/, `the note stays whole: ${c2Row(at155)}`);
-  assert.match(headerOf(at155), /Assigned to/, 'the column is still there, bars narrower');
-  // 165: room for Used by only by cutting the note; the note wins and the column is dropped.
-  const noted = frameAt(build(true), 165);
+  // 160: the row had room to spare after its 9-wide bars; the first column still fits next to the note.
+  // (155 before the bars' 9 minimum with the Fable bar on: the bars can no longer narrow to 5 for it.)
+  const at160 = frameAt(build(true), 160);
+  assert.match(c2Row(at160), /needs login/, `the note stays whole: ${c2Row(at160)}`);
+  assert.match(headerOf(at160), /Assigned to/, 'the column is still there, bars narrower');
+  assert.equal(barLayout(160, true, 13).bw, FABLE_BAR, 'as narrow as the bars go with the Fable bar on');
+  // 157: room for the note only by dropping the first column; the note wins and the column is dropped.
+  const noted = frameAt(build(true), 157);
   assert.match(c2Row(noted), /needs login/);
-  assert.doesNotMatch(headerOf(noted), /Used by/, 'Used by gives way to the note');
-  assert.match(headerOf(frameAt(build(false), 165)), /Used by/, 'with nothing to protect the column shows');
+  assert.doesNotMatch(headerOf(noted), /Assigned to/, 'Assigned to gives way to the note');
+  assert.match(headerOf(frameAt(build(false), 157)), /Assigned to/, 'with nothing to protect the column shows');
+  // 170: room for Used by only by cutting the note; the note wins and the column is dropped.
+  const at170 = frameAt(build(true), 170);
+  assert.match(c2Row(at170), /needs login/);
+  assert.doesNotMatch(headerOf(at170), /Used by/, 'Used by gives way to the note');
+  assert.match(headerOf(frameAt(build(false), 170)), /Used by/, 'with nothing to protect the column shows');
   // A disabled provider row says it too ("no sub" rides on the same tags).
   assert.equal(__tuiTest.protectedNoteWidth(build(true).am, build(true).am.accounts), 2 + cellWidth('needs login'));
 });
 
+// A pool where c1's Fable week is MAXED (100%) and c2's is at 42%, every Claude row with a session
+// reading: the widest percentage the Fable bar has to carry, beside a two-digit one.
+function fablePool() {
+  const { m, cfg } = pool([claude('c1'), claude('c2')], { settings: { c1: { assignedTo: 'p', exclusive: true } } });
+  withSession(m);
+  const DAY = 86400_000;
+  byName(m, 'c1').quota = { ...byName(m, 'c1').quota, scopedWeekly: { fable: { utilization: 1, isActive: true, resetAt: NOW + 3 * DAY } } };
+  byName(m, 'c2').quota = { ...byName(m, 'c2').quota, scopedWeekly: { fable: { utilization: 0.42, isActive: true, resetAt: NOW + 3 * DAY } } };
+  return { m, cfg };
+}
+/** The Fable bar's own text on a row: the `bw` cells after "Fbl ". The label is centred in the bar. */
+const fableCell = (row, bw) => { const i = row.indexOf('Fbl '); return i < 0 ? null : row.slice(i + 4, i + 4 + bw); };
+const c1Row = lines => lines.find(l => l.startsWith('    c1 '));
+
+test('a maxed Fable week keeps "100%" in its bar at every width that shows the bar, the 127 frame included', () => {
+  const tui = tuiFor(fablePool().m);
+  // 127 to 260 is every width with the Fable bar and a session reading, each frame painted once
+  // (the renderer skips a frame identical to the last one). Before the 9 minimum the bar read
+  // "3d" at 129-131, 158-160, 175-177 and 187-189, and dropped "100%" at 6 and 7 wide.
+  for (let W = 127; W <= 260; W++) {
+    const { bw, showFable } = barLayout(W, true);
+    const lines = frameAt(tui, W);
+    const rows = rowsOf(lines);
+    assert.equal(rows.length, 2, `W=${W}: one line per account`);
+    const [c1, c2] = [c1Row(lines), lines.find(l => l.startsWith('    c2 '))];
+    const cell = fableCell(c1, bw);
+    assert.ok(showFable, `W=${W}: the Fable bar is on`);
+    assert.equal(cellWidth(cell), bw, `W=${W}: the bar is its laid-out width`);
+    assert.equal(cell.trim(), '100% 3d', `W=${W}: the maxed week reads "${cell}"`);
+    assert.equal(fableCell(c2, bw).trim(), '42% 3d', `W=${W}: 42% keeps its percentage`);
+    for (const l of rows) assert.ok(cellWidth(l) <= W, `W=${W}: ${cellWidth(l)} cells: ${l}`);
+    // The frame the Fable bar was born at: three bars, 9 wide, both percentages readable.
+    if (W === 127) {
+      assert.match(c1, /Fbl\s+100% 3d\s+Ses\s+20% 1h\s+Wk\s+30% 3d/, `127: ${c1}`);
+      assert.match(c2, /Fbl\s+42% 3d\s+Ses\s+20% 1h\s+Wk\s+30% 3d/, `127: ${c2}`);
+      assert.match(headerOf(lines), /Quota/, '127: the bars sit under their header');
+    }
+  }
+});
+
+test('as the terminal widens no person column leaves again and no bar narrows beside the same columns', () => {
+  for (const session of [true, false]) {
+    let prev = barLayout(40, session);
+    for (let W = 41; W <= 260; W++) {
+      const l = barLayout(W, session);
+      const before = prev.cols.map(c => c.key), now = l.cols.map(c => c.key);
+      // The one dip is where the Fable bar joins: it needs the bars at 9, and "Assigned to",
+      // shown from 118 (107 without) at 5, does not fit beside it until 147 (136).
+      const fableJoin = l.showFable && !prev.showFable;
+      assert.ok(now.length >= before.length || fableJoin, `W=${W} session=${session}: columns went from [${before}] to [${now}]`);
+      // When a column is dropped it is the last one shown: what remains is the same order.
+      if (now.length < before.length) assert.deepEqual(before.slice(0, now.length), now, `W=${W} session=${session}: a suffix is dropped, never a middle column`);
+      // Beside the same columns the bar never narrows, except where the 5hR column takes its six
+      // cells (139, its own width rule, not a person column).
+      const fiveHourStep = show5hColumn(W) && !show5hColumn(W - 1);
+      if (before.length === now.length && !fiveHourStep) assert.ok(l.bw >= prev.bw, `W=${W}: the bar narrowed ${prev.bw} to ${l.bw}`);
+      assert.ok(!(prev.showFable && !l.showFable), `W=${W}: the Fable bar left`);
+      prev = l;
+    }
+  }
+  // The one dip, named: "Assigned to" is shown from 118, leaves when the Fable bar joins at 127,
+  // and is back from 147 (107, 112 and 126 without a session reading). No other column ever
+  // leaves once it has appeared, and nothing else may: before the 9 minimum the bars squeezed
+  // to 5 and 6 to keep every column, and the Fable bar lost its percentage.
+  for (const session of [true, false]) {
+    const first = session ? FIRST_WITH_SESSION : FIRST_NO_SESSION;
+    const dip = session ? [127, 146] : [112, 125];
+    for (let i = 0; i < KEYS.length; i++) {
+      const goneAgain = [];
+      for (let W = first[i]; W <= 260; W++) if (!personCols(W, session).some(c => c.key === KEYS[i])) goneAgain.push(W);
+      assert.deepEqual(goneAgain, i === 0 ? range(dip[0], dip[1]) : [], `${KEYS[i]} session=${session}: gone again at ${goneAgain.join(',')}`);
+    }
+    // Inside the dip the bars are the reason: 9 wide, the narrowest that still shows a percentage.
+    assert.equal(barLayout(dip[0], session).bw, FABLE_BAR, `${dip[0]}: bars at 9 with no person column`);
+    assert.deepEqual(personCols(dip[0], session), [], `${dip[0]}: no person column beside them`);
+    assert.ok(personCols(dip[1] + 1, session).some(c => c.key === 'assigned'), `${dip[1] + 1}: the column is back`);
+  }
+});
+
+test('an unresolved owner is never an assignee, never a second line, and its note is whole or absent', () => {
+  const { m, cfg } = pool([claude('c1'), claude('c2')], { settings: { c1: { assignedTo: 'typo', exclusive: true } } });
+  const tui = tuiFor(m);
+  let shownAt = [];
+  for (let W = 40; W <= 260; W++) {
+    const lines = frameAt(tui, W);
+    const rows = lines.filter(l => /^ {4}c\d /.test(l));
+    assert.equal(rows.length, 2, `W=${W}: one line per account`);
+    assert.ok(lines.every(l => !/Owner not found/.test(l)), `W=${W}: no separate warning line`);
+    const row = c1Row(lines).trimEnd();
+    assert.doesNotMatch(row, /typo only/, `W=${W}: the unresolved name is not an assignee`);
+    // Whole, or not there: the screen cuts a line that is too long, and a half-cut warning
+    // ("owner not fo") reads as a different fault.
+    if (/owner not found/.test(row)) assert.match(row, /owner not found: typo$/, `W=${W}: whole`);
+    else assert.doesNotMatch(row, /owner|not found|: typo/, `W=${W}: never a cut fragment`);
+    if (row.includes('owner not found')) shownAt.push(W);
+    for (const l of rows) assert.ok(cellWidth(l) <= W, `W=${W}: ${cellWidth(l)} cells: ${l}`);
+  }
+  // Whole from some width on, and never gone again: the note needs the row to spare its length
+  // after the bars, so it first shows once the terminal is wide enough and then stays.
+  assert.ok(shownAt.length > 0, 'the note is shown somewhere');
+  assert.ok(shownAt.every((w, i) => i === 0 || w === shownAt[i - 1] + 1), 'contiguous: once shown it stays');
+  assert.equal(shownAt[shownAt.length - 1], 260);
+  assert.ok(shownAt[0] > 127, 'it is not shown where the three bars fill the row');
+  // The note is protected: the layout keeps its room, so a person column gives way to it rather
+  // than the bars growing to fill the row (which left the note nowhere until 228 columns).
+  assert.equal(__tuiTest.protectedNoteWidth(m, m.accounts), 2 + cellWidth('owner not found: typo'));
+  assert.deepEqual(personCols(170, true, 23).map(c => c.key), ['assigned'], '170: the note takes the room "Used by" would have had');
+  assert.deepEqual(personCols(170, true, 0).map(c => c.key), ['assigned', 'usedBy'], '170: with nothing to protect both columns fit');
+  assert.match(c1Row(frameAt(tui, 170)).trimEnd(), /owner not found: typo$/, '170: and so the note is there, whole');
+  // Where the note is shown the "Assigned to" cell holds an en dash, not the name.
+  assert.match(c1Row(frameAt(tui, WIDE)).trimEnd(), /–\s+.*owner not found: typo$/);
+  cfg.settings.c1.assignedTo = 'p';
+  const corrected = frameAt(tui, WIDE);
+  assert.match(c1Row(corrected), /p only/);
+  assert.ok(corrected.every(l => !l.includes('owner not found')), 'the note clears on correction');
+});
+
 test('TUI-09: wide labels are measured in terminal cells, so every quota bar still lines up', () => {
-  const { m } = pool([claude('c1'), claude('c2'), claude('山田太郎w3')], { settings: { c1: { assignedTo: '山田太郎', exclusive: true } } });
+  const { m } = pool([claude('c1'), claude('c2'), claude('山田太郎w3')], { people: ['山田太郎'], settings: { c1: { assignedTo: '山田太郎', exclusive: true } } });
   m.perPerson.assignments.set('c2', { person: 'bob😀', since: NOW, lastUse: NOW });
   m.perPerson.served.set('c2', new Map([['bob😀', { lastAt: NOW, borrowedAt: 0 }], ['山田太郎', { lastAt: NOW, borrowedAt: NOW }]]));
   withSession(m);

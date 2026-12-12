@@ -337,15 +337,20 @@ function barLayout(W, showSession = true, reserve = 0) {
   const { showBoth, showFable, bw: bw0, bars, gaps, base } = baseBarLayout(W, showSession);
   // What the row had to spare after its bars before any person column: the note room it keeps.
   const keep = Math.min(Math.max(0, reserve), Math.max(0, W - (base + bars * bw0 + gaps)));
+  // The smallest a bar may shrink to for a person column. With the Fable bar on it is the Fable
+  // bar's own minimum: narrower, quotaLabel drops the used percentage and prints the reset
+  // alone (a maxed week read "3d"). Every bar shares one width, so all three keep it, and a
+  // column that does not fit beside it is left out in the usual reverse order.
+  const minW = showFable ? FABLE_BAR_MIN_W : BAR_MIN_W;
   const cols = [];
   for (const col of PERSON_COLS) {
     const span = colSpan(cols) + col.w + 1;
-    if (base + span + bars * BAR_MIN_W + gaps + keep > W) break;
+    if (base + span + bars * minW + gaps + keep > W) break;
     cols.push(col);
   }
   const start = base + colSpan(cols);
   const bw = cols.length
-    ? Math.max(BAR_MIN_W, Math.min(bw0, Math.floor((W - start - keep - gaps) / bars)))
+    ? Math.max(minW, Math.min(bw0, Math.floor((W - start - keep - gaps) / bars)))
     : bw0;
   return { showSession, showBoth, showFable, bw, cols, start };
 }
@@ -576,6 +581,7 @@ function personStatusFor(am, account, now) {
 
 /** 'alice' or 'alice only' (exclusive: nobody else is ever placed on it). */
 function assignedCell(status, w) {
+  if (status?.ownerUnresolved) return noData(w);
   const name = status?.assignedTo ? cleanLabel(status.assignedTo) : '';
   if (!name) return noData(w);
   // Only an exclusive row that routing actually enforces says "only" (TUI-07): with the switch off
@@ -583,6 +589,13 @@ function assignedCell(status, w) {
   // separate effective flag, so its configured flag stands.
   const only = (status.exclusiveEffective ?? status.exclusive) === true;
   return rpad(clipText(name, only ? w - ' only'.length : w) + (only ? ' ' + yellow('only') : ''), w);
+}
+
+/** The row's note for a configured owner who is not a client: the name as configured, so the
+ *  operator can fix it. Empty for every other row. */
+function ownerNoteText(status) {
+  if (!status?.ownerUnresolved) return '';
+  return `${red('owner not found')}${status.assignedTo ? `: ${cleanLabel(status.assignedTo)}` : ''}`;
 }
 
 /** The people served in the last 10 minutes, the assigned person first. A name that is not the
@@ -877,13 +890,18 @@ function joinTails(head, tails, width) {
 }
 
 /** The room the protected notes after the bars need on the widest row on screen: two cells of gap
- *  and the notes themselves. The person columns leave that much of what the row had to spare. */
+ *  and the notes themselves (the per-account settings, "needs login" / "no sub", and the note for
+ *  a configured owner who is not a client). The person columns leave that much of what the row had
+ *  to spare. */
 function protectedNoteWidth(am, accounts) {
   let w = 0;
+  const now = Date.now();
   for (const a of accounts) {
     let tags;
     try { tags = settingsTags(am, a); } catch { tags = []; }
     if (tags.length) w = Math.max(w, 2 + vw(tags.join('  ')));
+    const ownerNote = ownerNoteText(personStatusFor(am, a, now));
+    if (ownerNote) w = Math.max(w, 2 + vw(ownerNote));
   }
   return w;
 }
@@ -3601,7 +3619,10 @@ export class TUI {
       // display order over the canonical am.accounts array (which stays untouched so
       // routing/index-keyed actions are unaffected). Selection navigation shares the
       // SAME order via _selectableIndexes → _displayOrder.
-      for (const i of visibleRows) lines.push(this._renderAcct(i, bw, showBoth, showFable, showSession, W, cols));
+      for (const i of visibleRows) {
+        const ownerStatus = personStatusFor(this.am, this.am.accounts[i], Date.now());
+        lines.push(this._renderAcct(i, bw, showBoth, showFable, showSession, W, cols, ownerStatus));
+      }
       if (hidden > 0) {
         lines.push(` ${dim(`… ${hidden} disabled account${hidden === 1 ? '' : 's'} hidden — press h to show`)}`);
       }
@@ -3728,7 +3749,7 @@ export class TUI {
     process.stdout.write(buf);
   }
 
-  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = 100, cols = personCols(width, showSession)) {
+  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = 100, cols = personCols(width, showSession), ownerStatus) {
     let a = this.am.accounts[idx];
     // A row benched by the duplicate guard renders the CLOUD's live copy (status,
     // bars, in-flight, request counts) — never the stale local snapshot. Identity
@@ -4033,7 +4054,7 @@ export class TUI {
     if (shownPersonCols.length) {
       const nowMs = Date.now();
       const needTerms = shownPersonCols.some(c => c.key === 'renewal' || c.key === 'charge');
-      resetsCell += personCells(shownPersonCols, personStatusFor(this.am, a, nowMs),
+      resetsCell += personCells(shownPersonCols, ownerStatus === undefined ? personStatusFor(this.am, a, nowMs) : ownerStatus,
         needTerms ? subscriptionTermsFor(this.config, a) : [], nowMs);
     }
 
@@ -4129,7 +4150,16 @@ export class TUI {
     tails.push([this._probeHealthNote(a, showFable), false]);
     const act = loadText(this._accountLoad(a));
     if (act) tails.push([`  ${dim(act)}`, false]);
-    return joinTails(head, tails, width);
+    const line = joinTails(head, tails, width);
+    // A configured owner who is not a client can never be served: say so here, last on the
+    // account's own line among its other notes, never on a line of its own. It carries a
+    // name of any length, so it rides only where the whole line still ends inside the
+    // terminal: the screen would cut a longer one mid-word, and a half-cut warning reads as
+    // a different fault. The layout leaves it room where the row has any (protectedNoteWidth).
+    const ownerNote = ownerNoteText(ownerStatus);
+    if (!ownerNote) return line;
+    const withOwner = joinTails(head, tails.concat([[`  ${ownerNote}`, true]]), width);
+    return vw(withOwner) <= width ? withOwner : line;
   }
 
   /** Freshness suffix for an account row. Empty when the probe is current. When

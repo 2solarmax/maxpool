@@ -60,17 +60,15 @@ who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d,
 Terminal view: the accounts table adds four fixed-width columns between the reset cells and
 the quota bars, in the Final Copy words: "Assigned to" (name, plus "only" when exclusive),
 "Used by" (people served in the last 10 minutes, "(borrowed)" after anyone who is not the
-assigned person, "+N" when the list outgrows the cell), "Next renewal" and "Next charge". Owner
-ruling 2026-12-10: they sit in the main view and take their room from the quota bars. The bars
-keep their count and shrink down to BAR_MIN_W (5) before a column is dropped; where even that
-is not enough the columns go in reverse order (Next charge, Next renewal, Used by, Assigned to).
-`barLayout(W, showSession, reserve)` is the one place that decides: with a session reading the
-columns first appear at 118, 158, 175 and 187 columns, without one at 107, 147, 164 and 176; at
-80 columns none show and the table is what it was. All four in one row cannot fit at 120 columns
-(the fixed columns, four labelled columns and the bars at their minimum need 187 with a session
-reading): at 120 the first column shows. One dip remains: when the Fable bar joins (127 columns
-with a session reading, 112 without) its minimum width takes the first column's room for
-2 (127-128) and 6 (112-117) columns. The notes after the bars that tell the
+assigned person, "+N" when the list outgrows the cell), "Next renewal" and "Next charge". Keep one
+line per account. Quota bars shrink before detail columns drop, but retain 9 cells with
+Fable and 5 otherwise so a maxed week still shows its percentage. Details drop in reverse
+order (Next charge, Next renewal, Used by, Assigned to). With no reserved notes,
+`barLayout(W, showSession, reserve)` first admits the four columns at 118, 170, 187 and 199
+cells with a session reading or 107, 155, 172 and 184 without one. Assigned to disappears
+when Fable joins at 127–146 cells (112–125 without a session reading). An unknown owner is
+not displayed as an assignment; the inline warning appears only where it fits in full.
+The notes after the bars that tell the
 operator what to do (needs login, no sub, preferred, cap) are protected: the row keeps the
 room it had for them, so a column that would take it is dropped first. Widths are measured in
 terminal cells (a CJK name takes two, an emoji two, a combining mark none) and never split a
@@ -99,6 +97,13 @@ exclusive row with one stays off for everyone. Served-line labels are JSON-quote
 plain (auditServedLine reads person and account back); display labels escape controls,
 bidi marks and line separators visibly and keep a hash when cut. `maxpool status` prints
 the switch, the 7-day borrowed summary, and each account's assignment and recent people.
+Switch off keeps v1.24.136's accounting of a relayed reply (2026-12-11): a 2xx that carried
+only keep-alive pings and then an error frame used to end every link reply as a success
+(`finishLink({ success: status < 500 })`). The feature reads that stream as "no answer" and
+releases it neutral (`link_no_answer`), and did so with the switch off too. That reading now
+applies only with the switch on; off, the reply is released as v1.24.136 released it. Pinned
+in test/affinity-link-off-outcome.test.js through the normal relay path (switch off and on).
+That test was added and syntax-checked only: executing it was not admissible on this run.
 
 ## 2026-12-08 — a Mac compresses its uploads to the cloud pool
 

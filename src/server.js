@@ -90,7 +90,14 @@ function linkMirrorNamed(accountManager, account, name) {
 function scanLinkChunk(chunk, requestInfo, sse) {
   const st = requestInfo._linkScan ||= { buf: '', payload: false, account: null, decoder: new TextDecoder() };
   if (st.payload || !chunk?.length) return st;
-  const text = st.decoder.decode(chunk, { stream: true });   // a character split across chunks stays whole
+  // a character split across chunks stays whole
+  return scanAnswerChunk(st, st.decoder.decode(chunk, { stream: true }), sse);
+}
+
+/** One decoded chunk of the answer scan, for the link path (scanLinkChunk) and the direct
+ *  path (streamResponse) alike: the same events count as "the answer has begun" on both. */
+function scanAnswerChunk(st, text, sse) {
+  if (st.payload || !text) return st;
   if (!sse) {
     if (text.trim()) st.payload = true;
     return st;
@@ -2059,9 +2066,12 @@ async function forwardRequest(
       if (upRes.status < 300 && (!linkBodyBytes || linkAnswered)) accountManager.commitPerPersonServed?.(requestInfo, account);
       res.end();   // an empty 2xx body: the heartbeat reaps itself on res.writableEnded
       // A 2xx that carried only keep-alive pings or an error frame delivered no answer: the
-      // serving pool booked its own failure, and no row here served the conversation.
-      if (upRes.status < 300 && linkBodyBytes && !linkAnswered) finishLink({ neutral: true, status: ctx.status, error: 'link_no_answer' });
-      else finishLink({ success: ctx.status < 500, status: ctx.status });
+      // serving pool booked its own failure, and no row here served the conversation. That
+      // is the feature's reading and applies only with the switch on; off, the reply is
+      // released exactly as v1.24.136 released it.
+      if (upRes.status < 300 && linkBodyBytes && !linkAnswered && accountManager.perPerson?.config().enabled) {
+        finishLink({ neutral: true, status: ctx.status, error: 'link_no_answer' });
+      } else finishLink({ success: ctx.status < 500, status: ctx.status });
       // SC22 no-double-count: this request was counted at auth; the serving pool
       // counted it too. Undo the local one.
       if (req.callerName && ctx.status < 500) {
@@ -5913,11 +5923,26 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     scrubPingTimer.unref?.();
   };
   let ppBooked = false;
+  // BOOKING PARITY WITH THE LINK PATH (2026-12-11): the first chunk forwarded is not
+  // always the answer. An upstream can send keep-alive pings and then close, or end with
+  // nothing but an error frame; such a turn is relayed byte for byte and books nothing on
+  // the link path (scanLinkChunk), and must book nothing here either. Only what is written
+  // to the client is read (a scrubbed stream through the scrubber's whole events); the
+  // bytes themselves, the keep-alives and every flush above are untouched. A plain body's
+  // first write is its first deliverable byte, as before.
+  const sseStream = /text\/event-stream/i.test(responseHeaders?.['content-type'] || '');
+  const answerScan = { buf: '', payload: false, account: null, decoder: new TextDecoder() };
+  const carriesAnswer = (chunk) => {
+    if (!sseStream) return true;
+    scanAnswerChunk(answerScan, typeof chunk === 'string' ? chunk : answerScan.decoder.decode(chunk, { stream: true }), true);
+    return answerScan.payload;
+  };
   const realWrite = (chunk) => {
     if (requestInfo.queueHeartbeatActive) clearQueueHeartbeat(requestInfo);
     // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
-    // on headers, never on a ping): the claim, last use, return home and served line.
-    if (!ppBooked && status < 300) {
+    // on headers, never on a ping, never on an error frame alone): the claim, last use,
+    // return home and served line.
+    if (!ppBooked && status < 300 && carriesAnswer(chunk)) {
       ppBooked = true;
       const pending = requestInfo._ppPending;
       if (pending?.account && pending.account.index === accountIndex) accountManager.commitPerPersonServed?.(requestInfo, pending.account);
