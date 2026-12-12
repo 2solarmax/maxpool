@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { nativeCodexHeaders, nativeCodexOwnerIdentity, normalizeNativeCodexModel, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexRateLimit, codexWeeklyRefusal } from './codex-quota.js';
 import { HOP_HEADER } from './pool-link.js';
+import { PEER_BASE, LINKED_BASE, codexLinks, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
 import { finishInference, capacityDenial, noteRoutingUsage } from './routing-service-analytics.js';
 
 export const CODEX_CLIENT_BASE_PATH = '/maxpool/codex/v1';
@@ -89,8 +90,8 @@ async function readBody(stream) {
   return Buffer.concat(chunks, size);
 }
 
-function outboundHeaders(req, account) {
-  const headers = { ...nativeCodexHeaders(account), 'content-type': 'application/json', accept: 'text/event-stream, application/json' };
+function outboundHeaders(req, auth) {
+  const headers = { ...auth, 'content-type': 'application/json', accept: 'text/event-stream, application/json' };
   for (const name of REQUEST_HEADERS) {
     const value = req.headers[name];
     if (typeof value === 'string') headers[name] = value;
@@ -203,10 +204,27 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       && entry.until > Date.now() ? entry : null;
   };
 
-  async function models(req, res, requestedVersion) {
+  const localCandidates = () => manager.accounts.filter(account => nativeCodexOwnerIdentity(account)
+    && account.enabled !== false && !account.poolBenchedBy && !account.refreshDead && !account.subscriptionGone);
+
+  async function models(req, res, requestedVersion, link) {
     const merged = new Map();
-    const candidates = manager.accounts.filter(account => nativeCodexOwnerIdentity(account)
-      && account.enabled !== false && !account.poolBenchedBy && !account.refreshDead && !account.subscriptionGone);
+    if (link) {
+      try {
+        const url = new URL(link.base + '/models');
+        if (VERSION.test(requestedVersion)) url.searchParams.set('client_version', requestedVersion);
+        const reply = await fetch(url, { headers: codexLinkHeaders(link), redirect: 'error', signal: AbortSignal.timeout(15_000) });
+        if (reply.ok) {
+          const rows = withJsonBody(await readBody(reply.body))?.models;
+          if (Array.isArray(rows)) for (const row of rows) {
+            if (normalizeNativeCodexModel(row)) merged.set(row.slug, row);
+          }
+        } else await reply.body?.cancel();
+      } catch { /* unreachable or incompatible peer */ }
+      if (!merged.size) return routeError(res, 503, 'model_catalog_unavailable', 'Check the linked Codex pool and its version.');
+      res.setHeader('x-maxpool-codex-link', link.id);
+    }
+    const candidates = link ? [] : localCandidates();
     // The raw catalog contains fields the Codex app needs beyond MaxPool's
     // normalized slug and reasoning controls. Cache each native account and
     // expose only its listed entitlements.
@@ -248,7 +266,35 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     return 200;
   }
 
-  async function inference(req, res, path, reqId, ctx) {
+  async function relay(req, res, path, reqId, ctx, link, body, streaming) {
+    const controller = new AbortController();
+    const abort = () => { if (!res.writableFinished) controller.abort(); };
+    res.once('close', abort);
+    try {
+      if (draining) return handoff(res);
+      ctx.account = link.name;
+      hooks.onRequestRouted?.(reqId, { account: link.name });
+      const upstream = await forwardNative(fetch, link.base + path, {
+        method: 'POST', headers: outboundHeaders(req, codexLinkHeaders(link)), body,
+      }, controller);
+      const events = upstream.ok && streaming;
+      const headers = codexResponseHeaders(upstream, events);
+      const buffer = events ? null : await boundedBody(upstream, controller);
+      hooks.onRequestFirstByte?.(reqId);
+      res.writeHead(upstream.status, headers);
+      if (events) await consumeStream(upstream, res, controller, () => {});
+      else res.end(buffer);
+      return upstream.status;
+    } catch {
+      if (res.destroyed) return null;
+      if (res.headersSent) { res.destroy(); return null; }
+      return routeError(res, 502, 'codex_link_error', 'The linked pool could not complete the Codex request.');
+    } finally {
+      res.off('close', abort);
+    }
+  }
+
+  async function inference(req, res, path, reqId, ctx, link, peerCaller) {
     if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') {
       return routeError(res, 415, 'unsupported_encoding', 'Send an uncompressed native Codex request.');
     }
@@ -265,9 +311,13 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     if (!data || typeof data.model !== 'string' || !MODEL_ID.test(data.model) || data.store === true || data.background === true) {
       return routeError(res, 400, 'invalid_request_error', 'Supply an entitled Codex model and a foreground request with store disabled.');
     }
+    const streaming = path === '/responses' && data.stream === true;
+    if (link) return relay(req, res, path, reqId, ctx, link, body, streaming);
     const metadata = req.headers['x-codex-turn-metadata'];
     const metadataThread = metadata && withJsonBody(metadata)?.thread_id;
-    const key = threadKey(req, data, path, typeof metadata === 'string' ? metadataThread : null);
+    const rawKey = threadKey(req, data, path, typeof metadata === 'string' ? metadataThread : null);
+    const key = peerCaller && rawKey
+      ? 'codex-wire:' + createHash('sha256').update(JSON.stringify([peerCaller, rawKey])).digest('hex') : rawKey;
     let identifiedSession = false;
     if (path === SEARCH_PATH) ctx.endAuxiliary = manager.routingService?.auxiliary();
     else if (manager.routingService) {
@@ -288,10 +338,9 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     }
     if (key && !owner) pendingThreads.add(key);
 
-    const streaming = path === '/responses' && data.stream === true;
     const info = { nativeCodexClient: true, onlyProvider: 'codex', profile: 'codex', codexCompatible: true,
       model: data.model, openAIModel: data.model, reasoningEffort: data.reasoning?.effort,
-      path: CODEX_CLIENT_BASE_PATH + path, sessionKey: key, affinityKey: key, caller: 'local-codex',
+      path: CODEX_CLIENT_BASE_PATH + path, sessionKey: key, affinityKey: key, caller: ctx.caller,
       stream: streaming, _service: ctx.service, identifiedSession, nativeCodexOwner: owner, nativeCodexCatalog: account => currentCatalog(account)?.normalized,
       weight: Math.max(1, Math.ceil(body.length / 32768)) };
     const excluded = new Set();
@@ -305,6 +354,10 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
         if (draining) return handoff(res);
         const lease = manager.acquireAccount(info, excluded);
         if (!lease) {
+          if (!owner && !localCandidates().length) {
+            return routeError(res, 400, 'codex_route_unavailable',
+              'No local Codex account is enabled. Choose Direct or reselect Pool in Maxbar to check for a linked account.');
+          }
           if (await redeemForRequest(req, res, info)) {
             if (controller.signal.aborted) return null;
             excluded.clear();
@@ -344,7 +397,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
           const send = () => {
             sentAt = Date.now();
             sentCredential = account.credential;
-            return forwardNative(fetchImpl, url, { method: 'POST', body, headers: outboundHeaders(req, account) }, controller);
+            return forwardNative(fetchImpl, url, { method: 'POST', body, headers: outboundHeaders(req, nativeCodexHeaders(account)) }, controller);
           };
           const sameAttemptGrant = () => isCurrent() && account.credential === sentCredential;
           // Once bytes can go upstream, a missing response does not prove they
@@ -472,25 +525,38 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
   }
 
   const route = async (req, res, reqId) => {
-    if (!listenerIsLocal) return routeError(res, 404, 'not_found', 'The native Codex route is available on a loopback-only MaxPool listener.');
-    if (!isLocalRequest(req) || !authorized(req.headers.authorization, config.proxy?.apiKey)) {
+    const url = new URL(req.url, 'http://localhost');
+    const peer = url.pathname.startsWith(PEER_BASE + '/');
+    const peerCaller = peer && codexPeerCaller(req, config.proxy);
+    if (peer && !peerCaller) return routeError(res, 401, 'authentication_error', 'A named pool link is required.');
+    if (!peer && !listenerIsLocal) return routeError(res, 404, 'not_found', 'The native Codex route is available on a loopback-only MaxPool listener.');
+    if (!peer && (!isLocalRequest(req) || !authorized(req.headers.authorization, config.proxy?.apiKey))) {
       return routeError(res, 401, 'authentication_error', 'The native Codex route requires the local owner pool key.');
     }
     if (draining) return handoff(res);
-    const url = new URL(req.url, 'http://localhost');
-    const path = url.pathname.slice(CODEX_CLIENT_BASE_PATH.length);
-    if (!url.pathname.startsWith(CODEX_CLIENT_BASE_PATH + '/')
+    const linked = LINKED_BASE.exec(url.pathname);
+    const base = peer ? PEER_BASE : linked ? linked[0].slice(0, -1) : CODEX_CLIENT_BASE_PATH;
+    const path = url.pathname.slice(base.length);
+    if (!url.pathname.startsWith(base + '/')
       || (path !== '/models' && !NATIVE_POST_URLS.has(path))) {
       return routeError(res, 404, 'not_found', 'Unknown native Codex operation.');
     }
     const method = path === '/models' ? 'GET' : 'POST';
     if (req.method !== method) return routeError(res, 405, 'method_not_allowed', 'This native Codex operation does not accept that method.', { allow: method });
-    if (path === '/models') return models(req, res, url.searchParams.get('client_version'));
-    const ctx = { account: null, status: null };
-    const request = { method, path: req.url, sessionKey: null, caller: 'local-codex' };
+    let link;
+    if (linked) {
+      link = codexLinks(manager).find(l => l.id === linked[1]);
+      if (!link) return routeError(res, 503, 'codex_link_unavailable', 'The selected Codex pool is offline.');
+    } else if (!peer && path === '/models' && url.searchParams.get('allow_link') === '1' && !localCandidates().length) {
+      const links = codexLinks(manager);
+      if (links.length === 1) link = links[0];
+    }
+    if (path === '/models') return models(req, res, url.searchParams.get('client_version'), link);
+    const ctx = { account: null, status: null, caller: peerCaller || 'local-codex' };
+    const request = { method, path: req.url, sessionKey: null, caller: ctx.caller };
     if (hooks.onRequestStart?.(reqId, request) === false) return handoff(res);
     try {
-      ctx.status = await inference(req, res, path, reqId, ctx);
+      ctx.status = await inference(req, res, path, reqId, ctx, link, peerCaller);
       return ctx.status;
     } finally {
       ctx.endAuxiliary?.();

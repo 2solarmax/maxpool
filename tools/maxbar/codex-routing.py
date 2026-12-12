@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import subprocess
@@ -13,6 +14,13 @@ import time
 
 
 PROVIDER = 'maxbar_pool'
+# Codex binds a saved thread to its provider ID. Let Codex resolve its native
+# endpoint and login, with no pool auth command, host or token in Direct mode.
+DIRECT = {
+    'name': 'OpenAI (Maxbar Direct)', 'wire_api': 'responses',
+    'requires_openai_auth': True, 'supports_websockets': True,
+    'supports_standalone_web_search': True,
+}
 MODELS_PATH = '/maxpool/codex/v1/models'
 CODEX_BUNDLES = (
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
@@ -122,7 +130,7 @@ def pool_config_path():
     return (legacy if not current.exists() and legacy.exists() else current).resolve()
 
 
-def pool_provider():
+def pool_provider(model=None):
     path = pool_config_path()
     try:
         proxy = json.loads(path.read_text())['proxy']
@@ -134,22 +142,28 @@ def pool_provider():
         if not isinstance(token, str) or not token or any(not 33 <= ord(char) <= 126 for char in token):
             raise ValueError
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        raise RoutingError('An authenticated loopback MaxPool listener is required') from error
-    connection = http.client.HTTPConnection(host, port, timeout=2)
+        raise RoutingError('Check the local MaxPool config and its proxy key') from error
+    connection = http.client.HTTPConnection(host, port, timeout=16)
     try:
-        connection.request('GET', MODELS_PATH, headers={'Authorization': 'Bearer ' + token})
+        connection.request('GET', MODELS_PATH + '?allow_link=1', headers={'Authorization': 'Bearer ' + token})
         reply = connection.getresponse()
         if reply.status != 200:
-            raise RoutingError('MaxPool Codex route is unavailable; start MaxPool and check account access')
+            raise RoutingError('Check the local Codex account or update both ends of the MaxPool link')
+        link = reply.getheader('x-maxpool-codex-link')
+        if link is not None and not re.fullmatch('[a-f0-9]{64}', link):
+            raise RoutingError('MaxPool returned an invalid Codex link')
         models = json.loads(reply.read(2_000_000)).get('models')
         if not isinstance(models, list) or not models:
-            raise RoutingError('MaxPool has no available local Codex models')
+            raise RoutingError('MaxPool has no available Codex models')
+        if model and not any(isinstance(row, dict) and row.get('slug') == model for row in models):
+            raise RoutingError('The selected Codex model is missing from MaxPool. Choose another model first.')
     except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException) as error:
         raise RoutingError('MaxPool Codex route is unavailable on this Mac') from error
     finally:
         connection.close()
     url_host = '[' + host + ']' if ':' in host else host
-    catalog = 'http://' + url_host + ':' + str(port) + MODELS_PATH
+    path_suffix = MODELS_PATH if not link else '/maxpool/codex/linked/' + link + '/v1/models'
+    catalog = 'http://' + url_host + ':' + str(port) + path_suffix
     return {
         'name': 'MaxPool', 'base_url': catalog[:-len('/models')], 'model_catalog_url': catalog,
         'wire_api': 'responses', 'supports_websockets': False,
@@ -196,18 +210,27 @@ def route(action, home):
             return 'Pool' if is_pool else 'Direct'
         if action == 'direct':
             if not is_pool:
+                # Repair an orphan left by older Maxbar releases. Never replace
+                # a foreign definition or change a user's custom default.
+                if definition is None and provider in (None, 'openai') and client.call(
+                    'thread/list', {'modelProviders': [PROVIDER], 'limit': 1}
+                )['data']:
+                    client.write(user, provider, DIRECT)
                 return 'Direct'
-            client.write(user, state.get('previousProvider'), None)
+            previous = state.get('previousProvider')
+            client.write(user, previous, DIRECT if previous in (None, 'openai') else None)
             state_path.unlink(missing_ok=True)
             return 'Direct'
-        if is_pool:
-            return 'Pool'
-        if definition is not None and not owned:
+        if definition is not None and not owned and definition != DIRECT:
             raise RoutingError('A different Codex provider already uses the Maxbar provider name')
         settings = client.call('modelProvider/list', {})
         if settings.get('canChangeDefault') is False:
             raise RoutingError('Codex provider selection is managed by policy')
-        next_definition = pool_provider()
+        next_definition = pool_provider(cfg.get('model'))
+        if is_pool:
+            if definition != next_definition:
+                raise RoutingError('Switch to Direct and back to Pool to select the new Codex route')
+            return 'Pool'
         save_state(state_path, {'previousProvider': provider, 'definition': next_definition})
         client.write(user, PROVIDER, next_definition)
         return 'Pool'

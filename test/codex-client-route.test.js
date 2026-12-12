@@ -470,3 +470,19 @@ test('missing native accounts give an actionable error without five-second quota
   assert.equal((await reply.json()).error.code, 'codex_route_unavailable');
   assert.equal(reply.headers.has('retry-after'), false);
 });
+
+test('link discovery requires opt-in and one secure, authenticated destination', async t => {
+  const mac = await createFixture(t, { accounts: [] });
+  const cloud = await createFixture(t);
+  const link = { name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(),
+    status: { accounts: [native('a')] } };
+  const headers = { authorization: 'Bearer owner-key' };
+  mac.am.poolLinks = [link];
+  assert.equal((await fetch(mac.url + '/models', { headers })).status, 503);
+  for (const links of [[link, { ...link, name: 'second' }], [{ ...link, key: null }],
+    [{ ...link, url: 'http://example.invalid' }], [{ ...link, probeDown: true }], [{ ...link, key: 'wrong' }]]) {
+    mac.am.poolLinks = links;
+    assert.equal((await fetch(mac.url + '/models?allow_link=1', { headers })).status, 503);
+  }
+  assert.equal(cloud.calls.length, 0);
+});

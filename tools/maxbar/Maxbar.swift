@@ -624,7 +624,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         title: "Codex routing: …", action: #selector(toggleCodexRouting), keyEquivalent: "")
 
     private lazy var codexNoteItem: NSMenuItem = {
-        let item = NSMenuItem(title: "Restart Codex, then start a new chat", action: nil, keyEquivalent: "")
+        let item = NSMenuItem(title: "Restart Codex, then reopen your chat", action: nil, keyEquivalent: "")
         item.isEnabled = false
         return item
     }()

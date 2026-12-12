@@ -54,3 +54,9 @@ jobs:
         run: bash tools/maxbar/build.sh
       - name: Built app exists
         run: test -x tools/maxbar/Maxbar.app/Contents/MacOS/Maxbar
+      - name: Codex routing and saved chat recovery
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex" --ignore-scripts @openai/codex@0.177.1
+          export PATH="$RUNNER_TEMP/codex/node_modules/.bin:$PATH"
+          codex --version
+          /usr/bin/python3 tools/maxbar/test_codex_routing.py

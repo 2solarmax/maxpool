@@ -1,5 +1,6 @@
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,17 +15,23 @@ import unittest
 class Catalog(BaseHTTPRequestHandler):
     authenticated = False
     served = []
+    link = None
+
+    def api_path(self):
+        return '/maxpool/codex/' + ('linked/' + type(self).link + '/' if type(self).link else '') + 'v1'
 
     def do_GET(self):
-        if urlsplit(self.path).path != '/maxpool/codex/v1/models':
+        if urlsplit(self.path).path not in ('/maxpool/codex/v1/models', self.api_path() + '/models'):
             return self.send_error(404)
         type(self).authenticated = self.headers.get('Authorization') == 'Bearer pool-fixture'
         self.send_response(200 if type(self).authenticated else 401)
+        if type(self).link and 'allow_link=1' in self.path:
+            self.send_header('x-maxpool-codex-link', type(self).link)
         self.end_headers()
         self.wfile.write(b'{"models":[{"slug":"gpt-6.2-sol"}]}')
 
     def do_POST(self):
-        if urlsplit(self.path).path != '/maxpool/codex/v1/responses':
+        if urlsplit(self.path).path != self.api_path() + '/responses':
             return self.send_error(404)
         if self.headers.get('Authorization') != 'Bearer pool-fixture':
             return self.send_error(401)
@@ -59,6 +66,7 @@ class CodexRoutingTest(unittest.TestCase):
         self.home = Path(self.sandbox.name)
         Catalog.authenticated = False
         Catalog.served = []
+        Catalog.link = None
         self.config = self.home / 'config.toml'
         self.pool = self.home / 'pool.json'
         self.api = ThreadingHTTPServer(('127.0.0.1', 0), Catalog)
@@ -109,6 +117,46 @@ class CodexRoutingTest(unittest.TestCase):
         before = self.config.read_bytes()
         self.pool.unlink()
         self.assertIn('MaxPool', self.run_helper('pool', succeeds=False))
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_direct_keeps_saved_pool_thread_resumable_with_codex_login(self):
+        self.config.write_text('model = "gpt-6.2-sol"\n')
+        Catalog.link = 'b' * 64
+        self.run_helper('pool')
+        client = runpy.run_path(str(self.helper))['CodexConfig']
+        cli = subprocess.run([shutil.which('codex'), 'exec', '--skip-git-repo-check', '--json', 'Test'],
+                             env=self.env, cwd=self.home, capture_output=True, text=True, timeout=25)
+        self.assertEqual(cli.returncode, 0, cli.stderr[-500:])
+        self.assertEqual(len(Catalog.served), 1)
+        tid = next(e['thread_id'] for e in map(json.loads, cli.stdout.splitlines()) if e['type'] == 'thread.started')
+        self.run_helper('direct')
+        self.assertNotIn('/maxpool/', self.config.read_text())
+        self.assertNotIn('plutil', self.config.read_text())
+        with client(shutil.which('codex'), self.home) as c:
+            self.assertEqual(c.call('modelProvider/list', {})['defaultProviderId'], 'openai')
+            info = c.read()['config']['model_providers']['maxbar_pool']
+            self.assertTrue(info['requires_openai_auth'])
+            self.assertNotIn('base_url', info)
+            resumed = c.call('thread/resume', {'threadId': tid, 'excludeTurns': True})
+            self.assertEqual(resumed['thread']['id'], tid)
+        self.assertEqual(self.run_helper('pool'), 'Pool')
+        self.assertEqual(self.run_helper('direct'), 'Direct')
+
+    def test_missing_model_leaves_direct_intact(self):
+        self.config.write_text('model = "unavailable"\n')
+        before = self.config.read_bytes()
+        self.assertIn('model', self.run_helper('pool', succeeds=False))
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_link_discovery_only_accepts_a_pool_id_on_the_same_listener(self):
+        self.config.write_text('model = "gpt-6.2-sol"\n')
+        Catalog.link = 'a' * 64
+        self.run_helper('pool')
+        self.assertIn('/maxpool/codex/linked/' + Catalog.link + '/v1', self.config.read_text())
+        self.run_helper('direct')
+        before = self.config.read_bytes()
+        Catalog.link = 'https://other.invalid'
+        self.run_helper('pool', succeeds=False)
         self.assertEqual(self.config.read_bytes(), before)
 
     def test_foreign_provider_with_reserved_name_is_preserved(self):
