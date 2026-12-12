@@ -265,7 +265,7 @@ test('a cloud row whose owner names no client is no assignee on the Mac either',
     process.stdout.write = s => { buf += s; return true; };
     try { tui._render(); } finally { Object.assign(process.stdout, saved); }
     const plain = buf.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
-    const line = plain.split(/\r?\n/).find(l => l.includes('a1 ☁'));
+    const line = plain.split(/\r?\n/).find(l => /^ {4}a1 /.test(l));
     assert.ok(line, 'the cloud row is on screen');
     assert.doesNotMatch(line, /Ahmed only|Assigned to *Ahmed/, 'an unresolved owner is never shown as the assignee');
     assert.match(line, /owner not found: Ahmed/, 'the note names the configured owner so it can be fixed');
