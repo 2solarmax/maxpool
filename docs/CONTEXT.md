@@ -64,6 +64,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-12 · #12 — Keep Maxbar running after the notification permission reply
+
+The arm64 build from #38 crashed twice on macOS 27.2.1 when the notification callback ran on a background queue. Swift checked the main actor inherited from the controller initializer. Mark the logging closure `@Sendable` so it can run on the system queue. Verify launch with notifications denied as well as the build and routing checks.
+
 ### 2026-12-12 · #11 — Linked Codex and saved Maxbar chats
 
 A Mac with only linked Codex accounts retried local 429s. Removing the provider on Direct also stranded saved chats because Codex binds them to their original provider ID.

@@ -555,7 +555,9 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         refreshCodexRouting()
         if simulatedOutageActive() { log("TEST: simulated outage is ON (expires by itself)") }
         log("Maxbar started (sleep \(awake ? "off" : "normal"), auto-join \(autoJoin ? "on" : "off"), hotspot \"\(hotspot)\")")
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, err in
+        // The system can deliver the reply on a background queue. This logger
+        // must not inherit MaxbarController's main-actor isolation.
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable granted, err in
             log("Notification permission: \(granted ? "granted" : "denied")\(err.map { " (\($0.localizedDescription))" } ?? "")")
         }
 
