@@ -266,15 +266,30 @@ var kPoolProxy: String {
 }
 let kPoolCA = NSHomeDirectory() + "/Library/Application Support/mkcert/rootCA.pem"
 
-/// Pool = settings.json env carries the maxpool proxy; Direct = neither key present.
-/// A missing settings.json is Direct (fresh install); an unparseable one is nil.
+/// The gate's live route switch (`pool` or `direct`), the file `maxpool route` also sets.
+/// Absent or unreadable reads as `pool`, as the gate itself reads it (rc-gate.js routeMode).
+let kGateRouteFile: String = {
+    if let explicit = ProcessInfo.processInfo.environment["RC_GATE_ROUTE_FILE"], !explicit.isEmpty { return explicit }
+    return NSHomeDirectory() + "/.config/rc-gate-route"
+}()
+
+func gateRouteIsDirect() -> Bool {
+    guard let data = FileManager.default.contents(atPath: kGateRouteFile),
+          let text = String(data: data, encoding: .utf8) else { return false }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines) == "direct"
+}
+
+/// Pool = settings.json env carries the maxpool proxy AND the gate's route switch is not
+/// `direct` (after `maxpool route direct` the gate sends everything to Anthropic, so the menu
+/// must not say Pool). Direct otherwise. A missing settings.json is Direct (fresh install);
+/// an unparseable one is nil. A click always writes both, so the two agree again.
 func claudeRoutingIsPool() -> Bool? {
     guard FileManager.default.fileExists(atPath: kClaudeSettings) else { return false }
     guard let data = FileManager.default.contents(atPath: kClaudeSettings),
           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return nil }
     let env = root["env"] as? [String: Any] ?? [:]
-    return env["HTTPS_PROXY"] as? String == kPoolProxy
+    return env["HTTPS_PROXY"] as? String == kPoolProxy && !gateRouteIsDirect()
 }
 
 /// What the menu tells the user after a Claude routing switch. claude-routing.py writes

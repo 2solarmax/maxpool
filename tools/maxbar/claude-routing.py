@@ -55,8 +55,9 @@ def restore_route(path, previous):
             path.unlink(missing_ok=True)
         else:
             write_atomic(path, previous, 0o600)
-    except OSError:
-        pass
+    except OSError as error:
+        # Said out loud: Maxbar shows this output, and the two files now disagree.
+        print(f'could not restore {path} after the settings write failed: {error}', file=sys.stderr)
 
 
 def main(argv):
@@ -74,8 +75,10 @@ def main(argv):
     route = route_file()
     try:
         previous = route.read_text(encoding='utf-8')
-    except OSError:
-        previous = None
+    except FileNotFoundError:
+        previous = None   # restoring means removing it again
+    # Any other read error propagates before anything is written: a route file that exists
+    # but cannot be read must never be deleted by a rollback.
     write_atomic(route, mode + '\n', 0o600)
     try:
         write_atomic(path, updated, permissions)

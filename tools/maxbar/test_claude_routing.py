@@ -96,5 +96,32 @@ class ClaudeRoutingHelper(unittest.TestCase):
         self.assertEqual(self.route.read_text(), 'direct\n')
 
 
+    def test_settings_write_failure_removes_a_route_file_that_did_not_exist(self):
+        self.write_settings('{}\n')
+        self.route.parent.mkdir(parents=True)
+        self.settings.parent.chmod(0o500)
+        self.addCleanup(self.settings.parent.chmod, 0o700)
+        if os.access(self.settings.parent, os.W_OK):
+            self.skipTest('directory permissions are not enforced here')
+        result = self.run_helper('pool', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.route.exists(), 'the rollback removes the route file it created')
+
+    def test_an_unreadable_route_file_aborts_before_anything_is_written(self):
+        original = '{"theme": "dark"}\n'
+        self.write_settings(original)
+        self.route.parent.mkdir(parents=True)
+        self.route.write_text('direct\n')
+        self.route.chmod(0o000)
+        self.addCleanup(self.route.chmod, 0o600)
+        if os.access(self.route, os.R_OK):
+            self.skipTest('file permissions are not enforced here')
+        result = self.run_helper('pool', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.route.chmod(0o600)
+        self.assertEqual(self.route.read_text(), 'direct\n', 'never deleted or replaced')
+        self.assertEqual(self.settings.read_text(), original)
+
+
 if __name__ == '__main__':
     unittest.main()
