@@ -266,20 +266,49 @@ var kPoolProxy: String {
 }
 let kPoolCA = NSHomeDirectory() + "/Library/Application Support/mkcert/rootCA.pem"
 
-/// Pool = settings.json env carries the maxpool proxy; Direct = neither key present.
-/// A missing settings.json is Direct (fresh install); an unparseable one is nil.
+/// The gate's live route switch (`pool` or `direct`), the file `maxpool route` also sets.
+/// Absent or unreadable reads as `pool`, as the gate itself reads it (rc-gate.js routeMode).
+let kGateRouteFile: String = {
+    if let explicit = ProcessInfo.processInfo.environment["RC_GATE_ROUTE_FILE"], !explicit.isEmpty { return explicit }
+    return NSHomeDirectory() + "/.config/rc-gate-route"
+}()
+
+func gateRouteIsDirect() -> Bool {
+    guard let data = FileManager.default.contents(atPath: kGateRouteFile),
+          let text = String(data: data, encoding: .utf8) else { return false }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines) == "direct"
+}
+
+/// Pool = settings.json env carries the maxpool proxy AND the gate's route switch is not
+/// `direct` (after `maxpool route direct` the gate sends everything to Anthropic, so the menu
+/// must not say Pool). Direct otherwise. A missing settings.json is Direct (fresh install);
+/// an unparseable one is nil. A click always writes both, so the two agree again.
 func claudeRoutingIsPool() -> Bool? {
     guard FileManager.default.fileExists(atPath: kClaudeSettings) else { return false }
     guard let data = FileManager.default.contents(atPath: kClaudeSettings),
           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return nil }
     let env = root["env"] as? [String: Any] ?? [:]
-    return env["HTTPS_PROXY"] as? String == kPoolProxy
+    return env["HTTPS_PROXY"] as? String == kPoolProxy && !gateRouteIsDirect()
+}
+
+/// What the menu tells the user after a Claude routing switch. claude-routing.py writes
+/// the settings file and the rc-gate route switch (~/.config/rc-gate-route, the file
+/// `maxpool route` also sets). The gate re-reads the switch on every request, so open chats
+/// that already go through the gate move in both directions with no restart. Only a Claude
+/// process started without HTTPS_PROXY cannot join the gate until it restarts (Pool).
+func claudeRoutingNote(isPool: Bool?) -> String? {
+    switch isPool {
+    case .some(true):  return "Applies to open chats now. Restart Claude once if it was started without the proxy"
+    case .some(false): return "Applies to open chats now"
+    case .none:        return nil
+    }
 }
 
 /// Read-modify-write via python so every other key keeps its order and formatting
 /// (the file round-trips byte-exact through json indent=2, ensure_ascii=False).
-/// Atomic: write a sibling temp file with the same mode, then rename over.
+/// Atomic: write a sibling temp file with the same mode, then rename over. The helper
+/// also sets the gate's route switch and rolls it back if the settings write fails.
 func setClaudeRouting(pool: Bool) -> String? {
     guard let helper = Bundle.main.path(forResource: "claude-routing", ofType: "py") else {
         return "Claude routing helper is missing"
@@ -617,7 +646,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         title: "Claude routing: …", action: #selector(toggleClaudeRouting), keyEquivalent: "")
 
     private lazy var claudeNoteItem: NSMenuItem = {
-        let i = NSMenuItem(title: "Takes effect when the Claude app is next restarted", action: nil, keyEquivalent: "")
+        let i = NSMenuItem(title: claudeRoutingNote(isPool: true) ?? "", action: nil, keyEquivalent: "")
         i.isEnabled = false
         return i
     }()
@@ -626,7 +655,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         title: "Codex routing: …", action: #selector(toggleCodexRouting), keyEquivalent: "")
 
     private lazy var codexNoteItem: NSMenuItem = {
-        let item = NSMenuItem(title: "Restart Codex, then reopen your chat", action: nil, keyEquivalent: "")
+        let item = NSMenuItem(title: "New chats use this now. Open chats keep their route", action: nil, keyEquivalent: "")
         item.isEnabled = false
         return item
     }()
@@ -1167,11 +1196,15 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         errorItem.isHidden = lastError == nil
         if let err = lastError { errorItem.title = "! \(err)" }
         screenLockItem.state = lockOnLid ? .on : .off
-        switch claudeRoutingIsPool() {
+        let claudeIsPool = claudeRoutingIsPool()
+        switch claudeIsPool {
         case .some(true):  claudeRoutingItem.title = "Claude routing: Pool (click for Direct)"
         case .some(false): claudeRoutingItem.title = "Claude routing: Direct (click for Pool)"
         case .none:        claudeRoutingItem.title = "Claude routing: settings unreadable"
         }
+        let claudeNote = claudeRoutingNote(isPool: claudeIsPool)
+        claudeNoteItem.isHidden = claudeNote == nil
+        if let claudeNote { claudeNoteItem.title = claudeNote }
         codexRoutingItem.isEnabled = codexRoutingMode != nil && !codexRoutingBusy
         switch codexRoutingMode {
         case "Pool":   codexRoutingItem.title = "Codex routing: Pool (click for Direct)"
