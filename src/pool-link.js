@@ -154,6 +154,7 @@ export async function fetchRemoteStatus(url, key, { fetchFn = fetch, timeoutMs =
   try {
     const res = await fetchFn(`${String(url).replace(/\/+$/, '')}/maxpool/status`, {
       headers: key ? { 'x-api-key': key } : {},
+      redirect: 'error',
       signal: ctl.signal,
       cache: 'no-store',
     });

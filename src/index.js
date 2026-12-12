@@ -700,13 +700,14 @@ async function serverWorkerCommand() {
 
   // Providers and team mirrors load after the AccountManager exists. A Mac
   // with an authenticated loopback listener may have no local grants at all.
-  const linkOnly = ['127.0.0.1', 'localhost', '::1'].includes(config.proxy?.host || '127.0.0.1')
-    && config.proxy?.apiKey && Array.isArray(config.pools) && config.pools.some(p => {
+  const hasProviders = Array.isArray(config.providers) && config.providers.length > 0;
+  const secureLinks = ['127.0.0.1', 'localhost', '::1'].includes(config.proxy?.host || '127.0.0.1')
+    && config.proxy?.apiKey && Array.isArray(config.pools) ? config.pools.filter(p => {
       if (!p?.name || !p.url || !(p.key || p.keySecret)) return false;
       try { codexPoolEndpoint(p.url, '/maxpool/status'); return true; }
       catch { return false; }
-    });
-  const hasOtherSources = linkOnly || (Array.isArray(config.providers) && config.providers.length > 0);
+    }) : [];
+  const hasOtherSources = hasProviders || secureLinks.length > 0;
   if (config.accounts.length === 0 && !hasOtherSources) {
     console.error('No accounts configured.\n');
     console.error('Add an account first:');
@@ -831,7 +832,9 @@ async function serverWorkerCommand() {
   if (Array.isArray(config.pools) && config.pools.length > 0) {
     try {
       const { PoolLink } = await import('./pool-link.js');
-      const defs = config.pools.filter(p => p && p.name && p.url);
+      // Link-only startup must only resolve keys and poll the validated links.
+      const defs = accounts.length === 0 && !hasProviders
+        ? secureLinks : config.pools.filter(p => p && p.name && p.url);
       const secretNames = defs.map(p => p.keySecret).filter(Boolean);
       let resolved = {};
       if (secretNames.length) {

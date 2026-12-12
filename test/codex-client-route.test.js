@@ -488,7 +488,8 @@ test('a Mac with just a team link boots and completes a native turn through its 
   const port = socket.address().port;
   await writeFile(config, JSON.stringify({
     proxy: { host: '127.0.0.1', port, apiKey: 'owner-key' }, updateCheck: false, accounts: [], providers: [],
-    pools: [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin }],
+    pools: [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin },
+      { name: 'unsafe', key: 'unused', url: 'http://example.invalid' }],
   }));
   await new Promise(resolve => socket.close(resolve));
   const child = spawn(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url)), 'server'],
@@ -510,6 +511,8 @@ test('a Mac with just a team link boots and completes a native turn through its 
     if (!catalog) continue;
     await catalog.text();
     if (!catalog.ok) continue;
+    const status = await fetch(`http://127.0.0.1:${port}/maxpool/status`, { headers: { 'x-api-key': 'owner-key' } });
+    assert.deepEqual((await status.json()).pools.map(p => p.name), ['team']);
     const id = catalog.headers.get('x-maxpool-codex-link');
     const result = await response(`${root}/linked/${id}/v1`);
     assert.equal(result.status, 200);

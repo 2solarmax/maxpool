@@ -11,6 +11,20 @@ import {
 function listen(server) { return new Promise(r => server.listen(0, '127.0.0.1', () => r(server.address().port))); }
 function close(server) { return new Promise(r => server.close(r)); }
 
+test('authenticated status polls never forward a key to a redirect target', async t => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === '/maxpool/status') res.writeHead(302, { location: '/elsewhere' });
+    res.end('{}');
+  });
+  const port = await listen(server);
+  t.after(() => close(server));
+  const result = await fetchRemoteStatus(`http://127.0.0.1:${port}`, 'test-key');
+  assert.equal(result.ok, false);
+  assert.deepEqual(seen, ['/maxpool/status']);
+});
+
 // A REMOTE pool stub: key-gated /maxpool/status with one Claude oauth row (uuid U1)
 // and one GLM provider row (fingerprint FP), plus /v1/messages that answers 200
 // only with the right key and records the hop header.
