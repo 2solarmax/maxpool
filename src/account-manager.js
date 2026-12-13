@@ -1563,7 +1563,10 @@ export class AccountManager {
       if (r === account || !r.remote || r.remote.linkName !== account.remote.linkName) continue;
       if (excludedIndexes.has(r.index) || perPersonFamily(r) !== family || names.includes(r.remote.remoteName)) continue;
       if (!this._matchesRequest(r, profile, requestInfo)) continue;
-      if (!this._isAvailable(r, { allowWeeklyReserve: true, allowWeeklyCritical: false, model: this._availabilityModel(r, requestInfo), now })) continue;
+      // A critical row joins on the same situational unlock the picker applies (a weekly
+      // window about to reset, pressure, peak); the cloud then weighs it with its own cost.
+      const critUnlock = this._criticalUnlock(r, requestInfo, excludedIndexes, null, now);
+      if (!this._isAvailable(r, { allowWeeklyReserve: true, allowWeeklyCritical: !!critUnlock, model: this._availabilityModel(r, requestInfo), now })) continue;
       if (this._effectivePriority(r, requestInfo, now) !== priority) continue;
       if (this._softCooling(r, now) || this._pinBusyForNew(r, now)) continue;
       names.push(r.remote.remoteName);
