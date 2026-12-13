@@ -40,3 +40,18 @@ test('a critical linked row days from its reset stays out of the set', () => {
   const { am, pick, now } = linked({ unified7d: 0.96, unified7dReset: Date.now() + 3 * 24 * 60 * MIN });
   assert.deepEqual(am.linkEligibleNames(pick, { ...REQ }, new Set(), now), ['pick']);
 });
+
+test('GLM: a fresh 95% weekly mirror near reset joins, but a stale one does not', () => {
+  const now = Date.now();
+  const glm = (name, week, probe) => ({ name, type: 'provider', provider: 'zai', enabled: true, status: 'active',
+    quota: { providerSes: 0.01, providerWk: week, providerWkReset: now + 10 * MIN, lastProbeOkAt: probe } });
+  const am = new AccountManager([], 0.9, { routingMode: 'balance' });
+  am.perPerson.setSources({ getConfig: () => ({ enabled: true }) });
+  am.syncRemoteMirrors({ name: 'team', url: 'http://127.0.0.1:9', key: 'k', lastOkAt: now, lastError: null,
+    status: { accounts: [glm('pick', 0.2, now), glm('fresh', 0.95, now), glm('stale', 0.95, now - 3 * 86400_000)] } });
+  const pick = am.accounts.find(a => a.remote?.remoteName === 'pick');
+  const fresh = am.accounts.find(a => a.remote?.remoteName === 'fresh');
+  assert.ok(pick && fresh);
+  assert.equal(fresh.quota.providerWk, 0.95);
+  assert.deepEqual(am.linkEligibleNames(pick, { profile: 'all', path: '/v1/messages' }, new Set(), now), ['pick', 'fresh']);
+});
