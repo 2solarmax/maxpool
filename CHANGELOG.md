@@ -5,6 +5,19 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.139] - 2026-12-13
+
+### Changed
+
+- A dying weekly window joins the negotiated set
+- Build the pre-reset fixture from real mirrors; prove red on main code
+
+### Fixed
+
+- Offer a weekly window about to reset in the negotiated set
+- Offer weekly-critical rows in the pre-reset window only
+- Check only the pre-reset window, no pressure scan in the link path
+
 ## [1.24.138] - 2026-12-12
 
 ### Added
