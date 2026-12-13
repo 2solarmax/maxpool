@@ -9,11 +9,11 @@ import { AccountManager } from '../src/account-manager.js';
 const MIN = 60_000;
 const REQ = { profile: 'claude', path: '/v1/messages' };
 
-function linked(siblingQuota) {
+function linked(siblingQuota, scheduler = {}) {
   const now = Date.now();
   const row = (name, quota) => ({ name, type: 'oauth', accountUuid: `U-${name}`, enabled: true, status: 'active',
     quota: { unified5h: 0.1, unified7d: 0.2, lastProbeOkAt: now, ...quota } });
-  const am = new AccountManager([], 0.9, { routingMode: 'balance' });
+  const am = new AccountManager([], 0.9, { routingMode: 'balance', ...scheduler });
   am.perPerson.setSources({ getConfig: () => ({ enabled: true }) });
   const link = { name: 'team', url: 'http://127.0.0.1:9', key: 'k', lastOkAt: now, lastError: null,
     status: { accounts: [row('pick', {}), row('sib', siblingQuota)] } };
@@ -38,6 +38,12 @@ test('a critical linked row inside its pre-reset window is offered to the cloud'
 
 test('a critical linked row days from its reset stays out of the set', () => {
   const { am, pick, now } = linked({ unified7d: 0.96, unified7dReset: Date.now() + 3 * 24 * 60 * MIN });
+  assert.deepEqual(am.linkEligibleNames(pick, { ...REQ }, new Set(), now), ['pick']);
+});
+
+test('pressure alone never admits a critical linked row (only the pre-reset window does)', () => {
+  const { am, pick, sib, now } = linked({ unified7d: 0.96, unified7dReset: Date.now() + 3 * 24 * 60 * MIN }, { criticalPressureUnlockRoutes: 99 });
+  assert.equal(am._criticalUnlock(sib, { ...REQ }, new Set(), null, now)?.reason, 'pressure', 'the picker would unlock it for pressure');
   assert.deepEqual(am.linkEligibleNames(pick, { ...REQ }, new Set(), now), ['pick']);
 });
 

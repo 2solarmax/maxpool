@@ -1566,7 +1566,7 @@ export class AccountManager {
       // A critical row joins only while its weekly window is about to reset (the picker's
       // prereset unlock); the cloud then weighs it with its own cost. Pressure and peak stay
       // the cloud's call: this pool's view of a mirror's load is partial.
-      const prereset = this._criticalUnlock(r, requestInfo, excludedIndexes, null, now)?.reason === 'prereset';
+      const prereset = this._weeklyRawState(r) === 'critical' && this._preresetUnlock(r, now) != null;
       if (!this._isAvailable(r, { allowWeeklyReserve: true, allowWeeklyCritical: prereset, model: this._availabilityModel(r, requestInfo), now })) continue;
       if (this._effectivePriority(r, requestInfo, now) !== priority) continue;
       if (this._softCooling(r, now) || this._pinBusyForNew(r, now)) continue;
@@ -5896,6 +5896,22 @@ export class AccountManager {
    * above a lightly-loaded reserve one (its capPenalty is unbounded) — that's intended
    * load-spread, not a violation of "healthy first".
    */
+  /** The prereset half of _criticalUnlock: the weekly window resets within
+   *  criticalPreResetHours and the reading is fresh. No pressure scan, no memo write. */
+  _preresetUnlock(account, now = Date.now()) {
+    const hours = this.scheduler.criticalPreResetHours ?? 0;
+    if (!(hours > 0)) return null;
+    const q = account.quota;
+    const resetAt = account.type === 'provider' ? q.providerWkReset : q.unified7dReset;
+    const etaMs = resetAt != null ? resetAt - now : null;
+    // Stamp freshness: a header or probe reading within max(2 probe intervals,
+    // the window itself). Without this, quotaProbeSeconds=0 + an idle account can
+    // carry a days-old future stamp and fire the drain far too early.
+    const probeInterval = this.quotaProbeIntervalMs || 60_000;
+    const freshBy = q.lastProbeOkAt != null && (now - q.lastProbeOkAt) < Math.max(2 * probeInterval, hours * 3600_000);
+    return etaMs != null && etaMs > 0 && etaMs <= hours * 3600_000 && freshBy ? { reason: 'prereset', etaMs } : null;
+  }
+
   /**
    * Situational CRITICAL unlock (2026-08-24). Returns null or { reason, etaMs }:
    *  - 'prereset'  — the account's weekly reset lands inside criticalPreResetHours.
@@ -5915,20 +5931,8 @@ export class AccountManager {
     const state = this._weeklyRawState(account);
     if (state !== 'critical') return null;
 
-    const hours = this.scheduler.criticalPreResetHours ?? 0;
-    if (hours > 0) {
-      const q = account.quota;
-      const resetAt = account.type === 'provider' ? q.providerWkReset : q.unified7dReset;
-      const etaMs = resetAt != null ? resetAt - now : null;
-      // Stamp freshness: a header or probe reading within max(2 probe intervals,
-      // the window itself). Without this, quotaProbeSeconds=0 + an idle account can
-      // carry a days-old future stamp and fire the drain far too early.
-      const probeInterval = this.quotaProbeIntervalMs || 60_000;
-      const freshBy = q.lastProbeOkAt != null && (now - q.lastProbeOkAt) < Math.max(2 * probeInterval, hours * 3600_000);
-      if (etaMs != null && etaMs > 0 && etaMs <= hours * 3600_000 && freshBy) {
-        return { reason: 'prereset', etaMs };
-      }
-    }
+    const pre = this._preresetUnlock(account, now);
+    if (pre) return pre;
 
     const routes = this.scheduler.criticalPressureUnlockRoutes;
     if (routes != null && routes >= 0 && this._pressureEligibleRoutes(requestInfo, excludedIndexes, now) <= routes) {
