@@ -273,10 +273,11 @@ test('silence releases the prefix at the deadline and retains the pending read',
   assert.equal(fixture.calls.length, 1);
 });
 
-// Empty startup events flushed by the silent hold are not a reply. A drop right
-// after them is still a drop before the reply started: retried, and described that way.
-// The hold itself is 20 s, so this test carries the same longer timeout as the silence test above.
-test('a drop after only the empty startup events is retried and is not called an interruption', { timeout: 35_000 }, async t => {
+// Empty startup events flushed at the end of the silent hold are not a reply. Once
+// they are sent the turn cannot be retried (bytes have left), so what the client can
+// honestly get is the right message: a drop BEFORE the reply started, never an
+// interruption. Before the hold ends the same drop is retried (the case above).
+test('direct: a drop after only the empty startup events is a drop before the reply, not an interruption', { timeout: 35_000 }, async t => {
   let prefixReadAt = null;
   let prefixRead = null;
   const read = new Promise(resolve => { prefixRead = resolve; });
@@ -285,6 +286,7 @@ test('a drop after only the empty startup events is retried and is not called an
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test' },
     body: requestBody(), signal: AbortSignal.timeout(33_000),
   });
+  assert.equal(response.status, 200);
   const reader = response.body.getReader();
   let text = '';
   const received = (async () => {
@@ -294,16 +296,18 @@ test('a drop after only the empty startup events is retried and is not called an
       text += Buffer.from(value).toString();
     }
   })();
-  // The proxy holds the empty prefix for 20 s and then flushes it. Cut the upstream
-  // once that hold has certainly ended, with nothing but the prefix sent so far.
-  await Promise.race([read, new Promise((_resolve, reject) => setTimeout(() => reject(new Error('the proxy never read the prefix')), 8_000).unref?.())]);
+  await Promise.race([read, new Promise((_resolve, reject) => { setTimeout(() => reject(new Error('the proxy never read the prefix')), 8_000).unref?.(); })]);
+  // The proxy holds the empty prefix for 20 s, then writes it. Cut the upstream once
+  // that hold has certainly ended: only the empty startup events have reached the client.
   await new Promise(resolve => setTimeout(resolve, Math.max(0, prefixReadAt + 20_600 - Date.now())));
   fixture.cut();
   await received;
   assert.equal(fixture.reset.fired, true, 'the upstream was really cut');
-  assert.doesNotMatch(text, /The reply was interrupted/);
-  assert.equal(fixture.calls.length, 2, 'the turn is retried on another account');
-  assert.ok(text.includes('msg_fixture_clean'), 'the client receives the clean reply');
+  assert.equal(fixture.calls.length, 1, 'bytes have left: the turn is not replayed');
+  assert.match(text, /The connection dropped before the reply started/, text.slice(0, 300));
+  assert.doesNotMatch(text, /The reply was interrupted/, 'no answer was shown, so nothing was interrupted');
+  assert.doesNotMatch(text, /every account/i);
+  assert.doesNotMatch(text, /msg_fixture_clean/);
 });
 
 test('linked: a transport failure before delivery is not reported as capacity', options, async t => {

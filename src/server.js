@@ -2035,6 +2035,9 @@ async function forwardRequest(
                 }
                 linkAnswered = scan.payload;
               }
+              // The same mark the direct path sets: answer content has reached this
+              // relay. Before it, a drop is a drop before the reply started.
+              if (linkAnswered) requestInfo._answerDelivered = true;
               // The conversation now lives on this row, and its usage is read off the relayed
               // bytes — figures only, never a booking. With the switch off it is noted on the
               // first 2xx byte exactly as v1.24.136 did (a keep-alive included); with the switch
