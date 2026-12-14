@@ -5973,6 +5973,10 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   // first write is its first deliverable byte, as before.
   const sseStream = /text\/event-stream/i.test(responseHeaders?.['content-type'] || '');
   const answerScan = { buf: '', payload: false, account: null, decoder: new TextDecoder() };
+  // True while what is on its way to the client is only the empty startup events: from
+  // the moment the hold is armed until a chunk with real content is written. The error
+  // wording asks one question, did the reply begin, and these events do not begin it.
+  let onlyStartupSoFar = false;
   const carriesAnswer = (chunk) => {
     if (!sseStream) return true;
     scanAnswerChunk(answerScan, typeof chunk === 'string' ? chunk : answerScan.decoder.decode(chunk, { stream: true }), true);
@@ -5983,12 +5987,15 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
     // on headers, never on a ping, never on an error frame alone): the claim, last use,
     // return home and served line.
+    // What the client has really been shown, for the one question the error wording asks:
+    // did the reply begin? An event scan counts the empty startup events as payload, so
+    // the one write that releases them from the silent hold is named here instead.
+    if (onlyStartupSoFar && !isEmptyThinkingPrefix(chunk, { phase: 'start' })) onlyStartupSoFar = false;
+    if (status < 300 && !onlyStartupSoFar && carriesAnswer(chunk)) {
+      requestInfo._answerDeliveredAt = attemptSeq;
+    }
     if (!ppBooked && status < 300 && carriesAnswer(chunk)) {
       ppBooked = true;
-      // What the client has really been shown. Empty startup events and keep-alives
-      // flushed ahead of an answer are not a reply: a drop after them is still a drop
-      // before the reply started, and must be described that way.
-      requestInfo._answerDeliveredAt = attemptSeq;
       const pending = requestInfo._ppPending;
       if (pending?.account && pending.account.index === accountIndex) accountManager.commitPerPersonServed?.(requestInfo, pending.account);
     }
@@ -6132,6 +6139,7 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
             && value.byteLength < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
             && !clientHasRealBytes(res, requestInfo) && isEmptyThinkingPrefix(value, thinkingPrefix)) {
           requestInfo._emptyThinkingHoldUsed = true;
+          onlyStartupSoFar = true;
           thinkingChunks = [value];
           thinkingBytes = value.byteLength;
           continue;

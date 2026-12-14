@@ -31,3 +31,21 @@ test('the interrupted wording is chosen by answer content delivered by this atte
   assert.ok(answered > 0 && answered < relay && relay - answered < 400, 'relay: set only once answer content arrived');
   assert.doesNotMatch(SRC, /_answerDelivered\b(?!At)/, 'no request-wide mark remains');
 });
+
+// The empty startup events released from the silent hold are not the reply beginning, so
+// they must not set the mark. A plain event scan counts them as payload (they carry a
+// message_start), which is why the writer names them separately.
+test('the empty startup events released from the silent hold do not mark the reply as begun', () => {
+  const writer = SRC.indexOf('const realWrite = (chunk) => {');
+  const setter = SRC.indexOf('requestInfo._answerDeliveredAt = attemptSeq;');
+  assert.ok(writer > 0 && setter > writer && setter - writer < 1200, 'the mark is set inside the writer');
+  const body = SRC.slice(writer, setter);
+  assert.match(body, /if \(onlyStartupSoFar && !isEmptyThinkingPrefix\(chunk, \{ phase: 'start' \}\)\) onlyStartupSoFar = false;/,
+    'the writer drops the startup-only state as soon as a chunk carries more than startup events');
+  assert.match(body, /status < 300 && !onlyStartupSoFar && carriesAnswer\(chunk\)/,
+    'and sets the mark only for a chunk that is not startup-only and carries answer content');
+  const armed = SRC.indexOf('onlyStartupSoFar = true;');
+  const holdArmed = SRC.indexOf('requestInfo._emptyThinkingHoldUsed = true;');
+  assert.ok(armed > 0 && Math.abs(armed - holdArmed) < 200, 'the state is armed exactly when the silent hold is armed');
+  assert.equal(SRC.split('onlyStartupSoFar = true;').length - 1, 1, 'armed in one place only');
+});
