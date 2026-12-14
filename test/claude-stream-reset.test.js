@@ -41,7 +41,7 @@ const requestBody = (tools) => JSON.stringify({
 });
 const url = (port) => `http://127.0.0.1:${port}`;
 
-async function boot(t, { prefix, linked = false, onPrefix } = {}) {
+async function boot(t, { prefix, linked = false, onPrefix, partialThenCutSecond } = {}) {
   const cleanup = [];
   t.after(async () => { for (const fn of cleanup.reverse()) await fn(); });
   const origins = new Set();
@@ -64,6 +64,7 @@ async function boot(t, { prefix, linked = false, onPrefix } = {}) {
     assert.ok(origins.has(target.origin), 'fixture fetches must stay on its loopback servers');
     const response = await realFetch(input, init);
     if (target.origin !== upstreamUrl || response.headers.get('x-fixture-reset') !== '1') return response;
+    if (partialThenCutSecond && reset.status != null) return response;   // observe only the marked (second) response
     reset.status = response.status;
     reset.contentType = response.headers.get('content-type');
     const getReader = response.body.getReader.bind(response.body);
@@ -96,6 +97,25 @@ async function boot(t, { prefix, linked = false, onPrefix } = {}) {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     calls.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (partialThenCutSecond && calls.length === 1) {
+      // A real answer begins, then the upstream closes mid-reply without finishing it.
+      res.writeHead(200, SSE);
+      res.write(messageStart('msg_fixture_partial') + textBlock(0, 'A real beginning'));
+      setTimeout(() => res.destroy(), 20);
+      return;
+    }
+    if (partialThenCutSecond && calls.length === 2) {
+      const socket = req.socket;
+      finishStream = tail => res.end(tail);
+      cutSocket = () => {
+        setTimeout(() => { reset.fired = true; socket.destroy(); }, 30);
+      };
+      res.once('close', () => clearTimeout());
+      res.writeHead(200, { ...SSE, 'x-fixture-reset': '1' });
+      res.flushHeaders();
+      res.write(prefix);
+      return;
+    }
     if (prefix !== undefined && calls.length === 1) {
       const socket = req.socket;
       finishStream = tail => res.end(tail);
@@ -308,6 +328,18 @@ test('direct: a drop after only the empty startup events is a drop before the re
   assert.doesNotMatch(text, /The reply was interrupted/, 'no answer was shown, so nothing was interrupted');
   assert.doesNotMatch(text, /every account/i);
   assert.doesNotMatch(text, /msg_fixture_clean/);
+});
+
+// An attempt is judged on what IT delivered. The first attempt below really was
+// interrupted after answer text reached the client; that is the only error, since bytes
+// have left and nothing may be replayed. The mark must never outlive its attempt.
+test('direct: real answer text then a drop is an interruption, and is never replayed', options, async t => {
+  const fixture = await boot(t, { prefix: failedPrefix, partialThenCutSecond: true });
+  const reply = await post(fixture);
+  assert.equal(fixture.calls.length, 1, 'an attempt that delivered answer text is never replayed');
+  assert.match(reply.text, /A real beginning/, 'the client keeps the answer text it was shown');
+  assert.match(reply.text, /The reply was interrupted/, 'and is told the reply was interrupted');
+  assert.doesNotMatch(reply.text, /every account/i);
 });
 
 test('linked: a transport failure before delivery is not reported as capacity', options, async t => {

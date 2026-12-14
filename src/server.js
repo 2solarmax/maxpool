@@ -1358,6 +1358,9 @@ async function forwardRequest(
 ) {
   const configuredAttempts = Number(retryConfig.maxAttemptsPerRequest) || accountManager.accounts.length;
   const maxAttempts = Math.max(1, configuredAttempts);
+  // Which attempt of this request this step is. A step is judged on what ITS OWN
+  // attempt delivered to the client, never on an earlier one's.
+  const attempt = requestInfo._attemptSeq = (requestInfo._attemptSeq ?? 0) + 1;
   // A body REPAIR (strip a block, convert a tool pair, downgrade effort) is not an
   // account failover — it re-sends a FIXED body and consumes no account. Charging both
   // to one budget sized by ACCOUNT COUNT meant a 1-account fleet could never repair
@@ -2035,9 +2038,9 @@ async function forwardRequest(
                 }
                 linkAnswered = scan.payload;
               }
-              // The same mark the direct path sets: answer content has reached this
-              // relay. Before it, a drop is a drop before the reply started.
-              if (linkAnswered) requestInfo._answerDelivered = true;
+              // Answer content has reached this relay's client. Kept per attempt: a later
+              // attempt starts clean, since this request may have failed over after it.
+              if (linkAnswered) requestInfo._answerDeliveredAt = attempt;
               // The conversation now lives on this row, and its usage is read off the relayed
               // bytes — figures only, never a booking. With the switch off it is noted on the
               // first 2xx byte exactly as v1.24.136 did (a keep-alive included); with the switch
@@ -3354,7 +3357,7 @@ async function forwardRequest(
       // (M3 — cumulative interim deltas must not be summed).
       const discardedPrefix = {};
       try {
-        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber, discardedPrefix);
+        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber, discardedPrefix, attempt);
       } finally {
         const capacity = discardedPrefix.usage ?? requestInfo;
         accountManager.accrueCapacity?.(account.index, {
@@ -3648,7 +3651,7 @@ async function forwardRequest(
           retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
         );
       }
-      const interrupted = requestInfo._answerDelivered === true;
+      const interrupted = requestInfo._answerDeliveredAt === attempt;
       if (interrupted) logFailedAttempt(account.name, transientKind, 'interrupted after output', 'surfaced');
       const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
@@ -5911,7 +5914,7 @@ function totalLen(chunks) {
   return n;
 }
 
-async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null, discardedPrefix = {}) {
+async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null, discardedPrefix = {}, attemptSeq = null) {
   const reader = webStream.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
@@ -5985,7 +5988,7 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
       // What the client has really been shown. Empty startup events and keep-alives
       // flushed ahead of an answer are not a reply: a drop after them is still a drop
       // before the reply started, and must be described that way.
-      requestInfo._answerDelivered = true;
+      requestInfo._answerDeliveredAt = attemptSeq;
       const pending = requestInfo._ppPending;
       if (pending?.account && pending.account.index === accountIndex) accountManager.commitPerPersonServed?.(requestInfo, pending.account);
     }

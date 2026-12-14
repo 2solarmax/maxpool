@@ -14,13 +14,20 @@ test('connection errors distinguish an interrupted reply from a drop before deli
 });
 
 // "Interrupted" is reserved for a reply the client has actually been shown. The
-// decision reads the flag set when answer content is written, never "some bytes went out".
-test('the interrupted wording is chosen by delivered answer content, not by any bytes sent', () => {
+// decision reads the mark set when answer content is written, never "some bytes went
+// out", and the mark belongs to ONE attempt: a later attempt that delivered nothing is
+// not called interrupted because an earlier one did.
+test('the interrupted wording is chosen by answer content delivered by this attempt', () => {
   const declaration = /const interrupted = ([^;]+);/.exec(SRC);
   assert.ok(declaration, 'the wording has a single decision point');
-  assert.match(declaration[1], /requestInfo\._answerDelivered === true/);
-  const setter = SRC.indexOf('requestInfo._answerDelivered = true;');
-  assert.ok(setter > 0, 'the flag is set');
-  const gate = SRC.lastIndexOf('carriesAnswer(chunk)', setter);
-  assert.ok(gate > 0 && gate < setter && setter - gate < 600, 'set only where answer content is written');
+  assert.match(declaration[1], /^requestInfo\._answerDeliveredAt === attempt$/, 'compared with this attempt, not with any earlier one');
+  const setters = [...SRC.matchAll(/requestInfo\._answerDeliveredAt = (\w+);/g)];
+  assert.deepEqual(setters.map(m => m[1]).sort(), ['attempt', 'attemptSeq'], 'the direct path and the relay each set it');
+  const direct = SRC.indexOf('requestInfo._answerDeliveredAt = attemptSeq;');
+  const gate = SRC.lastIndexOf('carriesAnswer(chunk)', direct);
+  assert.ok(gate > 0 && gate < direct && direct - gate < 600, 'direct: set only where answer content is written');
+  const relay = SRC.indexOf('requestInfo._answerDeliveredAt = attempt;');
+  const answered = SRC.lastIndexOf('linkAnswered) ', relay);
+  assert.ok(answered > 0 && answered < relay && relay - answered < 400, 'relay: set only once answer content arrived');
+  assert.doesNotMatch(SRC, /_answerDelivered\b(?!At)/, 'no request-wide mark remains');
 });
