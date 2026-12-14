@@ -8,12 +8,8 @@ import { PoolLink, HOP_HEADER } from '../src/pool-link.js';
 import { PIN_ELIGIBLE_HEADER, SERVED_ACCOUNT_HEADER } from '../src/per-person-routing.js';
 import { listen, close, bigBody, postTurn, mirror, captureLog } from './link-fixture.js';
 
-// Owner 2026-12-14: sessions piled up behind two busy Codex accounts while GLM sat idle.
-// The cause was eligibility: the pool read "never" for GLM, so no other provider could
-// serve. These tests lock what happens on real linked pools (Mac relaying to a cloud whose
-// Codex workers answer busy): an allowed provider takes the turn at once, with no queue
-// and no added wait; a barred provider is never used; a pinned cloud hop never changes
-// family; a warm Claude conversation waits up to its budget, then moves.
+// Two loopback pools: keep the original provider fully occupied, then vary
+// only the fallback policy. No real provider requests or live settings.
 const BUDGET = 2_000;
 const TIMEOUT = { timeout: 30_000 };
 const ALL = { headers: { 'x-maxpool-profile': 'all' } };
@@ -144,7 +140,7 @@ function queued(mac) {
   return until(() => mac.queueState.waiting[0], 'the Mac enters the real capacity queue');
 }
 
-test('incident with GLM allowed: two busy Codex rows hand the turn to an idle GLM row at once, with no queue', TIMEOUT, async t => {
+test('GLM allowed: two busy Codex rows hand the turn to an idle GLM row at once, with no queue', TIMEOUT, async t => {
   const { port, mac, hits, seen, occupy } = await pools(t);
   occupy();
   const started = Date.now();

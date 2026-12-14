@@ -1,3 +1,4 @@
+import { applySettingsChange } from './config.js';
 import { createInterface } from 'node:readline';
 import { routingSources } from './routing-report.js';
 import { CAPACITY_BANDS } from './routing-service-analytics.js';
@@ -1593,17 +1594,10 @@ export class TUI {
     } else if (k === 'p') {
       this.mode = 'people';
     } else if (k === 'h') {
-      this.hideDisabled = !this.hideDisabled;
-      this._addLog(this.hideDisabled ? 'Hiding disabled accounts' : 'Showing all accounts');
-      // Persist the view choice; a reload otherwise resets it to "show all" every time.
-      // Fully defensive: a VIEW preference must never break the toggle itself, and the
-      // TUI is constructed without a config in several tests and in early startup.
-      if (this.config) {
-        this.config.ui = { ...(this.config.ui || {}), hideDisabled: this.hideDisabled };
-        try {
-          this.saveConfig?.(this.config, null, { ui: { hideDisabled: this.hideDisabled } })?.catch?.(e => this._addLog(`Could not save: ${e.message}`));
-        } catch (e) { this._addLog(`Could not save: ${e.message}`); }
-      }
+      const next = !this.hideDisabled;
+      if (this.config && this.saveConfig) return this._saveViewChoice(next);
+      this.hideDisabled = next;
+      this._addLog(next ? 'Hiding disabled accounts' : 'Showing all accounts');
     }
     // Enable/disable lives ONLY under [a] Accounts now (with rename/delete/login) —
     // one home for every account mutation, instead of a duplicate top-level toggle.
@@ -1912,21 +1906,31 @@ export class TUI {
     return out;
   }
 
+  // Pass a proposed snapshot to the save callback, not a speculative live
+  // change. Merge into the current config only after the write succeeds so a
+  // different action completing in the meantime keeps its own changes.
+  async _saveSettings(patch) {
+    try {
+      await this.saveConfig(applySettingsChange({ ...this.config }, patch), null, patch);
+    } catch (e) {
+      this._addLog(`Could not save: ${e.message}`);
+      return false;
+    }
+    applySettingsChange(this.config, patch);
+    return true;
+  }
+
+  async _saveViewChoice(next) {
+    if (!await this._saveSettings({ ui: { hideDisabled: next } })) return;
+    this.hideDisabled = next;
+    this._addLog(next ? 'Hiding disabled accounts' : 'Showing all accounts');
+  }
+
   async _toggleAutoUpdate() {
     const turnOn = !this._autoUpdateOn();
-    // ON = the full hands-free chain; OFF = keep checking (banner still shows) but never
-    // install/reload without the user. Mutating this.config (=== the object index.js's
-    // update timer reads) takes effect live; saveConfig persists it (index.js writes these
-    // three keys) so it survives a restart.
-    this.config.updateCheck = true;
-    this.config.autoUpdate = turnOn;
-    this.config.autoApply = turnOn;
-    try {
-      await this.saveConfig(this.config, null, { top: { updateCheck: true, autoUpdate: turnOn, autoApply: turnOn } });
-      this._addLog(`Automatic updates ${turnOn ? 'on' : 'off'}`);
-    } catch (error) {
-      this._addLog(`Could not save update setting: ${error.message}`);
-    }
+    // Keep checking for updates even when automatic installation is off.
+    if (!await this._saveSettings({ top: { updateCheck: true, autoUpdate: turnOn, autoApply: turnOn } })) return;
+    this._addLog(`Automatic updates ${turnOn ? 'on' : 'off'}`);
     this.mode = 'normal';
   }
 
@@ -2290,14 +2294,8 @@ export class TUI {
     const cur = this.am._claudeFallbackFor?.(providerKey) || 'never';
     const next = order[(order.indexOf(cur) + 1) % order.length];
     const apply = async () => {
+      if (!await this._saveSettings({ providers: { [providerKey]: { claudeFallback: next } } })) return;
       this.am.setClaudeFallbackForProvider?.(providerKey, next);
-      const sched = { ...(this.config.scheduler || {}) };
-      sched.providers = { ...(sched.providers || {}) };
-      sched.providers[providerKey] = { ...(sched.providers[providerKey] || {}), claudeFallback: next };
-      this.config.scheduler = sched;
-      try {
-        await this.saveConfig(this.config, null, { providers: { [providerKey]: { claudeFallback: next } } });
-      } catch (e) { this._addLog(`Could not save: ${e.message}`); }
       this._addLog(`${label} takes over when Claude is out: ${next}`);
     };
     if (cur === 'never') {
@@ -2308,7 +2306,7 @@ export class TUI {
       );
       return;
     }
-    apply();
+    return apply();
   }
 
   /** The five named routing modes, in cycle order. Each carries the plain-English
@@ -2340,10 +2338,9 @@ export class TUI {
       .filter(p => (this.am._peakSettingsFor?.(p)?.windows || []).length > 0);
     if (!fams.length) { this._addLog('No provider has a peak window configured'); return; }
     const next = !(this.am._peakSettingsFor(fams[0]).depreference);
+    const providers = Object.fromEntries(fams.map(p => [p, { peakDepreference: next }]));
+    if (!await this._saveSettings({ providers })) return;
     for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakDepreference: next });
-    this.config.scheduler = { ...(this.config.scheduler || {}) };
-    this.config.scheduler.providers = { ...(this.am.scheduler.providers || {}) };
-    await this.saveConfig(this.config, null, { providers: Object.fromEntries(fams.map(p => [p, { peakDepreference: next }])) });
     this._addLog(next
       ? 'Peak hours: GLM ranks last during the window (overrides the routing mode)'
       : 'Peak hours: routing runs normally during the window (the cap still applies)');
@@ -2358,10 +2355,9 @@ export class TUI {
     const cur = this.am._peakSettingsFor(fams[0]).cap;
     const idx = order.findIndex(v => Math.abs(v - cur) < 1e-9);
     const next = order[(idx === -1 ? 0 : idx + 1) % order.length];
+    const providers = Object.fromEntries(fams.map(p => [p, { peakCap: next }]));
+    if (!await this._saveSettings({ providers })) return;
     for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakCap: next });
-    this.config.scheduler = { ...(this.config.scheduler || {}) };
-    this.config.scheduler.providers = { ...(this.am.scheduler.providers || {}) };
-    await this.saveConfig(this.config, null, { providers: Object.fromEntries(fams.map(p => [p, { peakCap: next }])) });
     this._addLog(next === 1 ? 'Peak cap: off (no weekly limit during peak)'
       : next === 0 ? 'Peak cap: never use GLM during peak hours'
         : `Peak cap: bench a GLM account once it passes ${Math.round(next * 100)}% of its weekly quota`);
@@ -2373,21 +2369,8 @@ export class TUI {
    *  hours, not just after its session window resets. */
   async _toggleWeeklyAware() {
     const next = this.am.scheduler.weeklyAwareScoring === false;
+    if (!await this._saveSettings({ scheduler: { weeklyAwareScoring: next } })) return;
     this.am.scheduler.weeklyAwareScoring = next;
-    const sched = { ...(this.config.scheduler || {}) };
-    sched.weeklyAwareScoring = next;
-    this.config.scheduler = sched;
-    try {
-      await this.saveConfig(this.config, null, { scheduler: { weeklyAwareScoring: next } });
-    } catch (e) {
-      // Roll back both the live flag and the mirror so an unsaved toggle can't
-      // silently revert on the next reload — same pattern as the sibling
-      // _cycleProviderClaudeFallback (tui.js).
-      this.am.scheduler.weeklyAwareScoring = !next;
-      this.config.scheduler = sched.weeklyAwareScoring === next ? { ...sched, weeklyAwareScoring: !next } : sched;
-      this._addLog(`Could not save: ${e.message}`);
-      return;
-    }
     this._addLog(next
       ? 'Weekly-aware routing: ON — accounts near their weekly limit rank last, all day'
       : 'Weekly-aware routing: OFF — score sees only the 5h session window again');
@@ -2444,17 +2427,8 @@ export class TUI {
     const steps = TUI.STICKY_BUSY_STEPS;
     const cur = this.am.scheduler.stickyBusyBudgetMs ?? 60_000;
     const next = steps[(steps.indexOf(cur) + 1) % steps.length];
+    if (!await this._saveSettings({ scheduler: { stickyBusyBudgetMs: next } })) return;
     this.am.scheduler.stickyBusyBudgetMs = next;
-    const prevSched = this.config.scheduler;
-    this.config.scheduler = { ...(prevSched || {}), stickyBusyBudgetMs: next };
-    try {
-      await this.saveConfig(this.config, null, { scheduler: { stickyBusyBudgetMs: next } });
-    } catch (e) {
-      this.am.scheduler.stickyBusyBudgetMs = cur;
-      this.config.scheduler = prevSched;
-      this._addLog(`Could not save: ${e.message}`);
-      return;
-    }
     this._addLog(next > 0
       ? `Wait for busy account: up to ${Math.round(next / 1000)}s before a conversation moves to another account`
       : 'Wait for busy account: off — a busy account moves the conversation at once');
@@ -2467,17 +2441,9 @@ export class TUI {
       const modes = TUI.ROUTING_MODES;
       const cur = this.am.scheduler?.routingMode || 'sticky';
       const next = modes[(modes.findIndex(m => m.id === cur) + 1) % modes.length];
-      // Save first: a mode that is not on disk would be lost on restart, so nothing
-      // is switched in the running pool until the save has succeeded.
-      await this.saveConfig(this.config, null, { scheduler: { routingMode: next.id } });
+      if (!await this._saveSettings({ scheduler: { routingMode: next.id } })) return;
       this.am.setProviderRoutingMode?.(next.id);
-      this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: next.id };
-      // Clear the stale legacy policy so it can't contradict the new mode in
-      // /maxpool/status or be read by code that still references it.
-      delete this.config.scheduler.crossProviderFallbackPolicy;
       this._addLog(`Routing: ${next.label} — ${next.help}`);
-    } catch (e) {
-      this._addLog(`Could not save: ${e.message}`);
     } finally {
       this._routingModeBusy = false;
     }

@@ -88,7 +88,7 @@ class Terminal {
 const options = { skip: HAVE_PTY ? false : 'python3 with pty not available', timeout: 60_000 };
 
 async function checkTerminal(configPath, label, action) {
-  const term = new Terminal({ ...process.env, ...WORKER_ENV, MAXPOOL_CONFIG: configPath, TERM: 'xterm-256color' });
+  const term = new Terminal({ ...process.env, ...FIXTURE_ENV, MAXPOOL_CONFIG: configPath, TERM: 'xterm-256color' });
   try {
     await term.next('PID ');
     term.cmd('read');
@@ -159,6 +159,7 @@ test('a terminal save writes only the setting it changed: edits made on disk whi
   await writeFile(configPath, JSON.stringify({
     proxy: { host: '127.0.0.1', port: await getFreePort(), apiKey: KEY },
     upstream: 'http://127.0.0.1:9', updateCheck: false, accounts: accounts(),
+    autoUpdate: false, autoApply: false,
     scheduler: { routingMode: 'balance', stickyBusyBudgetMs: 15000, weeklyAwareScoring: true,
       providers: { zai: { claudeFallback: 'when-exhausted' } } },
   }));
@@ -168,12 +169,16 @@ test('a terminal save writes only the setting it changed: edits made on disk whi
   await withTerminal(t, configPath, async term => {
     await editConfig(configPath, cfg => {
       Object.assign(cfg.scheduler, elsewhere);
+      Object.assign(cfg, { updateCheck: true, autoApply: true, autoUpdate: true });
+      cfg.routing = { mode: 'preferred', preferredAccount: 'a1' };
       cfg.scheduler.providers.zai.claudeFallback = 'always';
     });
     term.key('h');   // an unrelated action with its own save: the view choice
     await until(async () => (await readJson(configPath)).ui?.hideDisabled === true, 10_000, 'the view choice on disk');
   });
-  const saved = (await readJson(configPath)).scheduler;
+  const { scheduler: saved, routing, updateCheck, autoUpdate, autoApply } = await readJson(configPath);
+  assert.deepEqual([updateCheck, autoUpdate, autoApply], [true, true, true], 'update flags are untouched');
+  assert.equal(routing.preferredAccount, 'a1', 'a view change cannot replace the pin');
   assert.equal(saved.routingMode, 'sticky', 'a mode chosen elsewhere is not undone');
   assert.equal(saved.stickyBusyBudgetMs, 30000, 'a wait budget changed elsewhere is not undone');
   assert.equal(saved.weeklyAwareScoring, false, 'a scoring choice changed elsewhere is not undone');
@@ -195,6 +200,12 @@ test('the settings merge writes exactly the keys an action names', () => {
   applySettingsChange(disk, { top: { autoUpdate: true } });
   assert.equal(disk.autoUpdate, true);
   const before = JSON.stringify(disk);
+  for (const patch of [{ scheduler: { stickyBusyBudgetMs: undefined } },
+    { top: { autoApply: undefined } }, { ui: { hideDisabled: undefined } },
+    { providers: { zai: { peakCap: undefined } } }]) {
+    assert.throws(() => applySettingsChange(disk, patch), /Missing setting value/);
+    assert.equal(JSON.stringify(disk), before, 'a bad patch cannot erase saved settings');
+  }
   applySettingsChange(disk, {});
   applySettingsChange(disk);
   assert.equal(JSON.stringify(disk), before, 'a save naming no setting changes nothing');
@@ -232,11 +243,14 @@ test('a mode change reaches the running pool only once it is saved, and a second
 
 // Each terminal action names exactly the settings it changed. Dropping an argument
 // would make that setting revert on the next restart while every other test stays green.
-test('each settings action saves exactly what it changed', async () => {
-  const zai = { type: 'provider', provider: 'zai', credential: 'k', upstream: 'http://127.0.0.1:9' };
+test('each settings action saves exactly what it changed', async t => {
+  const override = process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS;
+  delete process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS;
+  t.after(() => { if (override !== undefined) process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS = override; });
+  const zai = { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'fixture', upstream: 'http://127.0.0.1:9' };
   const cases = [
     ['_cycleRoutingMode', { scheduler: { routingMode: 'balance' } }],
-    ['_cycleStickyBusyBudget', { scheduler: { stickyBusyBudgetMs: 30000 } }],
+    ['_cycleStickyBusyBudget', { scheduler: { stickyBusyBudgetMs: 120000 } }],
     ['_toggleWeeklyAware', { scheduler: { weeklyAwareScoring: false } }],
     ['_toggleChatGPTSessionRouting', { providers: { codex: { sessionRouting: 'same-provider' } } }],
     ['_toggleAutoUpdate', { top: { updateCheck: true, autoUpdate: true, autoApply: true } }],
@@ -246,7 +260,7 @@ test('each settings action saves exactly what it changed', async () => {
   for (const [method, expected] of cases) {
     const saves = [];
     const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }, zai], 0.9,
-      { routingMode: 'sticky', weeklyAwareScoring: true, stickyBusyBudgetMs: 60000, providers: { zai: { peakWindows: [[0, 24]], peakCap: 1, peakDepreference: true } } });
+      { routingMode: 'sticky', weeklyAwareScoring: true, stickyBusyBudgetMs: 60000, providers: { zai: { peakWindows: [{ days: [1], startMin: 540, endMin: 600 }], peakCap: 1, peakDepreference: true } } });
     const tui = new TUI({ accountManager: am, config: { scheduler: {}, updateCheck: false, autoUpdate: false, autoApply: false },
       saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
     tui._addLog = () => {};
@@ -264,6 +278,27 @@ test('each settings action saves exactly what it changed', async () => {
   assert.equal(typeof confirmed, 'function', 'turning the fallback on asks first');
   await confirmed();
   assert.deepEqual(saves, [{ providers: { zai: { claudeFallback: 'when-exhausted' } } }], 'the GLM fallback saves its own setting');
+});
+
+test('failed saves never activate or announce a new setting', async () => {
+  const am = new AccountManager([{ name: 'glm', type: 'provider', provider: 'zai', apiKey: 'fixture' }], 0.9,
+    { routingMode: 'sticky', providers: { zai: { peakWindows: [{ days: [1], startMin: 540, endMin: 600 }],
+      peakCap: 1, peakDepreference: true, claudeFallback: 'never' } } });
+  const config = { scheduler: {}, updateCheck: false, autoUpdate: false, autoApply: false };
+  const tui = new TUI({ accountManager: am, config, saveConfig: async () => { throw new Error('disk full'); } });
+  const logs = [];
+  tui._addLog = line => logs.push(line);
+  const state = () => JSON.stringify([config, am.scheduler, tui.hideDisabled]);
+  const before = state();
+  let confirm;
+  tui._confirm = (_title, _text, apply) => { confirm = apply; };
+  tui._cycleProviderClaudeFallback('zai');
+  for (const action of [confirm, () => tui._keyNormal('h'), () => tui._togglePeakDepreference(),
+    () => tui._cyclePeakCap(), () => tui._toggleWeeklyAware(), () => tui._toggleAutoUpdate()]) {
+    await action();
+    assert.deepEqual(logs.splice(0), ['Could not save: disk full']);
+    assert.equal(state(), before, 'neither the router nor its configuration changed');
+  }
 });
 
 test('a renewal registry link added on disk reaches an open terminal without a restart', options, async t => {

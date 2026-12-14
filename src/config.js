@@ -352,6 +352,11 @@ export async function acknowledgeCapacityDrains(ledger, ids, statePath = getStat
  * elsewhere (a hand edit, another terminal) to a setting this action did not touch.
  */
 export function applySettingsChange(diskConfig, { scheduler, providers, top, ui } = {}) {
+  // Every current terminal field is a scalar. An undefined value would silently
+  // remove the saved key when serialized, so reject it before mutating anything.
+  for (const fields of [scheduler, top, ui, ...Object.values(providers || {})]) {
+    if (fields && Object.values(fields).includes(undefined)) throw new TypeError('Missing setting value');
+  }
   if (scheduler || providers) {
     const next = { ...diskConfig.scheduler, ...scheduler };
     for (const [key, fields] of Object.entries(providers || {})) {

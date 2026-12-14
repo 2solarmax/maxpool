@@ -1572,21 +1572,13 @@ async function serverWorkerCommand() {
         const entry = config.accounts[findAccountConfigIndex(config.accounts, account)];
         if (entry) entry.autoRedeemReset = autoRedeemReset;
       },
-      saveConfig: (_config, accountChange, settings = {}) => {
-        // routing.perPerson (the per-person switch + settings, TUI routing `e`) rides with
-        // the pin so a toggle survives a restart. The pin comes from memory; the per-person
-        // block comes from the DISK, read here under the write lock, with the toggle merged
-        // in when this save carries one (perPersonForDisk). Memory is NOT copied over it: an
-        // unrelated save made while memory is behind a hand edit used to write that stale
-        // copy back over the edit, and a hand edit made between the TUI's flip and this
-        // updater (memory is read here, after the lock) was lost the same way.
-        let committed = null;   // routing.perPerson as a toggle's save committed it
+      saveConfig: (_config, accountChange, settings) => {
+        let committed = null;
         const saved = atomicConfigUpdate(diskConfig => {
-          committed = routingToDisk(diskConfig, config, switchState);
-          // Write only what this action changed (owner 2026-12-14: "settings should be
-          // saved when I change them"). Copying the whole in-memory block on every save let
-          // any unrelated save undo a setting changed on disk since this terminal started.
-          applySettingsChange(diskConfig, settings);
+          // Only a routing action owns the pin and per-person switch. Other
+          // actions must not copy stale preferences over the newly read disk.
+          if (settings) applySettingsChange(diskConfig, settings);
+          else if (!accountChange) committed = routingToDisk(diskConfig, config, switchState);
           if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
         });
         // A committed toggle is not done until memory, disk and the router agree. Memory
