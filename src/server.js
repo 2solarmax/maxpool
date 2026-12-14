@@ -173,7 +173,7 @@ async function linkUploadBody(body, linkBase, requestInfo) {
   return { body: gz, gzip: true };
 }
 import { modelFamily, organizationUnknownMatch, sameAccountIdentity, sameUser } from './oauth.js';
-import { accountFamily, resolveStickyBusyBudget } from './account-manager.js';
+import { resolveStickyBusyBudget } from './account-manager.js';
 import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
 
 
@@ -1843,20 +1843,10 @@ async function forwardRequest(
           const raMs = (refusal.retryAfterS ?? 1) * 1000;
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_busy', refusal: 'busy' });
           accountManager.markPinBusy(account.index, raMs);
-          const family = accountFamily(account);
-          const budgetMs = stickyBusyBudgetMs(accountManager);
-          markCongestedFamily(req, res, requestInfo, accountManager, account, excludedIndexes);
-          const remainingMs = budgetMs - (requestInfo._waitedByFamily?.get(family) ?? 0);
-          let waitMs = requestInfo._congestedFamily ? 0
-            : nextStickyBusyWaitMs(requestInfo._busyWaits || 0, raMs, requestInfo._busyWaitMs || 0, budgetMs);
-          // Don't add another full sticky wait on top of time already spent in the
-          // queue if an escape is possible. Without a destination, keep today's wait.
-          if (remainingMs > 0 && waitMs > remainingMs
-              && accountManager.hasRoomyCrossFamilyRoute(requestInfo, family, excludedIndexes)) waitMs = remainingMs;
+          const waitMs = nextStickyBusyWaitMs(requestInfo._busyWaits || 0, raMs, requestInfo._busyWaitMs || 0, stickyBusyBudgetMs(accountManager));
           if (waitMs > 0 && stickyBusyWaitEligible(account, requestInfo, res, queueConfig, accountManager, waitMs)) {
             requestInfo._busyWaits = (requestInfo._busyWaits || 0) + 1;
             requestInfo._busyWaitMs = (requestInfo._busyWaitMs || 0) + waitMs;
-            noteFamilyWait(requestInfo, family, waitMs);
             detachLinkClose();
             // KEEP-ALIVE through the wait (a wait can run 15 s+, the last one longer): re-arm the stream-forward
             // grace around EVERY sleep. Its deadline is anchored once per request (default 10 s
@@ -1918,18 +1908,12 @@ async function forwardRequest(
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
         }
         // A transport failure uses the bounded network hold, not the capacity queue.
-        if (requestInfo._congestedFamily) {
-          requestInfo._congestedFamily = null;
-          requestInfo._congestionFrom = null;
-        }
         detachLinkClose();
-        // The queue wrapper carries this refusal's account only for a linked busy hold.
         const queued = await queueAndRetry(
           `all routes failed after ${upRes.status} from "${account.name}"`,
           req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
           retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, transport ? 'network' : 'capacity',
-          { attempt: [account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : 'linked pool refused before any byte; no other route'],
-            busyAccount: !transport && refusal.cause === 'busy' ? account : null },
+          { attempt: [account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : 'linked pool refused before any byte; no other route'] },
         );
         if (queued) return;
         ctx.status = upRes.status;
@@ -3812,22 +3796,6 @@ function stickyBusyWaitEligible(account, requestInfo, res, queueConfig, accountM
   return true;
 }
 
-// Count scheduled sticky waits and elapsed capacity holds per request and family.
-// A hold is attributed to the linked busy refusal that sent the request into it.
-function noteFamilyWait(requestInfo, family, ms) {
-  const waits = requestInfo._waitedByFamily ??= new Map();
-  waits.set(family, (waits.get(family) ?? 0) + ms);
-}
-
-function markCongestedFamily(req, res, requestInfo, accountManager, refusedAccount, excludedIndexes) {
-  const family = accountFamily(refusedAccount);
-  if ((requestInfo._waitedByFamily?.get(family) ?? 0) < stickyBusyBudgetMs(accountManager)) return;
-  if (req.aborted || res.destroyed || res.closed || res.writableEnded || clientHasRealBytes(res, requestInfo)) return;
-  if (!resendAllowed(requestInfo) || !accountManager.hasRoomyCrossFamilyRoute(requestInfo, family, excludedIndexes)) return;
-  requestInfo._congestedFamily = family;
-  requestInfo._congestionFrom = refusedAccount.name;
-}
-
 /** R1: classify a linked pool's 429/503 before any byte. Header cause first, then the
  *  503 body type (sent by every version), then a short retry-after = busy-class;
  *  anything else is "unavailable" (never guessed busy). Reads ≤ 4 KB of the body. */
@@ -4973,7 +4941,7 @@ async function queueAndRetry(...args) {
     if (held) console.log(`[Maxpool] hold gave up for the (${kind}) attempt on "${acct}" → surfaced`);
     else logFailedAttempt(acct, kind, `${detail}; not held`, 'surfaced');
   };
-  const result = await queueAndRetryInner(...inner, onGiveUp, onHold, desc.busyAccount);
+  const result = await queueAndRetryInner(...inner, onGiveUp, onHold);
   if (!result) onGiveUp();
   return result;
 }
@@ -4981,7 +4949,7 @@ async function queueAndRetry(...args) {
 async function queueAndRetryInner(
   reason, req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
   retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody = canRetryBufferedBody, cause = 'quota',
-  onGiveUp = null, onHold = null, busyAccount = null,
+  onGiveUp = null, onHold = null,
 ) {
   const giveUp = (msg) => { onGiveUp?.(); return finishQueuedStreamIfNeeded(res, requestInfo, msg); };
   if (!queueConfig.enabled || !canQueueBufferedBody || (res.headersSent && !requestInfo.queueHeartbeatActive) || res.destroyed || res.closed) {
@@ -5174,7 +5142,6 @@ async function queueAndRetryInner(
     if (cause === 'network') console.log(`[Maxpool] Network soak spent (${holdLimit}) — returning the connection error instead of holding longer`);
     return giveUp(honestMessage);
   }
-  const holdFamily = cause === 'capacity' && busyAccount ? accountFamily(busyAccount) : null;
 
   if (cause === 'network') requestInfo.networkHolds = (requestInfo.networkHolds ?? 0) + 1;
   onHold?.();   // the hold is committed: the attempt that led here is `→ queued`
@@ -5192,9 +5159,7 @@ async function queueAndRetryInner(
     available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now());
   } finally {
     // Charge exactly the time this hold lasted, once — ended by a route, expiry or the client leaving.
-    const heldMs = Math.max(0, Date.now() - holdStartedAt);
-    if (cause === 'network') requestInfo.networkHeldMs = (requestInfo.networkHeldMs ?? 0) + heldMs;
-    if (holdFamily) noteFamilyWait(requestInfo, holdFamily, heldMs);
+    if (cause === 'network') requestInfo.networkHeldMs = (requestInfo.networkHeldMs ?? 0) + Math.max(0, Date.now() - holdStartedAt);
     requestInfo._service?.resume();
   }
   if (!available && requestInfo._service) requestInfo._service.denied ||= capacityDenial(retryPlan);
@@ -5213,11 +5178,9 @@ async function queueAndRetryInner(
   // start flowing, inside streamResponse — that prevents the Bug A interleave
   // (queue keepalive pings injected between real SSE events) without losing
   // re-holdability on a post-resume failover.
-  const excludedIndexes = new Set();
-  if (holdFamily) markCongestedFamily(req, res, requestInfo, accountManager, busyAccount, excludedIndexes);
   return forwardRequest(
     req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir,
-    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
+    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, new Set(),
   ).then(() => true);
 }
 
