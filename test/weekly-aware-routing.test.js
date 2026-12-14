@@ -172,7 +172,8 @@ test('tui: routing footer shows score:weekly, and the w key flips + persists it'
 // kills this test.
 test('persistence: index.js saveConfig merge carries weeklyAwareScoring', () => {
   const idx = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
-  const m = idx.match(/diskConfig\.scheduler = \{[\s\S]*?\n( {10})\};/);
+  // The block sits inside the save hook's locked updater (2 or 4 levels in, 2026-12-10).
+  const m = idx.match(/diskConfig\.scheduler = \{[\s\S]*?\n( {10}| {12})\};/);
   assert.ok(m, 'merge block found in index.js');
   assert.ok(m[0].includes('weeklyAwareScoring: config.scheduler.weeklyAwareScoring'),
     'the merge whitelist must persist weeklyAwareScoring (v1.20.0 red-team finding)');

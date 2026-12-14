@@ -118,7 +118,9 @@ test('a mid-width terminal (showBoth, no showFable) shows Ses and Wk but not Fbl
 // Width tiers: the third bar drops out on a narrow terminal the way the second one does.
 
 test('barLayout: one bar under 70 columns, two from 70, three from 127, three bars capped at 11', () => {
-  const { barLayout } = __tuiTest;
+  // The bars before the per-person columns (owner ruling 2026-12-10: they now share the row with
+  // them, shrinking to their minimum; the columns' own tests are in affinity-tui.test.js).
+  const barLayout = __tuiTest.barLayoutWithoutPerson;
   assert.deepEqual(barLayout(69), { showSession: true, showBoth: false, showFable: false, bw: 5 });
   assert.deepEqual(barLayout(70), { showSession: true, showBoth: true, showFable: false, bw: 5 });
   assert.deepEqual(barLayout(108), { showSession: true, showBoth: true, showFable: false, bw: 7 });
@@ -132,7 +134,7 @@ test('barLayout: one bar under 70 columns, two from 70, three from 127, three ba
 });
 
 test('barLayout: a two-bar row fills the terminal exactly at 110 columns and never overflows it', () => {
-  const { barLayout, show5hColumn } = __tuiTest;
+  const { barLayoutWithoutPerson: barLayout, show5hColumn } = __tuiTest;
   // The fixed columns end at 88, plus six cells for 5hR when visible.
   for (let W = 104; W <= 149; W++) {
     const { showFable, bw } = barLayout(W);

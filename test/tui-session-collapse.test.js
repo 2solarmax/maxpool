@@ -4,7 +4,10 @@ import { AccountManager } from '../src/account-manager.js';
 import { TUI, __tuiTest } from '../src/tui.js';
 
 const DAY = 24 * 60 * 60 * 1000;
-const { strip, barLayout } = __tuiTest;
+const { strip } = __tuiTest;
+// The bars before the per-person columns took room from them (owner ruling 2026-12-10); those
+// columns have their own layout tests in affinity-tui.test.js.
+const barLayout = __tuiTest.barLayoutWithoutPerson;
 
 // Some plans no longer report a 5-hour session window. When no account in the
 // pool reports one, the Ses column is dropped and Fbl and Wk take its room.

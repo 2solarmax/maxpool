@@ -54,6 +54,8 @@ jobs:
         run: bash tools/maxbar/build.sh
       - name: Built app exists
         run: test -x tools/maxbar/Maxbar.app/Contents/MacOS/Maxbar
+      - name: Claude routing helper (settings and gate route switch)
+        run: /usr/bin/python3 tools/maxbar/test_claude_routing.py
       - name: Codex routing and saved chat recovery
         run: |
           npm install --prefix "$RUNNER_TEMP/codex" --ignore-scripts @openai/codex@0.177.1

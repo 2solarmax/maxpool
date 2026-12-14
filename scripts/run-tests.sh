@@ -56,7 +56,11 @@ echo "== fast tests (${#fast[@]} files, concurrency $_conc; load $_load on $_cpu
 # defect fails twice. Both attempts print, and a file that fails twice fails the suite.
 _fast_log="$(mktemp "${TMPDIR:-/tmp}/maxpool-fast.XXXXXX")"
 if node --test --test-concurrency="$_conc" "${fast[@]}" 2>&1 | tee "$_fast_log"; then :; else
-  _failed=$(grep -E '^not ok [0-9]+ - ' "$_fast_log" >/dev/null && grep -oE "location: '[^:']+" "$_fast_log" | sed "s/location: '//" | sed "s|^$(pwd)/||" | sort -u)
+  # Node prints a failure's location as a file URL with line and column
+  # ('file:///…/test/x.test.js:187:1'). Take the path out of it: the old pattern stopped
+  # at the first ':' and retried a file named "file", so no flake was ever retried.
+  _failed=$(grep -E '^not ok [0-9]+ - ' "$_fast_log" >/dev/null && grep -oE "location: '[^']+'" "$_fast_log" \
+    | sed -E "s#^location: '(file://)?##; s#'\$##; s#:[0-9]+:[0-9]+\$##" | sed "s|^$(pwd)/||" | sort -u)
   if [ -z "$_failed" ]; then echo "== fast tests failed with no attributable file — not retrying ==" >&2; exit 1; fi
   echo "== retrying failed file(s) once, serially: $(echo $_failed | tr '\n' ' ') =="
   node --test --test-concurrency=1 $_failed || { echo "== failed twice — real failure ==" >&2; exit 1; }
