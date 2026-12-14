@@ -5,6 +5,10 @@ import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
+import { TUI } from '../src/tui.js';
+import { AccountManager } from '../src/account-manager.js';
+import { atomicConfigUpdate } from '../src/config.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,8 +42,8 @@ function getFreePort() {
 }
 
 class Terminal {
-  constructor(env) {
-    this.proc = spawn('python3', [HARNESS, '160', '50', '--', process.execPath, cliPath, 'server'], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+  constructor(env, width = 160) {
+    this.proc = spawn('python3', [HARNESS, String(width), '50', '--', process.execPath, cliPath, 'server'], { env, stdio: ['pipe', 'pipe', 'inherit'] });
     this.lines = [];
     this.waiting = [];
     createInterface({ input: this.proc.stdout }).on('line', line => {
@@ -120,3 +124,78 @@ for (const [initial, before, expected, after] of [
     assert.equal((await readJson(configPath)).scheduler.routingMode, expected);
   });
 }
+
+// ── what a save may write, and what reaches an open terminal ───────────────────────
+
+/** One terminal on `configPath`; `action` drives it; returns after a clean quit. */
+async function withTerminal(t, configPath, action, { width = 160 } = {}) {
+  const term = new Terminal({ ...process.env, ...WORKER_ENV, MAXPOOL_CONFIG: configPath, TERM: 'xterm-256color' }, width);
+  try {
+    await term.next('PID ');
+    term.cmd('read');
+    await until(async () => (await term.screen()).includes('m Routing'), 10_000, 'the main screen');
+    await action(term);
+  } finally {
+    assert.equal((await term.quit()).trim(), 'EXIT 0');
+  }
+}
+
+test('the mode action owns the routing mode: an unrelated save leaves the choice on disk alone', options, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'maxpool-rmown-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, 'config.json');
+  await writeFile(configPath, JSON.stringify({
+    proxy: { host: '127.0.0.1', port: await getFreePort(), apiKey: KEY },
+    upstream: 'http://127.0.0.1:9', updateCheck: false, accounts: accounts(),
+    scheduler: { routingMode: 'balance' },
+  }));
+  // h is a different action with its own save (the view choice). It used to copy the
+  // whole in-memory scheduler block, so a mode changed elsewhere was undone by it.
+  await withTerminal(t, configPath, async term => {
+    term.key('h');
+    await until(async () => (await readJson(configPath)).ui?.hideDisabled === true, 10_000, 'the view choice on disk');
+  });
+  await atomicConfigUpdate(disk => { disk.scheduler = { ...disk.scheduler, routingMode: 'sticky' }; });   // chosen elsewhere meanwhile
+  await withTerminal(t, configPath, async term => {
+    term.key('h');
+    await until(async () => (await readJson(configPath)).ui?.hideDisabled === false, 10_000, 'the view choice on disk');
+  });
+  assert.equal((await readJson(configPath)).scheduler.routingMode, 'sticky', 'an unrelated save must not undo a mode chosen elsewhere');
+  assert.equal((await readJson(configPath)).ui.hideDisabled, false, 'the setting that save is about is written');
+});
+
+test('a mode change that cannot be saved is reported, and the pool keeps the mode still on disk', { timeout: 20_000 }, async () => {
+  const am = new AccountManager(accounts(), 0.9, { routingMode: 'sticky' });
+  const config = { scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' } };
+  const logs = [];
+  const tui = new TUI({ accountManager: am, config, saveConfig: async () => { throw new Error('disk full'); }, _addLog: l => logs.push(l) });
+  tui._keyNormal('m');   // enters the routing screen without depending on screen layout
+  await tui._cycleRoutingMode();
+  assert.equal(am.scheduler.routingMode, 'sticky', 'the running pool keeps the mode that is still on disk');
+  assert.equal(config.scheduler.routingMode, 'sticky');
+  assert.match(logs.at(-1), /Could not save: disk full/, 'the operator is told');
+});
+
+test('a renewal registry link added on disk reaches an open terminal without a restart', options, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'maxpool-rmreg-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, 'config.json');
+  const registry = join(dir, 'registry.json');
+  await writeFile(registry, JSON.stringify([
+    { vendor: 'claude', account: 'a1', subscriptions: [{ price: 200, currency: 'USD', cycle: 'monthly', next_renew: '2999-03-09' }] },
+  ]) + '\n');
+  await chmod(registry, 0o600);
+  await writeFile(configPath, JSON.stringify({
+    proxy: { host: '127.0.0.1', port: await getFreePort(), apiKey: KEY },
+    upstream: 'http://127.0.0.1:9', updateCheck: false, sync: { accountsIntervalMs: 500 },
+    accounts: accounts(), scheduler: { crossProviderFallbackPolicy: 'never' },
+  }) + '\n');
+  // Wide enough for the four person columns (Next renewal and Next charge are the first
+  // dropped when the row is narrow), so their absence below is not a width effect.
+  await withTerminal(t, configPath, async term => {
+    const shown = async () => (await term.screen()).includes('2999-03-09');
+    assert.equal(await shown(), false, 'control: no date is drawn while the file has no registry link');
+    await atomicConfigUpdate(disk => { disk.ui = { ...disk.ui, subscriptionRegistries: [{ file: registry }] }; });
+    await until(shown, 15_000, 'the renewal date on the open terminal');
+  }, { width: 220 });
+});

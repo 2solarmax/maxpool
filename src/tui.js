@@ -1600,7 +1600,9 @@ export class TUI {
       // TUI is constructed without a config in several tests and in early startup.
       if (this.config) {
         this.config.ui = { ...(this.config.ui || {}), hideDisabled: this.hideDisabled };
-        try { this.saveConfig?.(this.config)?.catch?.(() => {}); } catch { /* view-only */ }
+        try {
+          this.saveConfig?.(this.config, null, { hideDisabled: this.hideDisabled })?.catch?.(e => this._addLog(`Could not save: ${e.message}`));
+        } catch (e) { this._addLog(`Could not save: ${e.message}`); }
       }
     }
     // Enable/disable lives ONLY under [a] Accounts now (with rename/delete/login) —
@@ -2460,12 +2462,27 @@ export class TUI {
     const modes = TUI.ROUTING_MODES;
     const cur = this.am.scheduler?.routingMode || 'sticky';
     const next = modes[(modes.findIndex(m => m.id === cur) + 1) % modes.length];
+    const previousMode = this.config.scheduler?.routingMode;
+    const previousLegacy = this.config.scheduler?.crossProviderFallbackPolicy;
     this.am.setProviderRoutingMode?.(next.id);
     this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: next.id };
     // Clear the stale legacy policy so it can't contradict the new mode in
     // /maxpool/status or be read by code that still references it.
     delete this.config.scheduler.crossProviderFallbackPolicy;
-    await this.saveConfig(this.config);
+    try {
+      // Only this action writes the mode; other saves leave a choice made elsewhere alone.
+      await this.saveConfig(this.config, null, { routingMode: next.id });
+    } catch (e) {
+      // A choice that is not on disk would revert on restart: put memory and the pool
+      // back to what is saved, and say so instead of logging a mode that will not last.
+      if (this.config.scheduler?.routingMode === next.id) {
+        this.am.setProviderRoutingMode?.(cur);
+        this.config.scheduler.routingMode = previousMode;
+        if (previousLegacy !== undefined) this.config.scheduler.crossProviderFallbackPolicy = previousLegacy;
+      }
+      this._addLog(`Could not save: ${e.message}`);
+      return;
+    }
     this._addLog(`Routing: ${next.label} — ${next.help}`);
   }
 

@@ -1572,7 +1572,7 @@ async function serverWorkerCommand() {
         const entry = config.accounts[findAccountConfigIndex(config.accounts, account)];
         if (entry) entry.autoRedeemReset = autoRedeemReset;
       },
-      saveConfig: (_config, accountChange) => {
+      saveConfig: (_config, accountChange, settings = {}) => {
         // routing.perPerson (the per-person switch + settings, TUI routing `e`) rides with
         // the pin so a toggle survives a restart. The pin comes from memory; the per-person
         // block comes from the DISK, read here under the write lock, with the toggle merged
@@ -1587,15 +1587,13 @@ async function serverWorkerCommand() {
           // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
           // in memory but silently reverts on the next config write / restart. Merge
           // onto the existing disk scheduler block so other scheduler keys survive.
-          if (config.scheduler?.routingMode || config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
+          if (settings.routingMode || config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
             || config.scheduler?.weeklyAwareScoring !== undefined
             || config.scheduler?.stickyBusyBudgetMs !== undefined) {
             diskConfig.scheduler = {
               ...diskConfig.scheduler,
-              // The named routing mode (TUI routing f / m). Without this line the mode
-              // was live in memory and lost on restart (owner 2026-12-14: "settings
-              // should be saved when I change them").
-              ...(config.scheduler.routingMode ? { routingMode: config.scheduler.routingMode } : {}),
+              // Only the mode action owns this field. Other saves preserve edits on disk.
+              ...(settings.routingMode ? { routingMode: settings.routingMode } : {}),
               ...(config.scheduler.crossProviderFallbackPolicy
                 ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
               // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
@@ -1617,6 +1615,9 @@ async function serverWorkerCommand() {
           // in-memory so a disk value is never clobbered with undefined.
           for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
             if (config[key] !== undefined) diskConfig[key] = config[key];
+          }
+          if (settings.hideDisabled !== undefined) {
+            diskConfig.ui = { ...diskConfig.ui, hideDisabled: settings.hideDisabled };
           }
           if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
         });
@@ -3127,6 +3128,10 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       if (mgr.status === 'error') mgr.status = 'active';
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
+  }
+  // The terminal reads private registry paths from memory, not from link status.
+  if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {
+    memConfig.ui = { ...memConfig.ui, subscriptionRegistries: diskConfig.ui?.subscriptionRegistries };
   }
   // routing.perPerson follows the disk, presence and absence alike (routingFromDisk): a
   // hand edit, or the block's removal, applies within one sync, no restart — except while a
