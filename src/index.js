@@ -20,7 +20,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { RoutingServiceAnalytics } from './routing-service-analytics.js';
 import { RoutingCapacityAnalytics } from './routing-capacity-analytics.js';
-import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
+import { applySettingsChange, loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
 import { setEventLogPath, installConsoleMirror, setConsoleStdoutSuppressed, setConsoleNonBlocking, reassertConsoleNonBlocking, appendEventLog, printFatal } from './event-log.js';
 import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } from './cloud-login.js';
 import { fetchRemoteStatus } from './pool-link.js';
@@ -1583,42 +1583,10 @@ async function serverWorkerCommand() {
         let committed = null;   // routing.perPerson as a toggle's save committed it
         const saved = atomicConfigUpdate(diskConfig => {
           committed = routingToDisk(diskConfig, config, switchState);
-          // Persist live-toggled scheduler policy (e.g. the cross-provider fallback
-          // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
-          // in memory but silently reverts on the next config write / restart. Merge
-          // onto the existing disk scheduler block so other scheduler keys survive.
-          if (settings.routingMode || config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
-            || config.scheduler?.weeklyAwareScoring !== undefined
-            || config.scheduler?.stickyBusyBudgetMs !== undefined) {
-            diskConfig.scheduler = {
-              ...diskConfig.scheduler,
-              // Only the mode action owns this field. Other saves preserve edits on disk.
-              ...(settings.routingMode ? { routingMode: settings.routingMode } : {}),
-              ...(config.scheduler.crossProviderFallbackPolicy
-                ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
-              // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
-              // here explicitly or the toggle takes effect in memory and silently reverts.
-              ...(config.scheduler.providers ? { providers: config.scheduler.providers } : {}),
-              // Weekly-aware scoring (TUI routing w). Red-team 2026-09-16: omitting it
-              // made the OFF direction memory-only — it silently reverted to the ON
-              // default on the next restart.
-              ...(config.scheduler.weeklyAwareScoring !== undefined
-                ? { weeklyAwareScoring: config.scheduler.weeklyAwareScoring } : {}),
-              // Wait for busy account (TUI routing b) — same reason as above.
-              ...(config.scheduler.stickyBusyBudgetMs !== undefined
-                ? { stickyBusyBudgetMs: config.scheduler.stickyBusyBudgetMs } : {}),
-            };
-          }
-          // Persist live-toggled automatic-update flags (the TUI 'u' Updates menu). Same
-          // reason as the policy above: without this the toggle takes effect in memory but
-          // silently reverts on the next config write / restart. Only write keys defined
-          // in-memory so a disk value is never clobbered with undefined.
-          for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
-            if (config[key] !== undefined) diskConfig[key] = config[key];
-          }
-          if (settings.hideDisabled !== undefined) {
-            diskConfig.ui = { ...diskConfig.ui, hideDisabled: settings.hideDisabled };
-          }
+          // Write only what this action changed (owner 2026-12-14: "settings should be
+          // saved when I change them"). Copying the whole in-memory block on every save let
+          // any unrelated save undo a setting changed on disk since this terminal started.
+          applySettingsChange(diskConfig, settings);
           if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
         });
         // A committed toggle is not done until memory, disk and the router agree. Memory

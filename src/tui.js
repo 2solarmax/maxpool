@@ -1601,7 +1601,7 @@ export class TUI {
       if (this.config) {
         this.config.ui = { ...(this.config.ui || {}), hideDisabled: this.hideDisabled };
         try {
-          this.saveConfig?.(this.config, null, { hideDisabled: this.hideDisabled })?.catch?.(e => this._addLog(`Could not save: ${e.message}`));
+          this.saveConfig?.(this.config, null, { ui: { hideDisabled: this.hideDisabled } })?.catch?.(e => this._addLog(`Could not save: ${e.message}`));
         } catch (e) { this._addLog(`Could not save: ${e.message}`); }
       }
     }
@@ -1922,7 +1922,7 @@ export class TUI {
     this.config.autoUpdate = turnOn;
     this.config.autoApply = turnOn;
     try {
-      await this.saveConfig(this.config);
+      await this.saveConfig(this.config, null, { top: { updateCheck: true, autoUpdate: turnOn, autoApply: turnOn } });
       this._addLog(`Automatic updates ${turnOn ? 'on' : 'off'}`);
     } catch (error) {
       this._addLog(`Could not save update setting: ${error.message}`);
@@ -2272,7 +2272,7 @@ export class TUI {
     scheduler.providers = { ...scheduler.providers, codex: { ...scheduler.providers?.codex, sessionRouting: next } };
     this.config.scheduler = scheduler;
     try {
-      await this.saveConfig(this.config);
+      await this.saveConfig(this.config, null, { providers: { codex: { sessionRouting: next } } });
     } catch (error) {
       if (this.config.scheduler === scheduler) this.config.scheduler = previous;
       throw error;
@@ -2295,7 +2295,9 @@ export class TUI {
       sched.providers = { ...(sched.providers || {}) };
       sched.providers[providerKey] = { ...(sched.providers[providerKey] || {}), claudeFallback: next };
       this.config.scheduler = sched;
-      try { await this.saveConfig(this.config); } catch (e) { this._addLog(`Could not save: ${e.message}`); }
+      try {
+        await this.saveConfig(this.config, null, { providers: { [providerKey]: { claudeFallback: next } } });
+      } catch (e) { this._addLog(`Could not save: ${e.message}`); }
       this._addLog(`${label} takes over when Claude is out: ${next}`);
     };
     if (cur === 'never') {
@@ -2341,7 +2343,7 @@ export class TUI {
     for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakDepreference: next });
     this.config.scheduler = { ...(this.config.scheduler || {}) };
     this.config.scheduler.providers = { ...(this.am.scheduler.providers || {}) };
-    await this.saveConfig(this.config);
+    await this.saveConfig(this.config, null, { providers: Object.fromEntries(fams.map(p => [p, { peakDepreference: next }])) });
     this._addLog(next
       ? 'Peak hours: GLM ranks last during the window (overrides the routing mode)'
       : 'Peak hours: routing runs normally during the window (the cap still applies)');
@@ -2359,7 +2361,7 @@ export class TUI {
     for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakCap: next });
     this.config.scheduler = { ...(this.config.scheduler || {}) };
     this.config.scheduler.providers = { ...(this.am.scheduler.providers || {}) };
-    await this.saveConfig(this.config);
+    await this.saveConfig(this.config, null, { providers: Object.fromEntries(fams.map(p => [p, { peakCap: next }])) });
     this._addLog(next === 1 ? 'Peak cap: off (no weekly limit during peak)'
       : next === 0 ? 'Peak cap: never use GLM during peak hours'
         : `Peak cap: bench a GLM account once it passes ${Math.round(next * 100)}% of its weekly quota`);
@@ -2376,7 +2378,7 @@ export class TUI {
     sched.weeklyAwareScoring = next;
     this.config.scheduler = sched;
     try {
-      await this.saveConfig(this.config);
+      await this.saveConfig(this.config, null, { scheduler: { weeklyAwareScoring: next } });
     } catch (e) {
       // Roll back both the live flag and the mirror so an unsaved toggle can't
       // silently revert on the next reload — same pattern as the sibling
@@ -2446,7 +2448,7 @@ export class TUI {
     const prevSched = this.config.scheduler;
     this.config.scheduler = { ...(prevSched || {}), stickyBusyBudgetMs: next };
     try {
-      await this.saveConfig(this.config);
+      await this.saveConfig(this.config, null, { scheduler: { stickyBusyBudgetMs: next } });
     } catch (e) {
       this.am.scheduler.stickyBusyBudgetMs = cur;
       this.config.scheduler = prevSched;
@@ -2471,7 +2473,7 @@ export class TUI {
     delete this.config.scheduler.crossProviderFallbackPolicy;
     try {
       // Only this action writes the mode; other saves leave a choice made elsewhere alone.
-      await this.saveConfig(this.config, null, { routingMode: next.id });
+      await this.saveConfig(this.config, null, { scheduler: { routingMode: next.id } });
     } catch (e) {
       // A choice that is not on disk would revert on restart: put memory and the pool
       // back to what is saved, and say so instead of logging a mode that will not last.

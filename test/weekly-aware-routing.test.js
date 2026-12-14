@@ -163,20 +163,22 @@ test('tui: routing footer shows score:weekly, and the w key flips + persists it'
 });
 
 
-// --- persistence: the production saveConfig MERGE carries the key ----------------
-// The TUI test above stubs saveConfig — exactly what masked the v1.20.0 bug: production
-// saveConfig (index.js) merges a WHITELIST of scheduler keys onto disk, and
-// weeklyAwareScoring was not on it, so OFF was memory-only and silently reverted to ON
-// on restart. The merge is an inline closure in index.js (importing it would boot the
-// server), so the pin is a source scan of the merge block: a mutant deleting the line
-// kills this test.
-test('persistence: index.js saveConfig merge carries weeklyAwareScoring', () => {
-  const idx = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
-  // The block sits inside the save hook's locked updater (2 or 4 levels in, 2026-12-10).
-  const m = idx.match(/diskConfig\.scheduler = \{[\s\S]*?\n( {10}| {12})\};/);
-  assert.ok(m, 'merge block found in index.js');
-  assert.ok(m[0].includes('weeklyAwareScoring: config.scheduler.weeklyAwareScoring'),
-    'the merge whitelist must persist weeklyAwareScoring (v1.20.0 red-team finding)');
+// --- persistence: the toggle's save names the key, and the merge writes it -----------
+// The TUI test above stubs saveConfig, exactly what masked the v1.20.0 bug (OFF was
+// memory-only and reverted to ON on restart). Each action now names the settings it
+// changed and the production hook writes them through applySettingsChange (config.js),
+// so the pin is behavioural: the toggle's own save argument, merged by the real function.
+test('persistence: the weekly-aware toggle saves weeklyAwareScoring, and the merge writes it', async () => {
+  const { TUI } = await import('../src/tui.js');
+  const { applySettingsChange } = await import('../src/config.js');
+  const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.9);
+  const saves = [];
+  const tui = new TUI({ accountManager: am, config: { scheduler: {} }, saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
+  await tui._toggleWeeklyAware();
+  assert.deepEqual(saves, [{ scheduler: { weeklyAwareScoring: false } }], 'the OFF direction is saved, by name');
+  const disk = { scheduler: { routingMode: 'sticky' } };
+  applySettingsChange(disk, saves[0]);
+  assert.deepEqual(disk.scheduler, { routingMode: 'sticky', weeklyAwareScoring: false }, 'written beside the other scheduler keys');
 });
 
 // --- accounts footer: the usage-cap key is listed (discoverability) ----------------

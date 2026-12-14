@@ -4,11 +4,10 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
-import { chmod } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { TUI } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-import { atomicConfigUpdate } from '../src/config.js';
+import { applySettingsChange } from '../src/config.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -140,40 +139,76 @@ async function withTerminal(t, configPath, action, { width = 160 } = {}) {
   }
 }
 
-test('the mode action owns the routing mode: an unrelated save leaves the choice on disk alone', options, async t => {
+/** Edit the fixture file itself, never the path this process would resolve on its own
+ *  (that can be the developer's real pool config). Written through a rename, so the
+ *  terminal never reads a half-written file. */
+async function editConfig(configPath, edit) {
+  const cfg = await readJson(configPath);
+  edit(cfg);
+  const tmp = `${configPath}.edit-${process.pid}`;
+  await writeFile(tmp, JSON.stringify(cfg) + '\n');
+  await rename(tmp, configPath);
+}
+
+test('a terminal save writes only the setting it changed: edits made on disk while it is open survive', options, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'maxpool-rmown-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { host: '127.0.0.1', port: await getFreePort(), apiKey: KEY },
     upstream: 'http://127.0.0.1:9', updateCheck: false, accounts: accounts(),
-    scheduler: { routingMode: 'balance' },
+    scheduler: { routingMode: 'balance', stickyBusyBudgetMs: 15000, weeklyAwareScoring: true,
+      providers: { zai: { claudeFallback: 'when-exhausted' } } },
   }));
-  // h is a different action with its own save (the view choice). It used to copy the
-  // whole in-memory scheduler block, so a mode changed elsewhere was undone by it.
+  // Changed on disk AFTER the terminal loaded its copy (a hand edit, or another terminal).
+  // Every save used to copy this terminal's stale in-memory scheduler block over them.
+  const elsewhere = { routingMode: 'sticky', stickyBusyBudgetMs: 30000, weeklyAwareScoring: false };
   await withTerminal(t, configPath, async term => {
-    term.key('h');
+    await editConfig(configPath, cfg => {
+      Object.assign(cfg.scheduler, elsewhere);
+      cfg.scheduler.providers.zai.claudeFallback = 'always';
+    });
+    term.key('h');   // an unrelated action with its own save: the view choice
     await until(async () => (await readJson(configPath)).ui?.hideDisabled === true, 10_000, 'the view choice on disk');
   });
-  await atomicConfigUpdate(disk => { disk.scheduler = { ...disk.scheduler, routingMode: 'sticky' }; });   // chosen elsewhere meanwhile
-  await withTerminal(t, configPath, async term => {
-    term.key('h');
-    await until(async () => (await readJson(configPath)).ui?.hideDisabled === false, 10_000, 'the view choice on disk');
-  });
-  assert.equal((await readJson(configPath)).scheduler.routingMode, 'sticky', 'an unrelated save must not undo a mode chosen elsewhere');
-  assert.equal((await readJson(configPath)).ui.hideDisabled, false, 'the setting that save is about is written');
+  const saved = (await readJson(configPath)).scheduler;
+  assert.equal(saved.routingMode, 'sticky', 'a mode chosen elsewhere is not undone');
+  assert.equal(saved.stickyBusyBudgetMs, 30000, 'a wait budget changed elsewhere is not undone');
+  assert.equal(saved.weeklyAwareScoring, false, 'a scoring choice changed elsewhere is not undone');
+  assert.equal(saved.providers.zai.claudeFallback, 'always', 'a provider setting changed elsewhere is not undone');
+});
+
+test('the settings merge writes exactly the keys an action names', () => {
+  const disk = { scheduler: { routingMode: 'sticky', stickyBusyBudgetMs: 30000,
+    providers: { zai: { claudeFallback: 'always', peakDepreference: false }, kimi: { claudeFallback: 'never' } } },
+  ui: { subscriptionRegistries: [{ file: '/x' }] }, autoUpdate: false };
+  applySettingsChange(disk, { providers: { zai: { peakCap: 0.5 } } });
+  assert.deepEqual(disk.scheduler.providers.zai, { claudeFallback: 'always', peakDepreference: false, peakCap: 0.5 },
+    'one provider field is added beside the fields already there');
+  assert.deepEqual(disk.scheduler.providers.kimi, { claudeFallback: 'never' }, 'another provider is untouched');
+  applySettingsChange(disk, { scheduler: { routingMode: 'balance' } });
+  assert.equal(disk.scheduler.stickyBusyBudgetMs, 30000, 'a sibling scheduler key is untouched');
+  applySettingsChange(disk, { ui: { hideDisabled: true } });
+  assert.deepEqual(disk.ui.subscriptionRegistries, [{ file: '/x' }], 'the registry link survives a view save');
+  applySettingsChange(disk, { top: { autoUpdate: true } });
+  assert.equal(disk.autoUpdate, true);
+  const before = JSON.stringify(disk);
+  applySettingsChange(disk, {});
+  applySettingsChange(disk);
+  assert.equal(JSON.stringify(disk), before, 'a save naming no setting changes nothing');
 });
 
 test('a mode change that cannot be saved is reported, and the pool keeps the mode still on disk', { timeout: 20_000 }, async () => {
   const am = new AccountManager(accounts(), 0.9, { routingMode: 'sticky' });
   const config = { scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' } };
+  const tui = new TUI({ accountManager: am, config, saveConfig: async () => { throw new Error('disk full'); } });
   const logs = [];
-  const tui = new TUI({ accountManager: am, config, saveConfig: async () => { throw new Error('disk full'); }, _addLog: l => logs.push(l) });
-  tui._keyNormal('m');   // enters the routing screen without depending on screen layout
+  tui._addLog = line => logs.push(line);   // the constructor takes no logger
   await tui._cycleRoutingMode();
   assert.equal(am.scheduler.routingMode, 'sticky', 'the running pool keeps the mode that is still on disk');
   assert.equal(config.scheduler.routingMode, 'sticky');
-  assert.match(logs.at(-1), /Could not save: disk full/, 'the operator is told');
+  assert.equal(config.scheduler.crossProviderFallbackPolicy, 'never', 'the setting cleared for the new mode comes back');
+  assert.match(logs.at(-1) ?? '', /Could not save: disk full/, 'the operator is told');
 });
 
 test('a renewal registry link added on disk reaches an open terminal without a restart', options, async t => {
@@ -195,7 +230,7 @@ test('a renewal registry link added on disk reaches an open terminal without a r
   await withTerminal(t, configPath, async term => {
     const shown = async () => (await term.screen()).includes('2999-03-09');
     assert.equal(await shown(), false, 'control: no date is drawn while the file has no registry link');
-    await atomicConfigUpdate(disk => { disk.ui = { ...disk.ui, subscriptionRegistries: [{ file: registry }] }; });
+    await editConfig(configPath, cfg => { cfg.ui = { ...cfg.ui, subscriptionRegistries: [{ file: registry }] }; });
     await until(shown, 15_000, 'the renewal date on the open terminal');
   }, { width: 220 });
 });
