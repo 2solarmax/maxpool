@@ -196,19 +196,22 @@ const unsafe = [
   ['request with a server tool', failedPrefix, [serverTool]],
 ];
 
-for (const [label, prefix, tools] of unsafe) {
-  test(`direct: reset with ${label} reports interruption without replay`, options, async (t) => {
-    const fixture = await boot(t, { prefix });
-    const reply = await post(fixture, tools);
-    assertBodyReset(fixture, prefix);
-    assert.equal(fixture.calls.length, 1);
-    if (tools) assert.deepEqual(fixture.calls[0].tools, tools);
-    assert.doesNotMatch(reply.text, /msg_fixture_clean/);
-    const frame = /(?:^|\n\n)event: error\ndata: ([^\n]+)\n\n/.exec(reply.text);
-    if (!frame) assert.ok(reply.status >= 400, reply.text);
-    const error = JSON.parse(frame ? frame[1] : reply.text);
-    assert.equal(error.type, 'error');
-    assert.match(error.error?.message, /interrupt/i);
-    assert.doesNotMatch(error.error.message, /every account/i);
-  });
+for (const linked of [false, true]) {
+  for (const [label, prefix, tools] of unsafe) {
+    test(`${linked ? 'linked' : 'direct'}: reset with ${label} reports interruption without replay`, options, async (t) => {
+      const fixture = await boot(t, { prefix, linked });
+      const reply = await post(fixture, tools);
+      assertBodyReset(fixture, prefix);
+      assert.equal(fixture.calls.length, 1);
+      assert.equal(fixture.hops.length, 1, 'no independent relay replay');
+      if (tools) assert.deepEqual(fixture.calls[0].tools, tools);
+      assert.doesNotMatch(reply.text, /msg_fixture_clean/);
+      const frame = /(?:^|\n\n)event: error\ndata: ([^\n]+)\n\n/.exec(reply.text);
+      if (!frame) assert.ok(reply.status >= 400, reply.text);
+      const error = JSON.parse(frame ? frame[1] : reply.text);
+      assert.equal(error.type, 'error');
+      assert.match(error.error?.message, /interrupt/i);
+      assert.doesNotMatch(error.error.message, /every account/i);
+    });
+  }
 }
