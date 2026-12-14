@@ -561,7 +561,7 @@ const COLD_HOLD_MIN_BYTES = 150_000;
  *  account shares one cache-per-account world; each provider (zai, kimi) is its own
  *  family — z.ai's cache is shared across that provider's accounts, so a zai→zai hop
  *  re-writes ~nothing while a Claude↔provider hop re-writes the whole prompt. */
-const accountFamily = (a) => (isClaudeAccount(a) ? 'claude' : String(a?.provider || 'provider'));
+export const accountFamily = (a) => (isClaudeAccount(a) ? 'claude' : String(a?.provider || 'provider'));
 const cacheProvider = account => isClaudeAccount(account) ? 'claude' : account.provider === 'zai' ? 'glm' : account.provider;
 const cacheOwnerKey = account => JSON.stringify([cacheProvider(account),
   nativeCodexOwnerIdentity(account) || accountIdentity(account) || (account.type === 'apikey' && credentialFp(account.credential)) || account.name]);
@@ -1210,7 +1210,7 @@ export class AccountManager {
     };
   }
 
-  hasAvailableRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+  hasAvailableRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now(), candidate = null) {
     this.refreshExpiredQuotas();
     const profile = requestInfo.profile || 'claude';
     // Route-EXISTENCE check only (order-independent `.some`): unlike the acquire
@@ -1230,7 +1230,7 @@ export class AccountManager {
         ];
 
     return weeklyPasses.some(options => this.accounts.some(account => {
-      if (excludedIndexes.has(account.index)) return false;
+      if (excludedIndexes.has(account.index) || (candidate && !candidate(account))) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
       // A row that JUST refused busy (pinBusyUntil, clamped 1-5 s) is no route for a NEW
       // placement — else the queue pacer re-tries an all-busy pool in a sub-second spin.
@@ -1243,6 +1243,18 @@ export class AccountManager {
         && (!this._holdsRequest(account, requestInfo) || requestInfo._busyExcluded?.has(account.name))) return false;
       return this._isAvailable(account, { ...options, model: this._availabilityModel(account, requestInfo), now });
     }));
+  }
+
+  hasRoomyCrossFamilyRoute(requestInfo, family, excludedIndexes, now = Date.now()) {
+    if (requestInfo.pinAccount != null || requestInfo.pinnedAccountName) return false;
+    return this.hasAvailableRoute(requestInfo, excludedIndexes, now,
+      account => this._roomyCrossFamilyCandidate(account, family, now));
+  }
+
+  _roomyCrossFamilyCandidate(account, family, now) {
+    if (accountFamily(account) === family || this._pinBusyForNew(account, now) || this._softCooling(account, now)) return false;
+    const depth = this._remoteDepthEstimate(account, now) ?? (account.inFlight || 0);
+    return depth < this.scheduler.perAccountConcurrencyTarget;
   }
 
   /** OUTSIDE-USAGE (2026-10-27): count every request the pool sends on a provider
@@ -1292,7 +1304,8 @@ export class AccountManager {
 
     const weight = Math.max(1, Number(requestInfo.weight) || 1);
     const upstreamThrottleProbe = isClaudeAccount(account) && !account.remote && this._claimUpstreamThrottleProbe();
-    if (requestInfo.sessionKey) {
+    // A congestion escape borrows another family's capacity for this request only.
+    if (requestInfo.sessionKey && !(requestInfo._congestionPickFamily && prevCurrentName && this.scheduler.routingMode === 'sticky')) {
       // Same clock the selection above used, so the peak-failover guard can never
       // disagree with the peak tier that caused the move (defaults to real time).
       this._bindSession(requestInfo.sessionKey, account, requestInfo.model, requestInfo.now);
@@ -1562,6 +1575,7 @@ export class AccountManager {
       if (names.length >= MAX_ELIGIBLE_NAMES) break;
       if (r === account || !r.remote || r.remote.linkName !== account.remote.linkName) continue;
       if (excludedIndexes.has(r.index) || perPersonFamily(r) !== family || names.includes(r.remote.remoteName)) continue;
+      if (requestInfo._congestionPickFamily && !this._roomyCrossFamilyCandidate(r, requestInfo._congestionPickFamily, now)) continue;
       if (!this._matchesRequest(r, profile, requestInfo)) continue;
       // A critical row joins only while its weekly window is about to reset (the picker's
       // prereset unlock); the cloud then weighs it with its own cost. Pressure and peak stay
@@ -3649,6 +3663,11 @@ export class AccountManager {
     // Why the pick was made: a forced retry pin or the operator's preferred account is sent
     // to a linked pool as that one row (linkEligibleNames), never as a balancing choice.
     requestInfo._linkPickForced = false;
+    requestInfo._congestionPickFamily = null;
+    const family = requestInfo._congestedFamily;
+    const congestionFrom = requestInfo._congestionFrom;
+    requestInfo._congestedFamily = null;
+    requestInfo._congestionFrom = null;
 
     // Fail-safe retry pin: steer this request's remaining retry/queue chain onto a
     // specific account (the pre-migration issuer, after a cross-account thinking
@@ -3667,7 +3686,10 @@ export class AccountManager {
       }
     }
 
-    const preferred = this._preferredAccount(profile, excludedIndexes, requestInfo);
+    // Consume on this acquire, and recheck room with the actual exclusions. If
+    // room disappeared since the refusal/queue released, use normal selection.
+    const escape = family && this.hasRoomyCrossFamilyRoute(requestInfo, family, excludedIndexes, now);
+    const preferred = !escape && this._preferredAccount(profile, excludedIndexes, requestInfo);
     if (preferred) {
       const preferredPasses = [
         { allowWeeklyReserve: true, allowWeeklyCritical: false },
@@ -3685,7 +3707,7 @@ export class AccountManager {
     // conversation's last account (_cacheAffinity, owner 2026-11-08). Warmup-pull still works under the non-sticky modes because it keys on
     // `_isWarming`, not on a binding.
     const isStickyMode = this.scheduler.routingMode === 'sticky';
-    const bound = isStickyMode
+    const bound = isStickyMode && !escape
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
     // PER-PERSON (sticky): the binding is not accepted when the per-person step would place
@@ -3747,6 +3769,7 @@ export class AccountManager {
         const idx = (this.nextIndex + i) % this.accounts.length;
         const account = this.accounts[idx];
         if (excludedIndexes.has(account.index)) continue;
+        if (escape && !this._roomyCrossFamilyCandidate(account, family, now)) continue;
         if (!this._matchesRequest(account, profile, requestInfo)) continue;
         // Situational critical unlock: computed per-account per-request (pressure
         // memoized by requestInfo). pass 2 keeps its unconditional fallback.
@@ -3877,6 +3900,7 @@ export class AccountManager {
       }
 
       if (best) {
+        if (escape) requestInfo._congestionPickFamily = family;
         const switched = best.index !== this.currentIndex;
         this.currentIndex = best.index;
         this.nextIndex = (best.index + 1) % this.accounts.length;
@@ -3902,7 +3926,7 @@ export class AccountManager {
         // Evidence for the next cache measurement: one line each time a KNOWN
         // conversation leaves its last account (bounded by moves, not by requests).
         const ckey = this._affinityKey(requestInfo);
-        const lastName = ckey ? this.conversationLastAccount.get(ckey) : null;
+        const lastName = escape ? congestionFrom : (ckey ? this.conversationLastAccount.get(ckey) : null);
         const moveKey = lastName ? `${lastName}>${best.name}` : null;
         if (lastName && lastName !== best.name && requestInfo?._movedLogged !== moveKey) {
           // One line per request per move: a queued request re-routes on every release and
@@ -3911,7 +3935,8 @@ export class AccountManager {
           // why= explains why the conversation LEFT its last account — measured against
           // the loop's own pick, before any return-home switch.
           let why = 'unknown';
-          if (ppWhy) why = ppWhy;
+          if (escape) why = 'congested';   // left its family after the wait budget (load-driven)
+          else if (ppWhy) why = ppWhy;
           else try { why = this._moveReason(lastName, pickedBeforeHome, requestInfo, excludedIndexes, scoringCtx, weeklyOptions, bestUnlockMap.get(pickedBeforeHome.name) || null, now); } catch (e) { why = `error:${e.message}`; }
           // The same why= the log line prints rides the request, so the served event
           // books it (movedWhy) and the Moves screen line can split hold reasons.
