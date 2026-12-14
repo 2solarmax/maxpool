@@ -3645,7 +3645,7 @@ async function forwardRequest(
           retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
         );
       }
-      const interrupted = clientHasRealBytes(res, requestInfo);
+      const interrupted = requestInfo._answerDelivered === true;
       if (interrupted) logFailedAttempt(account.name, transientKind, 'interrupted after output', 'surfaced');
       const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
@@ -5979,6 +5979,10 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     // return home and served line.
     if (!ppBooked && status < 300 && carriesAnswer(chunk)) {
       ppBooked = true;
+      // What the client has really been shown. Empty startup events and keep-alives
+      // flushed ahead of an answer are not a reply: a drop after them is still a drop
+      // before the reply started, and must be described that way.
+      requestInfo._answerDelivered = true;
       const pending = requestInfo._ppPending;
       if (pending?.account && pending.account.index === accountIndex) accountManager.commitPerPersonServed?.(requestInfo, pending.account);
     }

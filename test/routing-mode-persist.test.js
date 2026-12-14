@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { TUI } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
+import { applyTuiAccountChange } from '../src/account-config.js';
+import { adoptCommittedSwitch, routingToDisk } from '../src/per-person-routing.js';
 import { applySettingsChange } from '../src/config.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +26,38 @@ const WORKER_ENV = { MAXPOOL_SERVER_WORKER: '1', MAXPOOL_DISABLE_SLEEP_GUARD: '1
 const FIXTURE_ENV = { ...WORKER_ENV, MAXPOOL_SERVICE: '0', MAXPOOL_TMUX_SOCK: '', TMUX: '' };
 const KEY = 'tc-admin';
 const accounts = () => [oauth('a1'), oauth('a2')];
+
+/**
+ * The production save hook exactly as src/index.js wires it, on one fixture file:
+ * read the file, apply this save's change, write it back.
+ */
+async function withConfigFile(t, run) {
+  const dir = await mkdtemp(join(tmpdir(), 'maxpool-rmhook-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'config.json');
+  const config = { scheduler: {} };
+  const switchState = { applied: undefined };
+  const write = async updater => {
+    const disk = await readJson(path).catch(() => ({}));
+    const committed = await updater(disk);
+    await writeFile(path, JSON.stringify(disk) + '\n');
+    return committed;
+  };
+  const saveConfig = (_config, accountChange, settings) => {
+    const saved = write(disk => {
+      let committed = null;
+      if (settings) applySettingsChange(disk, settings);
+      else committed = routingToDisk(disk, config, switchState);
+      if (accountChange) return applyTuiAccountChange(disk, accountChange);
+      return committed;
+    });
+    return saved.then(result => {
+      if (result) adoptCommittedSwitch(config, result, switchState);
+      return result;
+    });
+  };
+  await run({ path, config, saveConfig, write });
+}
 
 async function until(pred, ms, what) {
   const deadline = Date.now() + ms;
@@ -278,6 +312,43 @@ test('each settings action saves exactly what it changed', async t => {
   assert.equal(typeof confirmed, 'function', 'turning the fallback on asks first');
   await confirmed();
   assert.deepEqual(saves, [{ providers: { zai: { claudeFallback: 'when-exhausted' } } }], 'the GLM fallback saves its own setting');
+});
+
+// The pin lives in the same file as the settings. An account edit that clears or
+// retargets the pin must write it in the same save, or the pin comes back on restart.
+test('disabling, deleting or renaming the preferred account saves the pin change with it', async t => {
+  await withConfigFile(t, async ({ path, config, saveConfig }) => {
+    const am = new AccountManager(accounts(), 0.9);
+    const tui = new TUI({ accountManager: am, config, saveConfig });
+    tui._addLog = () => {};
+    await writeFile(path, JSON.stringify({ accounts: accounts(),
+      routing: { mode: 'automatic', preferredAccount: null } }) + '\n');
+    config.accounts = accounts();
+
+    config.routing = { mode: 'preferred', preferredAccount: 'a1' };
+    await saveConfig(config);
+    let disk = await readJson(path);
+    assert.deepEqual(disk.routing, { mode: 'preferred', preferredAccount: 'a1' }, 'the pin is saved');
+
+    await tui._doToggle(0, false);
+    disk = await readJson(path);
+    assert.equal(disk.accounts[0].enabled, false, 'the account edit is written');
+    assert.deepEqual(disk.routing, { mode: 'automatic', preferredAccount: null },
+      'disabling the preferred account clears the pin on disk');
+
+    config.routing = { mode: 'preferred', preferredAccount: 'a2' };
+    await saveConfig(config);
+    await tui._doRename(1, 'renamed');
+    disk = await readJson(path);
+    assert.equal(disk.accounts[1].name, 'renamed', 'the rename is written');
+    assert.equal(disk.routing.preferredAccount, 'renamed', 'the pin follows the renamed account on disk');
+
+    await tui._doDelete(1);
+    disk = await readJson(path);
+    assert.equal(disk.accounts.length, 1, 'the delete is written');
+    assert.deepEqual(disk.routing, { mode: 'automatic', preferredAccount: null },
+      'deleting the preferred account clears the pin on disk');
+  });
 });
 
 test('failed saves never activate or announce a new setting', async () => {

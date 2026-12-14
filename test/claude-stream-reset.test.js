@@ -41,7 +41,7 @@ const requestBody = (tools) => JSON.stringify({
 });
 const url = (port) => `http://127.0.0.1:${port}`;
 
-async function boot(t, { prefix, linked = false, onPrefix } = {}) {
+async function boot(t, { prefix, linked = false, onPrefix, cutWhenAsked = false } = {}) {
   const cleanup = [];
   t.after(async () => { for (const fn of cleanup.reverse()) await fn(); });
   const origins = new Set();
@@ -76,8 +76,8 @@ async function boot(t, { prefix, linked = false, onPrefix } = {}) {
           if (result.value) {
             reset.bytes.push(Buffer.from(result.value));
             if (Buffer.concat(reset.bytes).length >= Buffer.byteLength(prefix)) {
-              if (onPrefix) onPrefix();
-              else cutSocket();
+              onPrefix?.();
+              if (!onPrefix || cutWhenAsked) cutSocket();
             }
           }
           return result;
@@ -151,7 +151,7 @@ async function boot(t, { prefix, linked = false, onPrefix } = {}) {
       proxy: { apiKey: 'tc-test' }, upstream: upstreamUrl, queue, routing: { perPerson: { enabled: true } },
     }));
   }
-  return { port, calls, hops, reset, capacity, manager, finishStream: tail => finishStream(tail) };
+  return { port, calls, hops, reset, capacity, manager, finishStream: tail => finishStream(tail), cut: () => cutSocket() };
 }
 
 const post = (fixture, tools) => postTurn(fixture.port, requestBody(tools), { signal: AbortSignal.timeout(8_000) });
@@ -268,6 +268,32 @@ test('silence releases the prefix at the deadline and retains the pending read',
   }
   assert.equal(text, failedPrefix + tail);
   assert.equal(fixture.calls.length, 1);
+});
+
+// Empty startup events flushed by the silent hold are not a reply. A drop right
+// after them is still a drop before the reply started: retried, and described that way.
+test('a drop after only the empty startup events is retried and is not called an interruption', options, async t => {
+  let prefixReadAt = null;
+  const fixture = await boot(t, { prefix: failedPrefix, cutWhenAsked: true, onPrefix: () => { prefixReadAt = Date.now(); } });
+  const response = await fetch(url(fixture.port), {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test' },
+    body: requestBody(), signal: AbortSignal.timeout(30_000),
+  });
+  const reader = response.body.getReader();
+  let text = '';
+  // The proxy holds the empty prefix for 20 s and then flushes it. Cut the upstream
+  // once that hold has certainly ended, with nothing but the prefix sent so far.
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, prefixReadAt + 20_600 - Date.now())));
+  fixture.cut();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += Buffer.from(value).toString();
+  }
+  assert.equal(fixture.reset.fired, true, 'the upstream was really cut');
+  assert.doesNotMatch(text, /The reply was interrupted/);
+  assert.equal(fixture.calls.length, 2, 'the turn is retried on another account');
+  assert.ok(text.includes('msg_fixture_clean'), 'the client receives the clean reply');
 });
 
 test('linked: a transport failure before delivery is not reported as capacity', options, async t => {

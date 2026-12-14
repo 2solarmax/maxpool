@@ -1575,10 +1575,11 @@ async function serverWorkerCommand() {
       saveConfig: (_config, accountChange, settings) => {
         let committed = null;
         const saved = atomicConfigUpdate(diskConfig => {
-          // Only a routing action owns the pin and per-person switch. Other
-          // actions must not copy stale preferences over the newly read disk.
+          // Every save that is not a settings change carries routing (the pin and the
+          // per-person switch), including an account edit that clears or retargets a
+          // pin. A settings save writes only its own setting and leaves routing alone.
           if (settings) applySettingsChange(diskConfig, settings);
-          else if (!accountChange) committed = routingToDisk(diskConfig, config, switchState);
+          else committed = routingToDisk(diskConfig, config, switchState);
           if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
         });
         // A committed toggle is not done until memory, disk and the router agree. Memory

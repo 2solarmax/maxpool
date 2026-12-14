@@ -1906,9 +1906,11 @@ export class TUI {
     return out;
   }
 
-  // Pass a proposed snapshot to the save callback, not a speculative live
-  // change. Merge into the current config only after the write succeeds so a
-  // different action completing in the meantime keeps its own changes.
+  // Save the change, and only then merge it into this terminal's copy of the
+  // config. Nothing is switched while the save is in flight, so a failed save
+  // leaves the running pool exactly as it was. The save callback receives a
+  // copy carrying the proposed value as its first argument; the pool's own
+  // callback ignores that argument and writes from the patch.
   async _saveSettings(patch) {
     try {
       await this.saveConfig(applySettingsChange({ ...this.config }, patch), null, patch);
