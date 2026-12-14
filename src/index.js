@@ -1587,11 +1587,15 @@ async function serverWorkerCommand() {
           // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
           // in memory but silently reverts on the next config write / restart. Merge
           // onto the existing disk scheduler block so other scheduler keys survive.
-          if (config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
+          if (config.scheduler?.routingMode || config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
             || config.scheduler?.weeklyAwareScoring !== undefined
             || config.scheduler?.stickyBusyBudgetMs !== undefined) {
             diskConfig.scheduler = {
               ...diskConfig.scheduler,
+              // The named routing mode (TUI routing f / m). Without this line the mode
+              // was live in memory and lost on restart (owner 2026-12-14: "settings
+              // should be saved when I change them").
+              ...(config.scheduler.routingMode ? { routingMode: config.scheduler.routingMode } : {}),
               ...(config.scheduler.crossProviderFallbackPolicy
                 ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
               // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
