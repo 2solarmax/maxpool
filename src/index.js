@@ -27,7 +27,7 @@ import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
 import { AccountManager, combineEfficiency } from './account-manager.js';
-import { perPersonSwitchOf, routingToDisk, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
+import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { createProxyServer, REQUEST_IDLE_MAX_MS } from './server.js';
@@ -55,7 +55,7 @@ import { loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon, toke
 import { TUI, writeTerminalSync, reclaimRawModeLogged, whenTerminalCaughtUp } from './tui.js';
 import { createTerminalModeSwitcher } from './terminal-mode.js';
 import { RestartController } from './restart-controller.js';
-import { applyTuiAccountChange, canPersistOAuthRefresh, findAccountConfigIndex, isClaudeOAuthAccount, oauthTokensForDiskSync, planClaudeOAuthLogin, resolveAccounts } from './account-config.js';
+import { canPersistOAuthRefresh, findAccountConfigIndex, isClaudeOAuthAccount, oauthTokensForDiskSync, planClaudeOAuthLogin, resolveAccounts } from './account-config.js';
 import { maybeCheckForUpdate, getCurrentVersion, markApplied, clearQuarantine, captureBootVersion } from './updater.js';
 import {
   runReloadBaton,
@@ -1572,49 +1572,12 @@ async function serverWorkerCommand() {
         const entry = config.accounts[findAccountConfigIndex(config.accounts, account)];
         if (entry) entry.autoRedeemReset = autoRedeemReset;
       },
-      saveConfig: (_config, accountChange) => {
-        // routing.perPerson (the per-person switch + settings, TUI routing `e`) rides with
-        // the pin so a toggle survives a restart. The pin comes from memory; the per-person
-        // block comes from the DISK, read here under the write lock, with the toggle merged
-        // in when this save carries one (perPersonForDisk). Memory is NOT copied over it: an
-        // unrelated save made while memory is behind a hand edit used to write that stale
-        // copy back over the edit, and a hand edit made between the TUI's flip and this
-        // updater (memory is read here, after the lock) was lost the same way.
-        let committed = null;   // routing.perPerson as a toggle's save committed it
+      saveConfig: (_config, accountChange, settings) => {
+        let committed = null;
         const saved = atomicConfigUpdate(diskConfig => {
-          committed = routingToDisk(diskConfig, config, switchState);
-          // Persist live-toggled scheduler policy (e.g. the cross-provider fallback
-          // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
-          // in memory but silently reverts on the next config write / restart. Merge
-          // onto the existing disk scheduler block so other scheduler keys survive.
-          if (config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
-            || config.scheduler?.weeklyAwareScoring !== undefined
-            || config.scheduler?.stickyBusyBudgetMs !== undefined) {
-            diskConfig.scheduler = {
-              ...diskConfig.scheduler,
-              ...(config.scheduler.crossProviderFallbackPolicy
-                ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
-              // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
-              // here explicitly or the toggle takes effect in memory and silently reverts.
-              ...(config.scheduler.providers ? { providers: config.scheduler.providers } : {}),
-              // Weekly-aware scoring (TUI routing w). Red-team 2026-09-16: omitting it
-              // made the OFF direction memory-only — it silently reverted to the ON
-              // default on the next restart.
-              ...(config.scheduler.weeklyAwareScoring !== undefined
-                ? { weeklyAwareScoring: config.scheduler.weeklyAwareScoring } : {}),
-              // Wait for busy account (TUI routing b) — same reason as above.
-              ...(config.scheduler.stickyBusyBudgetMs !== undefined
-                ? { stickyBusyBudgetMs: config.scheduler.stickyBusyBudgetMs } : {}),
-            };
-          }
-          // Persist live-toggled automatic-update flags (the TUI 'u' Updates menu). Same
-          // reason as the policy above: without this the toggle takes effect in memory but
-          // silently reverts on the next config write / restart. Only write keys defined
-          // in-memory so a disk value is never clobbered with undefined.
-          for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
-            if (config[key] !== undefined) diskConfig[key] = config[key];
-          }
-          if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
+          const applied = applyTerminalSave(diskConfig, config, switchState, { accountChange, settings });
+          committed = applied.committed;
+          return applied.changed;
         });
         // A committed toggle is not done until memory, disk and the router agree. Memory
         // takes the block exactly as committed — the switch it asked for, every other
@@ -3123,6 +3086,10 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       if (mgr.status === 'error') mgr.status = 'active';
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
+  }
+  // The terminal reads private registry paths from memory, not from link status.
+  if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {
+    memConfig.ui = { ...memConfig.ui, subscriptionRegistries: diskConfig.ui?.subscriptionRegistries };
   }
   // routing.perPerson follows the disk, presence and absence alike (routingFromDisk): a
   // hand edit, or the block's removal, applies within one sync, no restart — except while a

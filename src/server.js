@@ -1358,6 +1358,9 @@ async function forwardRequest(
 ) {
   const configuredAttempts = Number(retryConfig.maxAttemptsPerRequest) || accountManager.accounts.length;
   const maxAttempts = Math.max(1, configuredAttempts);
+  // Which attempt of this request this step is. A step is judged on what ITS OWN
+  // attempt delivered to the client, never on an earlier one's.
+  const attempt = requestInfo._attemptSeq = (requestInfo._attemptSeq ?? 0) + 1;
   // A body REPAIR (strip a block, convert a tool pair, downgrade effort) is not an
   // account failover — it re-sends a FIXED body and consumes no account. Charging both
   // to one budget sized by ACCOUNT COUNT meant a 1-account fleet could never repair
@@ -1829,8 +1832,15 @@ async function forwardRequest(
       // next-best account, local or cloud — exactly like a local account's 429.
       if (account.remote && (upRes.status === 429 || upRes.status === 503) && !clientHasRealBytes(res, requestInfo)) {
         const refusal = await readPinRefusal(upRes);
+        // A linked worker can lose its own upstream. Preserve pre-output failover,
+        // without treating the worker's network error as a refusal by this account.
+        const transport = upRes.status === 503 && !upRes.headers.has('x-maxpool-pin-refusal')
+          && refusal.bodyType === 'connection_unavailable';
         accountManager.noteRemoteDepth?.(account.name, refusal.inflight, refusal.limit);
-        if (refusal.cause === 'busy') {
+        if (transport) {
+          finishLink({ neutral: true, status: 503, error: 'remote_connection_unavailable' });
+          requestInfo._moveCause = 'link';
+        } else if (refusal.cause === 'busy') {
           // BUSY is seconds, not an account fault: a bounce (no cooldown, no failure
           // count), and the row repels new placements for a moment.
           const raMs = (refusal.retryAfterS ?? 1) * 1000;
@@ -1896,21 +1906,24 @@ async function forwardRequest(
         }
         excludedIndexes.add(account.index);
         if (retryCount + 1 < maxAttempts && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
-          logFailedAttempt(account.name, `remote-${upRes.status}`, `linked pool refused before any byte (${refusal.cause})`, 'moved');
+          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})`, 'moved');
           detachLinkClose();
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
         }
-        // Every route refused: that is capacity, so it waits here. The body was cancelled
-        // above, so falling through handed the client a 503 with no body.
+        // A transport failure uses the bounded network hold, not the capacity queue.
         detachLinkClose();
         const queued = await queueAndRetry(
           `all routes failed after ${upRes.status} from "${account.name}"`,
           req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-          retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
-          { attempt: [account.name, `remote-${upRes.status}`, 'linked pool refused before any byte; no other route'] },
+          retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, transport ? 'network' : 'capacity',
+          { attempt: [account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : 'linked pool refused before any byte; no other route'] },
         );
         if (queued) return;
         ctx.status = upRes.status;
+        if (transport) {
+          sendErrorBody(res, requestInfo, 503, refusal.bodyText, upRes.headers);
+          return;
+        }
         if (requestInfo._service) requestInfo._service.denied ||= refusal.cause === 'busy' ? 'concurrencyDenied' : 'unclassifiedDenied';
         sendErrorResponse(res, requestInfo, upRes.status, { type: 'error', error: { type: 'overloaded_error', message: `Team pool account "${account.name}" is at capacity` } });
         return;
@@ -2025,6 +2038,9 @@ async function forwardRequest(
                 }
                 linkAnswered = scan.payload;
               }
+              // Answer content has reached this relay's client. Kept per attempt: a later
+              // attempt starts clean, since this request may have failed over after it.
+              if (linkAnswered) requestInfo._answerDeliveredAt = attempt;
               // The conversation now lives on this row, and its usage is read off the relayed
               // bytes — figures only, never a booking. With the switch off it is noted on the
               // first 2xx byte exactly as v1.24.136 did (a keep-alive included); with the switch
@@ -3339,14 +3355,16 @@ async function forwardRequest(
       // are real capacity; skipping them under-counts exactly the longest
       // generations (red-team F5). One accrual per request, per-stream running max
       // (M3 — cumulative interim deltas must not be summed).
+      const discardedPrefix = {};
       try {
-        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber);
+        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber, discardedPrefix, attempt);
       } finally {
+        const capacity = discardedPrefix.usage ?? requestInfo;
         accountManager.accrueCapacity?.(account.index, {
-          input: requestInfo._capacityInput || 0,
-          output: requestInfo._capacityOutput || 0,
-          cacheRead: requestInfo._capacityCacheRead || 0,
-          cacheCreation: requestInfo._capacityCacheCreation || 0,
+          input: capacity._capacityInput || 0,
+          output: capacity._capacityOutput || 0,
+          cacheRead: capacity._capacityCacheRead || 0,
+          cacheCreation: capacity._capacityCacheCreation || 0,
           model: requestInfo.model,
         });
       }
@@ -3595,7 +3613,8 @@ async function forwardRequest(
       // account once — no cooldown (it would make the account unavailable to its own
       // retry), no exclusion, through the normal acquire path via a one-hop hint (P1).
       // The second timeout falls through to the move path below.
-      if (err.code === 'UPSTREAM_TTFB' && canRetryBufferedBody && retrySameEligible(account, requestInfo, res, queueConfig)) {
+      if (err.code === 'UPSTREAM_TTFB' && canRetryBufferedBody && !res.destroyed && !res.writableEnded
+        && retrySameEligible(account, requestInfo, res, queueConfig)) {
         requestInfo.sameAccountRetried = true;
         requestInfo.retrySameAccountName = account.name;
         accountManager.releaseAccount(lease, { error: 'upstream_ttfb', scope: 'request' });
@@ -3619,6 +3638,7 @@ async function forwardRequest(
         { network: true, scope: requestScoped ? 'request' : 'account' });
       accountManager.releaseAccount(lease);
       excludedIndexes.add(account.index);
+      if (res.destroyed || res.writableEnded) return;
       // hasEligibleRoute like every sibling gate: with no route left the network-cause
       // hold below is the honest path (a move would land in the no-account queue and
       // answer with a misleading quota message).
@@ -3631,7 +3651,9 @@ async function forwardRequest(
           retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
         );
       }
-      const queued = await queueAndRetry(
+      const interrupted = requestInfo._answerDeliveredAt === attempt;
+      if (interrupted) logFailedAttempt(account.name, transientKind, 'interrupted after output', 'surfaced');
+      const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
@@ -3650,21 +3672,15 @@ async function forwardRequest(
       ctx.status = 503;
       // Record the user-facing failure explicitly so it's greppable in the event
       // log (the in-memory TUI feed scrolls away). `err` is the last network error.
-      console.error(`[Maxpool] Returned connection_unavailable (503) after network errors on all routes (last: "${account.name}" — ${err.code || err.message})`);
-      // Name what actually happened. "Check your internet connection" sent the user
-      // hunting a fault that wasn't there: measured 2026-08-04, 10 requests failed this
-      // way within one hour while every other session kept working — the connection to
-      // Anthropic dropped mid-flight (`terminated`) on each account tried, which is not
-      // the same as the machine being offline. Carrying the real code makes it greppable
-      // and stops the misdiagnosis.
       const lastCode = err.code || err.cause?.code || (err.message || '').slice(0, 40);
+      console.error(`[Maxpool] Returned connection_unavailable ${interrupted ? 'after output' : 'before output'} (last: "${account.name}" — ${lastCode})`);
       sendErrorResponse(res, requestInfo, 503, {
         type: 'error',
         error: {
           type: 'connection_unavailable',
-          message: `The connection to Claude dropped on every account maxpool tried (${lastCode}). `
-            + 'This is not a quota problem, and it is usually brief — sending the message again normally works. '
-            + 'If it keeps happening, the link between this machine and Anthropic is unstable.',
+          message: interrupted
+            ? `The reply was interrupted (${lastCode}). Check any actions already taken before continuing`
+            : `The connection dropped before the reply started (${lastCode}). This is not a quota problem. Try sending the message again`,
         },
       });
       return;
@@ -3794,14 +3810,28 @@ async function readPinRefusal(upRes) {
   const ra = num(upRes.headers.get('retry-after'));
   const retryAfterS = ra != null && ra > 0 ? ra : null;
   let bodyType = null;
+  let bodyText = '';
   if (upRes.body) {
     try {
       const reader = upRes.body.getReader();
-      const r = await Promise.race([reader.read(), sleep(2000).then(() => null)]);
-      if (r?.value) {
-        try { bodyType = JSON.parse(Buffer.from(r.value).subarray(0, 4096).toString())?.error?.type ?? null; } catch { /* not JSON */ }
+      const chunks = [];
+      let timer;
+      const limit = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      try {
+        let size = 0;
+        while (size < 4096) {
+          const part = await Promise.race([reader.read(), limit]);
+          if (!part || part.done) break;
+          const bytes = part.value.subarray(0, 4096 - size);
+          chunks.push(bytes);
+          size += bytes.length;
+          bodyText = Buffer.concat(chunks).toString();
+          try { bodyType = JSON.parse(bodyText)?.error?.type ?? null; break; } catch { /* split frame */ }
+        }
+      } finally {
+        clearTimeout(timer);
+        reader.cancel().catch(() => {});
       }
-      reader.cancel().catch(() => {});
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
@@ -3810,7 +3840,7 @@ async function readPinRefusal(upRes) {
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'
           : 'unavailable';
-  return { cause, retryAfterS, bodyType,
+  return { cause, retryAfterS, bodyType, bodyText,
     inflight: num(upRes.headers.get('x-maxpool-pin-inflight')), limit: num(upRes.headers.get('x-maxpool-pin-limit')) };
 }
 
@@ -4814,7 +4844,8 @@ function sendErrorResponse(res, requestInfo, status, payload, headers = {}) {
       // which process.exit()s and bounces EVERY other in-flight stream. ensureQueueHeartbeat
       // already guards its identical write; this one did not.
       try {
-        res.write(`event: error\ndata: ${JSON.stringify(payload)}\n\n`);
+        const separator = payload.error?.type === 'connection_unavailable' && clientHasRealBytes(res, requestInfo) ? '\n\n' : '';
+        res.write(`${separator}event: error\ndata: ${JSON.stringify(payload)}\n\n`);
       } catch { /* peer vanished mid-write — nothing to deliver, fall through to end() */ }
       try { res.end(); } catch { /* already torn down */ }
     }
@@ -5350,6 +5381,7 @@ function describeRequest(req, body) {
     info.codexCompatible = req.method === 'POST' && /^\/v1\/messages(?:\?|$)/.test(req.url)
       && Array.isArray(json.messages) && json.messages.length > 0;
     if (json.stream) info.stream = true;
+    info._emptyThinkingReplaySafe = info.codexCompatible && isReplaySafeClaudeBody(json);
     const clientIdentity = json.metadata?.user_id;
     let sessionId;
     let agentId;
@@ -5882,7 +5914,7 @@ function totalLen(chunks) {
   return n;
 }
 
-async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null) {
+async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null, discardedPrefix = {}, attemptSeq = null) {
   const reader = webStream.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
@@ -5941,6 +5973,10 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   // first write is its first deliverable byte, as before.
   const sseStream = /text\/event-stream/i.test(responseHeaders?.['content-type'] || '');
   const answerScan = { buf: '', payload: false, account: null, decoder: new TextDecoder() };
+  // True while what is on its way to the client is only the empty startup events: from
+  // the moment the hold is armed until a chunk with real content is written. The error
+  // wording asks one question, did the reply begin, and these events do not begin it.
+  let onlyStartupSoFar = false;
   const carriesAnswer = (chunk) => {
     if (!sseStream) return true;
     scanAnswerChunk(answerScan, typeof chunk === 'string' ? chunk : answerScan.decoder.decode(chunk, { stream: true }), true);
@@ -5948,6 +5984,13 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   };
   const realWrite = (chunk) => {
     if (requestInfo.queueHeartbeatActive) clearQueueHeartbeat(requestInfo);
+    // What the client has really been shown, for the one question the error wording asks:
+    // did the reply begin? An event scan counts the empty startup events as payload, so
+    // the writes that carry only those are named here instead.
+    if (onlyStartupSoFar && !isEmptyThinkingPrefix(chunk, { phase: 'start' })) onlyStartupSoFar = false;
+    if (status < 300 && !onlyStartupSoFar && carriesAnswer(chunk)) {
+      requestInfo._answerDeliveredAt = attemptSeq;
+    }
     // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
     // on headers, never on a ping, never on an error frame alone): the claim, last use,
     // return home and served line.
@@ -5992,43 +6035,85 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   const refusalWatch = requestInfo?._refusalRerouteEligible === true;
   let refusalHoldBuffer = refusalWatch ? [] : null;
   let holdByteAt = null;   // r4/r5: when the FIRST byte entered the (refusal or echo) hold — ONE 30s budget from there
+  const thinkingPrefix = { phase: 'start' };
+  let thinkingChunks = null;
+  let thinkingBytes = 0;
+  let thinkingDeadline;
+  const releaseThinking = (tail) => {
+    const chunks = thinkingChunks;
+    thinkingChunks = null;
+    if (tail) chunks.push(tail);
+    return concatUint8(chunks);
+  };
+  let pendingRead;
+  let idleTimer;
+  let eof = false;
 
   try {
-    while (true) {
+    while (!eof) {
       // Idle guard: a half-open upstream (headers, then silence, never closes) would
       // block reader.read() forever → the whole request handler hangs → neither the
       // lease nor onRequestEnd is released (the "106 phantom active" leak). Bound each
       // read by a per-chunk idle timeout, RESET every chunk so a healthy slow stream
       // is never cut; on a real stall, UPSTREAM_IDLE → the caller frees the lease and
       // ends the client SSE cleanly (isTransient → sendErrorResponse).
-      const readP = reader.read();
-      readP.catch(() => {});  // race-loser must not surface as an unhandled rejection
-      let idleTimer;
-      const idle = new Promise((_, reject) => {
-        idleTimer = setTimeout(
-          () => reject(Object.assign(new Error('upstream idle timeout'), { code: 'UPSTREAM_IDLE' })),
-          idleMs,
-        );
-        idleTimer.unref?.();
-      });
-      let result;
-      try {
-        result = await Promise.race([readP, idle]);
-      } finally {
-        clearTimeout(idleTimer);  // single live timer at a time — no per-chunk timer accumulation
+      if (!pendingRead) {
+        const idle = new Promise((_, reject) => {
+          idleTimer = setTimeout(
+            () => reject(Object.assign(new Error('upstream idle timeout'), { code: 'UPSTREAM_IDLE' })),
+            idleMs,
+          );
+          idleTimer.unref?.();
+        });
+        pendingRead = Promise.race([reader.read(), idle]).finally(() => clearTimeout(idleTimer));
+        pendingRead.catch(() => {}); // a rejection can arrive while a deadline flush is writing
       }
-      const { done, value: chunkValue } = result;
-      if (done) break;
-      let value = chunkValue;
-
-      // Client disconnected — stop reading from upstream
-      if (res.destroyed) break;
+      let result;
+      if (thinkingChunks) {
+        // Flush on the prefix deadline, not the next upstream byte. Keep the same
+        // outstanding read and its original idle timer when the flush wins the race.
+        const remaining = thinkingDeadline - globalThis.performance.now();
+        if (remaining > 0) {
+          let prefixTimer;
+          try {
+            result = await Promise.race([pendingRead, new Promise(resolve => {
+              prefixTimer = setTimeout(resolve, remaining);
+            })]);
+          } catch (err) {
+            if (globalThis.performance.now() < thinkingDeadline) throw err;
+            // Commit the expired hold before consuming this already-failed read.
+          } finally {
+            clearTimeout(prefixTimer);
+          }
+        }
+      } else {
+        result = await pendingRead;
+      }
+      if (result) pendingRead = null;
+      if (res.destroyed || res.writableEnded) break;
+      eof = result?.done === true;
+      let value = result?.value;
+      if (!value) {
+        if (!thinkingChunks) break;
+        value = releaseThinking();
+      } else if (thinkingChunks) {
+        thinkingBytes += value.byteLength;
+        if (thinkingBytes < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
+            && isEmptyThinkingPrefix(value, thinkingPrefix)) {
+          thinkingChunks.push(value);
+          continue;
+        }
+        value = releaseThinking(value);
+      }
 
       // SAFEGUARD-REFUSAL HOLD (see the state block above). Runs BEFORE writeHead so a
       // rerouted turn leaves the client socket completely untouched — the caller can
       // then re-dispatch onto a provider as if the Anthropic attempt never happened.
       if (refusalHoldBuffer) {
-        holdByteAt ??= Date.now();
+        if (holdByteAt == null) {
+          holdByteAt = Date.now();
+          thinkingDeadline = globalThis.performance.now() + EMPTY_THINKING_MAX_MS;
+        }
         refusalHoldBuffer.push(value);
         const held = decoder.decode(concatUint8(refusalHoldBuffer));
         const verdict = classifyHeldStreamPrefix(held);
@@ -6049,6 +6134,16 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
         value = concatUint8(refusalHoldBuffer);
         refusalHoldBuffer = null;
         modelEchoHoldStart = holdByteAt;
+        if (verdict.decision === 'content' && requestInfo._emptyThinkingReplaySafe
+            && !requestInfo._emptyThinkingHoldUsed && status >= 200 && status < 300 && sseStream
+            && value.byteLength < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
+            && !clientHasRealBytes(res, requestInfo) && isEmptyThinkingPrefix(value, thinkingPrefix)) {
+          requestInfo._emptyThinkingHoldUsed = true;
+          onlyStartupSoFar = true;
+          thinkingChunks = [value];
+          thinkingBytes = value.byteLength;
+          continue;
+        }
       }
 
       if (!committed) {
@@ -6176,6 +6271,13 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     if (err?.code === 'REFUSAL_RETRY') refusalRerouting = true;
     throw err;
   } finally {
+    clearTimeout(idleTimer);
+    if (thinkingChunks) {
+      // The discarded attempt consumed upstream capacity, but never owned a reply,
+      // protected a thinking session, or served the client.
+      const usage = discardedPrefix.usage = {};
+      if (thinkingPrefix.usage) noteCapacityUsage(usage, thinkingPrefix.usage, false);
+    }
     // B9: stop the keep-alive before anything else in the teardown, and never re-arm it.
     scrubPingStopped = true;
     if (scrubPingTimer) { clearInterval(scrubPingTimer); scrubPingTimer = null; }
@@ -6438,6 +6540,100 @@ function classifyHeldStreamPrefix(prefix) {
     }
   }
   return { decision: 'hold' };
+}
+
+const EMPTY_THINKING_MAX_BYTES = 64 * 1024;
+const EMPTY_THINKING_MAX_MS = 20_000;
+const STATELESS_CLAUDE_KEYS = [
+  'model', 'stream', 'messages', 'max_tokens', 'system', 'metadata', 'diagnostics',
+  'temperature', 'top_p', 'top_k', 'stop_sequences', 'thinking', 'output_config',
+  'output_format', 'service_tier', 'inference_geo', 'tools', 'tool_choice',
+];
+
+function isReplaySafeClaudeBody(body) {
+  // Unknown request extensions may carry server state. Only arm for the stateless
+  // Messages shape; tools must be client callbacks, never hosted tools.
+  return body.stream === true && typeof body.model === 'string' && /^claude-/i.test(body.model)
+    && hasOnlyKeys(body, STATELESS_CLAUDE_KEYS)
+    && (body.tools === undefined || (Array.isArray(body.tools) && body.tools.every(tool =>
+      (tool?.type === undefined || tool.type === 'custom') && typeof tool?.name === 'string'
+      && tool.input_schema && typeof tool.input_schema === 'object' && !Array.isArray(tool.input_schema))))
+    && body.messages.every(message => typeof message?.content === 'string'
+      || (Array.isArray(message?.content) && message.content.every(block =>
+        ['text', 'image', 'document', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'search_result'].includes(block?.type))));
+}
+
+function hasOnlyKeys(value, keys) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => keys.includes(key));
+}
+
+function isPrefixUsage(usage) {
+  if (usage === undefined) return true;
+  return hasOnlyKeys(usage, ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens',
+    'cache_creation', 'service_tier', 'inference_geo', 'server_tool_use'])
+    && Object.entries(usage).every(([key, value]) => {
+      if (value === null) return true;
+      if (key === 'service_tier' || key === 'inference_geo') return typeof value === 'string';
+      if (key === 'cache_creation') {
+        return hasOnlyKeys(value, ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'])
+          && Object.values(value).every(n => Number.isSafeInteger(n) && n >= 0);
+      }
+      if (key === 'server_tool_use') {
+        return hasOnlyKeys(value, ['web_search_requests', 'web_fetch_requests'])
+          && Object.values(value).every(n => n === 0);
+      }
+      return Number.isSafeInteger(value) && value >= 0;
+    });
+}
+
+function isEmptyThinkingPrefix(bytes, state) {
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return false; }
+  if (text.includes('\r')) return false;
+  const events = text.split('\n\n');
+  if (events.pop() !== '' || !events.length) return false;
+  // Scan the entire chunk, not just the first decisive event used by the refusal
+  // classifier: the same read may already include real output or a partial frame.
+  for (const event of events) {
+    const [name, data, ...rest] = event.split('\n');
+    if (!name.startsWith('event: ') || !data?.startsWith('data: ') || rest.length) return false;
+    let payload;
+    try { payload = JSON.parse(data.slice(6)); } catch { return false; }
+    if (typeof payload?.type !== 'string' || name.slice(7) !== payload.type) return false;
+    if (payload.type === 'ping' && hasOnlyKeys(payload, ['type'])) continue;
+    if (state.phase === 'start' && payload.type === 'message_start' && hasOnlyKeys(payload, ['type', 'message'])) {
+      const message = payload.message;
+      if (!hasOnlyKeys(message, ['id', 'type', 'role', 'model', 'content', 'stop_reason', 'stop_sequence',
+        'stop_details', 'usage', 'container', 'context_management'])
+        || message.type !== 'message' || message.role !== 'assistant' || !message.id || typeof message.id !== 'string'
+        || typeof message.model !== 'string' || !/^claude-/i.test(message.model)
+        || !Array.isArray(message.content) || message.content.length !== 0
+        || message.stop_reason != null || message.stop_sequence != null || message.stop_details != null
+        || message.container != null || message.context_management != null || !isPrefixUsage(message.usage)) return false;
+      state.usage = usageFromSseData(payload);
+      state.phase = 'block';
+    } else if (state.phase === 'block' && payload.type === 'content_block_start' && payload.index === 0
+        && hasOnlyKeys(payload, ['type', 'index', 'content_block'])
+        && hasOnlyKeys(payload.content_block, ['type', 'thinking', 'signature'])
+        && payload.content_block.type === 'thinking' && payload.content_block.thinking === ''
+        && (payload.content_block.signature === undefined || payload.content_block.signature === '')) {
+      state.phase = 'thinking';
+    } else if ((state.phase === 'thinking' || state.phase === 'signed') && payload.index === 0
+        && payload.type === 'content_block_stop' && hasOnlyKeys(payload, ['type', 'index'])) {
+      state.phase = 'stopped';
+    } else if (state.phase === 'thinking' && payload.index === 0 && payload.type === 'content_block_delta'
+        && hasOnlyKeys(payload, ['type', 'index', 'delta'])) {
+      if (payload.delta?.type === 'thinking_delta' && payload.delta.thinking === ''
+          && hasOnlyKeys(payload.delta, ['type', 'thinking'])) continue;
+      if (payload.delta?.type !== 'signature_delta' || typeof payload.delta.signature !== 'string'
+          || !hasOnlyKeys(payload.delta, ['type', 'signature'])) return false;
+      state.phase = 'signed';
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 function extractUsageFromBody(buffer, accountIndex, accountManager, requestInfo = {}) {
