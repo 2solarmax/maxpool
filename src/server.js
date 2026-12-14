@@ -1829,8 +1829,15 @@ async function forwardRequest(
       // next-best account, local or cloud — exactly like a local account's 429.
       if (account.remote && (upRes.status === 429 || upRes.status === 503) && !clientHasRealBytes(res, requestInfo)) {
         const refusal = await readPinRefusal(upRes);
+        // A linked worker can lose its own upstream. Preserve pre-output failover,
+        // without treating the worker's network error as a refusal by this account.
+        const transport = upRes.status === 503 && !upRes.headers.has('x-maxpool-pin-refusal')
+          && refusal.bodyType === 'connection_unavailable';
         accountManager.noteRemoteDepth?.(account.name, refusal.inflight, refusal.limit);
-        if (refusal.cause === 'busy') {
+        if (transport) {
+          finishLink({ neutral: true, status: 503, error: 'remote_connection_unavailable' });
+          requestInfo._moveCause = 'link';
+        } else if (refusal.cause === 'busy') {
           // BUSY is seconds, not an account fault: a bounce (no cooldown, no failure
           // count), and the row repels new placements for a moment.
           const raMs = (refusal.retryAfterS ?? 1) * 1000;
@@ -1896,21 +1903,24 @@ async function forwardRequest(
         }
         excludedIndexes.add(account.index);
         if (retryCount + 1 < maxAttempts && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
-          logFailedAttempt(account.name, `remote-${upRes.status}`, `linked pool refused before any byte (${refusal.cause})`, 'moved');
+          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})`, 'moved');
           detachLinkClose();
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
         }
-        // Every route refused: that is capacity, so it waits here. The body was cancelled
-        // above, so falling through handed the client a 503 with no body.
+        // A transport failure uses the bounded network hold, not the capacity queue.
         detachLinkClose();
         const queued = await queueAndRetry(
           `all routes failed after ${upRes.status} from "${account.name}"`,
           req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-          retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
-          { attempt: [account.name, `remote-${upRes.status}`, 'linked pool refused before any byte; no other route'] },
+          retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, transport ? 'network' : 'capacity',
+          { attempt: [account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : 'linked pool refused before any byte; no other route'] },
         );
         if (queued) return;
         ctx.status = upRes.status;
+        if (transport) {
+          sendErrorBody(res, requestInfo, 503, refusal.bodyText, upRes.headers);
+          return;
+        }
         if (requestInfo._service) requestInfo._service.denied ||= refusal.cause === 'busy' ? 'concurrencyDenied' : 'unclassifiedDenied';
         sendErrorResponse(res, requestInfo, upRes.status, { type: 'error', error: { type: 'overloaded_error', message: `Team pool account "${account.name}" is at capacity` } });
         return;
@@ -3636,11 +3646,12 @@ async function forwardRequest(
         );
       }
       const interrupted = clientHasRealBytes(res, requestInfo);
+      if (interrupted) logFailedAttempt(account.name, transientKind, 'interrupted after output', 'surfaced');
       const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
-        { attempt: [account.name, transientKind, interrupted ? 'transient after output; not retried' : 'transient; no other route'] },
+        { attempt: [account.name, transientKind, 'transient; no other route'] },
       );
       if (queued) return;
       // F3: a request with a deadline that ran out of routes on a first-byte timeout answers the request-scoped
@@ -3793,14 +3804,28 @@ async function readPinRefusal(upRes) {
   const ra = num(upRes.headers.get('retry-after'));
   const retryAfterS = ra != null && ra > 0 ? ra : null;
   let bodyType = null;
+  let bodyText = '';
   if (upRes.body) {
     try {
       const reader = upRes.body.getReader();
-      const r = await Promise.race([reader.read(), sleep(2000).then(() => null)]);
-      if (r?.value) {
-        try { bodyType = JSON.parse(Buffer.from(r.value).subarray(0, 4096).toString())?.error?.type ?? null; } catch { /* not JSON */ }
+      const chunks = [];
+      let timer;
+      const limit = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      try {
+        let size = 0;
+        while (size < 4096) {
+          const part = await Promise.race([reader.read(), limit]);
+          if (!part || part.done) break;
+          const bytes = part.value.subarray(0, 4096 - size);
+          chunks.push(bytes);
+          size += bytes.length;
+          bodyText = Buffer.concat(chunks).toString();
+          try { bodyType = JSON.parse(bodyText)?.error?.type ?? null; break; } catch { /* split frame */ }
+        }
+      } finally {
+        clearTimeout(timer);
+        reader.cancel().catch(() => {});
       }
-      reader.cancel().catch(() => {});
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
@@ -3809,7 +3834,7 @@ async function readPinRefusal(upRes) {
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'
           : 'unavailable';
-  return { cause, retryAfterS, bodyType,
+  return { cause, retryAfterS, bodyType, bodyText,
     inflight: num(upRes.headers.get('x-maxpool-pin-inflight')), limit: num(upRes.headers.get('x-maxpool-pin-limit')) };
 }
 
