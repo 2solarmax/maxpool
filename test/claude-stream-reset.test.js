@@ -278,25 +278,28 @@ test('silence releases the prefix at the deadline and retains the pending read',
 // The hold itself is 20 s, so this test carries the same longer timeout as the silence test above.
 test('a drop after only the empty startup events is retried and is not called an interruption', { timeout: 35_000 }, async t => {
   let prefixReadAt = null;
-  // A deferred cut: the upstream handler installs it when the first request arrives.
-  let cutWhenAsked = null;
-  const fixture = await boot(t, { prefix: failedPrefix, onPrefix: () => { prefixReadAt = Date.now(); } });
-  cutWhenAsked = fixture.cut;
-  const response = await fetch(url(fixture.port), {
+  let prefixRead = null;
+  const read = new Promise(resolve => { prefixRead = resolve; });
+  const fixture = await boot(t, { prefix: failedPrefix, onPrefix: () => { prefixReadAt = Date.now(); prefixRead(); } });
+  const response = await fetch(url(fixture.port) + '/v1/messages', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test' },
     body: requestBody(), signal: AbortSignal.timeout(33_000),
   });
   const reader = response.body.getReader();
   let text = '';
+  const received = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += Buffer.from(value).toString();
+    }
+  })();
   // The proxy holds the empty prefix for 20 s and then flushes it. Cut the upstream
   // once that hold has certainly ended, with nothing but the prefix sent so far.
+  await Promise.race([read, new Promise((_resolve, reject) => setTimeout(() => reject(new Error('the proxy never read the prefix')), 8_000).unref?.())]);
   await new Promise(resolve => setTimeout(resolve, Math.max(0, prefixReadAt + 20_600 - Date.now())));
-  cutWhenAsked();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    text += Buffer.from(value).toString();
-  }
+  fixture.cut();
+  await received;
   assert.equal(fixture.reset.fired, true, 'the upstream was really cut');
   assert.doesNotMatch(text, /The reply was interrupted/);
   assert.equal(fixture.calls.length, 2, 'the turn is retried on another account');
