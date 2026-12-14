@@ -3339,14 +3339,16 @@ async function forwardRequest(
       // are real capacity; skipping them under-counts exactly the longest
       // generations (red-team F5). One accrual per request, per-stream running max
       // (M3 — cumulative interim deltas must not be summed).
+      const discardedPrefix = {};
       try {
-        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber);
+        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber, discardedPrefix);
       } finally {
+        const capacity = discardedPrefix.usage ?? requestInfo;
         accountManager.accrueCapacity?.(account.index, {
-          input: requestInfo._capacityInput || 0,
-          output: requestInfo._capacityOutput || 0,
-          cacheRead: requestInfo._capacityCacheRead || 0,
-          cacheCreation: requestInfo._capacityCacheCreation || 0,
+          input: capacity._capacityInput || 0,
+          output: capacity._capacityOutput || 0,
+          cacheRead: capacity._capacityCacheRead || 0,
+          cacheCreation: capacity._capacityCacheCreation || 0,
           model: requestInfo.model,
         });
       }
@@ -3595,7 +3597,8 @@ async function forwardRequest(
       // account once — no cooldown (it would make the account unavailable to its own
       // retry), no exclusion, through the normal acquire path via a one-hop hint (P1).
       // The second timeout falls through to the move path below.
-      if (err.code === 'UPSTREAM_TTFB' && canRetryBufferedBody && retrySameEligible(account, requestInfo, res, queueConfig)) {
+      if (err.code === 'UPSTREAM_TTFB' && canRetryBufferedBody && !res.destroyed && !res.writableEnded
+        && retrySameEligible(account, requestInfo, res, queueConfig)) {
         requestInfo.sameAccountRetried = true;
         requestInfo.retrySameAccountName = account.name;
         accountManager.releaseAccount(lease, { error: 'upstream_ttfb', scope: 'request' });
@@ -3619,6 +3622,7 @@ async function forwardRequest(
         { network: true, scope: requestScoped ? 'request' : 'account' });
       accountManager.releaseAccount(lease);
       excludedIndexes.add(account.index);
+      if (res.destroyed || res.writableEnded) return;
       // hasEligibleRoute like every sibling gate: with no route left the network-cause
       // hold below is the honest path (a move would land in the no-account queue and
       // answer with a misleading quota message).
@@ -3631,11 +3635,12 @@ async function forwardRequest(
           retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
         );
       }
-      const queued = await queueAndRetry(
+      const interrupted = clientHasRealBytes(res, requestInfo);
+      const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
-        { attempt: [account.name, transientKind, 'transient; no other route'] },
+        { attempt: [account.name, transientKind, interrupted ? 'transient after output; not retried' : 'transient; no other route'] },
       );
       if (queued) return;
       // F3: a request with a deadline that ran out of routes on a first-byte timeout answers the request-scoped
@@ -3650,21 +3655,15 @@ async function forwardRequest(
       ctx.status = 503;
       // Record the user-facing failure explicitly so it's greppable in the event
       // log (the in-memory TUI feed scrolls away). `err` is the last network error.
-      console.error(`[Maxpool] Returned connection_unavailable (503) after network errors on all routes (last: "${account.name}" — ${err.code || err.message})`);
-      // Name what actually happened. "Check your internet connection" sent the user
-      // hunting a fault that wasn't there: measured 2026-08-04, 10 requests failed this
-      // way within one hour while every other session kept working — the connection to
-      // Anthropic dropped mid-flight (`terminated`) on each account tried, which is not
-      // the same as the machine being offline. Carrying the real code makes it greppable
-      // and stops the misdiagnosis.
       const lastCode = err.code || err.cause?.code || (err.message || '').slice(0, 40);
+      console.error(`[Maxpool] Returned connection_unavailable ${interrupted ? 'after output' : 'before output'} (last: "${account.name}" — ${lastCode})`);
       sendErrorResponse(res, requestInfo, 503, {
         type: 'error',
         error: {
           type: 'connection_unavailable',
-          message: `The connection to Claude dropped on every account maxpool tried (${lastCode}). `
-            + 'This is not a quota problem, and it is usually brief — sending the message again normally works. '
-            + 'If it keeps happening, the link between this machine and Anthropic is unstable.',
+          message: interrupted
+            ? `The reply was interrupted (${lastCode}). Check any actions already taken before continuing`
+            : `The connection dropped before the reply started (${lastCode}). This is not a quota problem. Try sending the message again`,
         },
       });
       return;
@@ -4814,7 +4813,8 @@ function sendErrorResponse(res, requestInfo, status, payload, headers = {}) {
       // which process.exit()s and bounces EVERY other in-flight stream. ensureQueueHeartbeat
       // already guards its identical write; this one did not.
       try {
-        res.write(`event: error\ndata: ${JSON.stringify(payload)}\n\n`);
+        const separator = payload.error?.type === 'connection_unavailable' && clientHasRealBytes(res, requestInfo) ? '\n\n' : '';
+        res.write(`${separator}event: error\ndata: ${JSON.stringify(payload)}\n\n`);
       } catch { /* peer vanished mid-write — nothing to deliver, fall through to end() */ }
       try { res.end(); } catch { /* already torn down */ }
     }
@@ -5350,6 +5350,7 @@ function describeRequest(req, body) {
     info.codexCompatible = req.method === 'POST' && /^\/v1\/messages(?:\?|$)/.test(req.url)
       && Array.isArray(json.messages) && json.messages.length > 0;
     if (json.stream) info.stream = true;
+    info._emptyThinkingReplaySafe = info.codexCompatible && isReplaySafeClaudeBody(json);
     const clientIdentity = json.metadata?.user_id;
     let sessionId;
     let agentId;
@@ -5882,7 +5883,7 @@ function totalLen(chunks) {
   return n;
 }
 
-async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null) {
+async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null, discardedPrefix = {}) {
   const reader = webStream.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
@@ -5992,43 +5993,85 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   const refusalWatch = requestInfo?._refusalRerouteEligible === true;
   let refusalHoldBuffer = refusalWatch ? [] : null;
   let holdByteAt = null;   // r4/r5: when the FIRST byte entered the (refusal or echo) hold — ONE 30s budget from there
+  const thinkingPrefix = { phase: 'start' };
+  let thinkingChunks = null;
+  let thinkingBytes = 0;
+  let thinkingDeadline;
+  const releaseThinking = (tail) => {
+    const chunks = thinkingChunks;
+    thinkingChunks = null;
+    if (tail) chunks.push(tail);
+    return concatUint8(chunks);
+  };
+  let pendingRead;
+  let idleTimer;
+  let eof = false;
 
   try {
-    while (true) {
+    while (!eof) {
       // Idle guard: a half-open upstream (headers, then silence, never closes) would
       // block reader.read() forever → the whole request handler hangs → neither the
       // lease nor onRequestEnd is released (the "106 phantom active" leak). Bound each
       // read by a per-chunk idle timeout, RESET every chunk so a healthy slow stream
       // is never cut; on a real stall, UPSTREAM_IDLE → the caller frees the lease and
       // ends the client SSE cleanly (isTransient → sendErrorResponse).
-      const readP = reader.read();
-      readP.catch(() => {});  // race-loser must not surface as an unhandled rejection
-      let idleTimer;
-      const idle = new Promise((_, reject) => {
-        idleTimer = setTimeout(
-          () => reject(Object.assign(new Error('upstream idle timeout'), { code: 'UPSTREAM_IDLE' })),
-          idleMs,
-        );
-        idleTimer.unref?.();
-      });
-      let result;
-      try {
-        result = await Promise.race([readP, idle]);
-      } finally {
-        clearTimeout(idleTimer);  // single live timer at a time — no per-chunk timer accumulation
+      if (!pendingRead) {
+        const idle = new Promise((_, reject) => {
+          idleTimer = setTimeout(
+            () => reject(Object.assign(new Error('upstream idle timeout'), { code: 'UPSTREAM_IDLE' })),
+            idleMs,
+          );
+          idleTimer.unref?.();
+        });
+        pendingRead = Promise.race([reader.read(), idle]).finally(() => clearTimeout(idleTimer));
+        pendingRead.catch(() => {}); // a rejection can arrive while a deadline flush is writing
       }
-      const { done, value: chunkValue } = result;
-      if (done) break;
-      let value = chunkValue;
-
-      // Client disconnected — stop reading from upstream
-      if (res.destroyed) break;
+      let result;
+      if (thinkingChunks) {
+        // Flush on the prefix deadline, not the next upstream byte. Keep the same
+        // outstanding read and its original idle timer when the flush wins the race.
+        const remaining = thinkingDeadline - globalThis.performance.now();
+        if (remaining > 0) {
+          let prefixTimer;
+          try {
+            result = await Promise.race([pendingRead, new Promise(resolve => {
+              prefixTimer = setTimeout(resolve, remaining);
+            })]);
+          } catch (err) {
+            if (globalThis.performance.now() < thinkingDeadline) throw err;
+            // Commit the expired hold before consuming this already-failed read.
+          } finally {
+            clearTimeout(prefixTimer);
+          }
+        }
+      } else {
+        result = await pendingRead;
+      }
+      if (result) pendingRead = null;
+      if (res.destroyed || res.writableEnded) break;
+      eof = result?.done === true;
+      let value = result?.value;
+      if (!value) {
+        if (!thinkingChunks) break;
+        value = releaseThinking();
+      } else if (thinkingChunks) {
+        thinkingBytes += value.byteLength;
+        if (thinkingBytes < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
+            && isEmptyThinkingPrefix(value, thinkingPrefix)) {
+          thinkingChunks.push(value);
+          continue;
+        }
+        value = releaseThinking(value);
+      }
 
       // SAFEGUARD-REFUSAL HOLD (see the state block above). Runs BEFORE writeHead so a
       // rerouted turn leaves the client socket completely untouched — the caller can
       // then re-dispatch onto a provider as if the Anthropic attempt never happened.
       if (refusalHoldBuffer) {
-        holdByteAt ??= Date.now();
+        if (holdByteAt == null) {
+          holdByteAt = Date.now();
+          thinkingDeadline = globalThis.performance.now() + EMPTY_THINKING_MAX_MS;
+        }
         refusalHoldBuffer.push(value);
         const held = decoder.decode(concatUint8(refusalHoldBuffer));
         const verdict = classifyHeldStreamPrefix(held);
@@ -6049,6 +6092,15 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
         value = concatUint8(refusalHoldBuffer);
         refusalHoldBuffer = null;
         modelEchoHoldStart = holdByteAt;
+        if (verdict.decision === 'content' && requestInfo._emptyThinkingReplaySafe
+            && !requestInfo._emptyThinkingHoldUsed && status >= 200 && status < 300 && sseStream
+            && value.byteLength < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
+            && !clientHasRealBytes(res, requestInfo) && isEmptyThinkingPrefix(value, thinkingPrefix)) {
+          requestInfo._emptyThinkingHoldUsed = true;
+          thinkingChunks = [value];
+          thinkingBytes = value.byteLength;
+          continue;
+        }
       }
 
       if (!committed) {
@@ -6176,6 +6228,13 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     if (err?.code === 'REFUSAL_RETRY') refusalRerouting = true;
     throw err;
   } finally {
+    clearTimeout(idleTimer);
+    if (thinkingChunks) {
+      // The discarded attempt consumed upstream capacity, but never owned a reply,
+      // protected a thinking session, or served the client.
+      const usage = discardedPrefix.usage = {};
+      if (thinkingPrefix.usage) noteCapacityUsage(usage, thinkingPrefix.usage, false);
+    }
     // B9: stop the keep-alive before anything else in the teardown, and never re-arm it.
     scrubPingStopped = true;
     if (scrubPingTimer) { clearInterval(scrubPingTimer); scrubPingTimer = null; }
@@ -6438,6 +6497,100 @@ function classifyHeldStreamPrefix(prefix) {
     }
   }
   return { decision: 'hold' };
+}
+
+const EMPTY_THINKING_MAX_BYTES = 64 * 1024;
+const EMPTY_THINKING_MAX_MS = 20_000;
+const STATELESS_CLAUDE_KEYS = [
+  'model', 'stream', 'messages', 'max_tokens', 'system', 'metadata', 'diagnostics',
+  'temperature', 'top_p', 'top_k', 'stop_sequences', 'thinking', 'output_config',
+  'output_format', 'service_tier', 'inference_geo', 'tools', 'tool_choice',
+];
+
+function isReplaySafeClaudeBody(body) {
+  // Unknown request extensions may carry server state. Only arm for the stateless
+  // Messages shape; tools must be client callbacks, never hosted tools.
+  return body.stream === true && typeof body.model === 'string' && /^claude-/i.test(body.model)
+    && hasOnlyKeys(body, STATELESS_CLAUDE_KEYS)
+    && (body.tools === undefined || (Array.isArray(body.tools) && body.tools.every(tool =>
+      (tool?.type === undefined || tool.type === 'custom') && typeof tool?.name === 'string'
+      && tool.input_schema && typeof tool.input_schema === 'object' && !Array.isArray(tool.input_schema))))
+    && body.messages.every(message => typeof message?.content === 'string'
+      || (Array.isArray(message?.content) && message.content.every(block =>
+        ['text', 'image', 'document', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'search_result'].includes(block?.type))));
+}
+
+function hasOnlyKeys(value, keys) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => keys.includes(key));
+}
+
+function isPrefixUsage(usage) {
+  if (usage === undefined) return true;
+  return hasOnlyKeys(usage, ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens',
+    'cache_creation', 'service_tier', 'inference_geo', 'server_tool_use'])
+    && Object.entries(usage).every(([key, value]) => {
+      if (value === null) return true;
+      if (key === 'service_tier' || key === 'inference_geo') return typeof value === 'string';
+      if (key === 'cache_creation') {
+        return hasOnlyKeys(value, ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'])
+          && Object.values(value).every(n => Number.isSafeInteger(n) && n >= 0);
+      }
+      if (key === 'server_tool_use') {
+        return hasOnlyKeys(value, ['web_search_requests', 'web_fetch_requests'])
+          && Object.values(value).every(n => n === 0);
+      }
+      return Number.isSafeInteger(value) && value >= 0;
+    });
+}
+
+function isEmptyThinkingPrefix(bytes, state) {
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return false; }
+  if (text.includes('\r')) return false;
+  const events = text.split('\n\n');
+  if (events.pop() !== '' || !events.length) return false;
+  // Scan the entire chunk, not just the first decisive event used by the refusal
+  // classifier: the same read may already include real output or a partial frame.
+  for (const event of events) {
+    const [name, data, ...rest] = event.split('\n');
+    if (!name.startsWith('event: ') || !data?.startsWith('data: ') || rest.length) return false;
+    let payload;
+    try { payload = JSON.parse(data.slice(6)); } catch { return false; }
+    if (typeof payload?.type !== 'string' || name.slice(7) !== payload.type) return false;
+    if (payload.type === 'ping' && hasOnlyKeys(payload, ['type'])) continue;
+    if (state.phase === 'start' && payload.type === 'message_start' && hasOnlyKeys(payload, ['type', 'message'])) {
+      const message = payload.message;
+      if (!hasOnlyKeys(message, ['id', 'type', 'role', 'model', 'content', 'stop_reason', 'stop_sequence',
+        'stop_details', 'usage', 'container', 'context_management'])
+        || message.type !== 'message' || message.role !== 'assistant' || !message.id || typeof message.id !== 'string'
+        || typeof message.model !== 'string' || !/^claude-/i.test(message.model)
+        || !Array.isArray(message.content) || message.content.length !== 0
+        || message.stop_reason != null || message.stop_sequence != null || message.stop_details != null
+        || message.container != null || message.context_management != null || !isPrefixUsage(message.usage)) return false;
+      state.usage = usageFromSseData(payload);
+      state.phase = 'block';
+    } else if (state.phase === 'block' && payload.type === 'content_block_start' && payload.index === 0
+        && hasOnlyKeys(payload, ['type', 'index', 'content_block'])
+        && hasOnlyKeys(payload.content_block, ['type', 'thinking', 'signature'])
+        && payload.content_block.type === 'thinking' && payload.content_block.thinking === ''
+        && (payload.content_block.signature === undefined || payload.content_block.signature === '')) {
+      state.phase = 'thinking';
+    } else if ((state.phase === 'thinking' || state.phase === 'signed') && payload.index === 0
+        && payload.type === 'content_block_stop' && hasOnlyKeys(payload, ['type', 'index'])) {
+      state.phase = 'stopped';
+    } else if (state.phase === 'thinking' && payload.index === 0 && payload.type === 'content_block_delta'
+        && hasOnlyKeys(payload, ['type', 'index', 'delta'])) {
+      if (payload.delta?.type === 'thinking_delta' && payload.delta.thinking === ''
+          && hasOnlyKeys(payload.delta, ['type', 'thinking'])) continue;
+      if (payload.delta?.type !== 'signature_delta' || typeof payload.delta.signature !== 'string'
+          || !hasOnlyKeys(payload.delta, ['type', 'signature'])) return false;
+      state.phase = 'signed';
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 function extractUsageFromBody(buffer, accountIndex, accountManager, requestInfo = {}) {
