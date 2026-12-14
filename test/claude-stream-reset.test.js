@@ -41,7 +41,7 @@ const requestBody = (tools) => JSON.stringify({
 });
 const url = (port) => `http://127.0.0.1:${port}`;
 
-async function boot(t, { prefix, linked = false, onPrefix, cutWhenAsked = false } = {}) {
+async function boot(t, { prefix, linked = false, onPrefix } = {}) {
   const cleanup = [];
   t.after(async () => { for (const fn of cleanup.reverse()) await fn(); });
   const origins = new Set();
@@ -77,7 +77,7 @@ async function boot(t, { prefix, linked = false, onPrefix, cutWhenAsked = false 
             reset.bytes.push(Buffer.from(result.value));
             if (Buffer.concat(reset.bytes).length >= Buffer.byteLength(prefix)) {
               onPrefix?.();
-              if (!onPrefix || cutWhenAsked) cutSocket();
+              if (!onPrefix) cutSocket();
             }
           }
           return result;
@@ -151,7 +151,10 @@ async function boot(t, { prefix, linked = false, onPrefix, cutWhenAsked = false 
       proxy: { apiKey: 'tc-test' }, upstream: upstreamUrl, queue, routing: { perPerson: { enabled: true } },
     }));
   }
-  return { port, calls, hops, reset, capacity, manager, finishStream: tail => finishStream(tail), cut: () => cutSocket() };
+  // Cut the upstream of the FIRST request once the proxy has read its prefix and the
+  // test says so (the upstream handler above assigns cutSocket when that request arrives).
+  const cut = () => { assert.equal(typeof cutSocket, 'function', 'the first upstream request has arrived'); cutSocket(); };
+  return { port, calls, hops, reset, capacity, manager, finishStream: tail => finishStream(tail), cut };
 }
 
 const post = (fixture, tools) => postTurn(fixture.port, requestBody(tools), { signal: AbortSignal.timeout(8_000) });
@@ -272,19 +275,23 @@ test('silence releases the prefix at the deadline and retains the pending read',
 
 // Empty startup events flushed by the silent hold are not a reply. A drop right
 // after them is still a drop before the reply started: retried, and described that way.
-test('a drop after only the empty startup events is retried and is not called an interruption', options, async t => {
+// The hold itself is 20 s, so this test carries the same longer timeout as the silence test above.
+test('a drop after only the empty startup events is retried and is not called an interruption', { timeout: 35_000 }, async t => {
   let prefixReadAt = null;
-  const fixture = await boot(t, { prefix: failedPrefix, cutWhenAsked: true, onPrefix: () => { prefixReadAt = Date.now(); } });
+  // A deferred cut: the upstream handler installs it when the first request arrives.
+  let cutWhenAsked = null;
+  const fixture = await boot(t, { prefix: failedPrefix, onPrefix: () => { prefixReadAt = Date.now(); } });
+  cutWhenAsked = fixture.cut;
   const response = await fetch(url(fixture.port), {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test' },
-    body: requestBody(), signal: AbortSignal.timeout(30_000),
+    body: requestBody(), signal: AbortSignal.timeout(33_000),
   });
   const reader = response.body.getReader();
   let text = '';
   // The proxy holds the empty prefix for 20 s and then flushes it. Cut the upstream
   // once that hold has certainly ended, with nothing but the prefix sent so far.
   await new Promise(resolve => setTimeout(resolve, Math.max(0, prefixReadAt + 20_600 - Date.now())));
-  fixture.cut();
+  cutWhenAsked();
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
