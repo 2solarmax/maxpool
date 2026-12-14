@@ -2461,31 +2461,26 @@ export class TUI {
   }
 
   async _cycleRoutingMode() {
-    const modes = TUI.ROUTING_MODES;
-    const cur = this.am.scheduler?.routingMode || 'sticky';
-    const next = modes[(modes.findIndex(m => m.id === cur) + 1) % modes.length];
-    const previousMode = this.config.scheduler?.routingMode;
-    const previousLegacy = this.config.scheduler?.crossProviderFallbackPolicy;
-    this.am.setProviderRoutingMode?.(next.id);
-    this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: next.id };
-    // Clear the stale legacy policy so it can't contradict the new mode in
-    // /maxpool/status or be read by code that still references it.
-    delete this.config.scheduler.crossProviderFallbackPolicy;
+    if (this._routingModeBusy) return;   // a second press while the first save is running is ignored
+    this._routingModeBusy = true;
     try {
-      // Only this action writes the mode; other saves leave a choice made elsewhere alone.
+      const modes = TUI.ROUTING_MODES;
+      const cur = this.am.scheduler?.routingMode || 'sticky';
+      const next = modes[(modes.findIndex(m => m.id === cur) + 1) % modes.length];
+      // Save first: a mode that is not on disk would be lost on restart, so nothing
+      // is switched in the running pool until the save has succeeded.
       await this.saveConfig(this.config, null, { scheduler: { routingMode: next.id } });
+      this.am.setProviderRoutingMode?.(next.id);
+      this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: next.id };
+      // Clear the stale legacy policy so it can't contradict the new mode in
+      // /maxpool/status or be read by code that still references it.
+      delete this.config.scheduler.crossProviderFallbackPolicy;
+      this._addLog(`Routing: ${next.label} — ${next.help}`);
     } catch (e) {
-      // A choice that is not on disk would revert on restart: put memory and the pool
-      // back to what is saved, and say so instead of logging a mode that will not last.
-      if (this.config.scheduler?.routingMode === next.id) {
-        this.am.setProviderRoutingMode?.(cur);
-        this.config.scheduler.routingMode = previousMode;
-        if (previousLegacy !== undefined) this.config.scheduler.crossProviderFallbackPolicy = previousLegacy;
-      }
       this._addLog(`Could not save: ${e.message}`);
-      return;
+    } finally {
+      this._routingModeBusy = false;
     }
-    this._addLog(`Routing: ${next.label} — ${next.help}`);
   }
 
   _keySelect(k) {

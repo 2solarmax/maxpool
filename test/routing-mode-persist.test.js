@@ -20,6 +20,8 @@ const readJson = async p => JSON.parse(await readFile(p, 'utf8'));
 const expiresAt = Date.now() + 3600_000;
 const oauth = (name, extra = {}) => ({ name, type: 'oauth', accountUuid: `U-${name}`, accessToken: `tok-${name}`, refreshToken: 'r', expiresAt, ...extra });
 const WORKER_ENV = { MAXPOOL_SERVER_WORKER: '1', MAXPOOL_DISABLE_SLEEP_GUARD: '1', MAXPOOL_DISABLE_QUOTA_PROBE: '1' };
+// A terminal started by this file is always its own: never a viewer of a live pool session.
+const FIXTURE_ENV = { ...WORKER_ENV, MAXPOOL_SERVICE: '0', MAXPOOL_TMUX_SOCK: '', TMUX: '' };
 const KEY = 'tc-admin';
 const accounts = () => [oauth('a1'), oauth('a2')];
 
@@ -128,7 +130,7 @@ for (const [initial, before, expected, after] of [
 
 /** One terminal on `configPath`; `action` drives it; returns after a clean quit. */
 async function withTerminal(t, configPath, action, { width = 160 } = {}) {
-  const term = new Terminal({ ...process.env, ...WORKER_ENV, MAXPOOL_CONFIG: configPath, TERM: 'xterm-256color' }, width);
+  const term = new Terminal({ ...process.env, ...FIXTURE_ENV, MAXPOOL_CONFIG: configPath, TERM: 'xterm-256color' }, width);
   try {
     await term.next('PID ');
     term.cmd('read');
@@ -198,17 +200,70 @@ test('the settings merge writes exactly the keys an action names', () => {
   assert.equal(JSON.stringify(disk), before, 'a save naming no setting changes nothing');
 });
 
-test('a mode change that cannot be saved is reported, and the pool keeps the mode still on disk', { timeout: 20_000 }, async () => {
+test('a mode change that cannot be saved is reported, and nothing changes in the running pool', { timeout: 20_000 }, async () => {
   const am = new AccountManager(accounts(), 0.9, { routingMode: 'sticky' });
   const config = { scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' } };
   const tui = new TUI({ accountManager: am, config, saveConfig: async () => { throw new Error('disk full'); } });
   const logs = [];
   tui._addLog = line => logs.push(line);   // the constructor takes no logger
   await tui._cycleRoutingMode();
-  assert.equal(am.scheduler.routingMode, 'sticky', 'the running pool keeps the mode that is still on disk');
-  assert.equal(config.scheduler.routingMode, 'sticky');
-  assert.equal(config.scheduler.crossProviderFallbackPolicy, 'never', 'the setting cleared for the new mode comes back');
-  assert.match(logs.at(-1) ?? '', /Could not save: disk full/, 'the operator is told');
+  assert.equal(am.scheduler.routingMode, 'sticky', 'the running pool never leaves the mode that is on disk');
+  assert.deepEqual(config.scheduler, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' }, 'memory is untouched too');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /Could not save: disk full/, 'the operator is told');
+});
+
+test('a mode change reaches the running pool only once it is saved, and a second press during the save is ignored', { timeout: 20_000 }, async () => {
+  const am = new AccountManager(accounts(), 0.9, { routingMode: 'sticky' });
+  const config = { scheduler: { routingMode: 'sticky' } };
+  const saves = [];
+  let release;
+  const tui = new TUI({ accountManager: am, config, saveConfig: (_c, _a, settings) => { saves.push(settings); return new Promise(resolve => { release = resolve; }); } });
+  tui._addLog = () => {};
+  const first = tui._cycleRoutingMode();
+  await tui._cycleRoutingMode();
+  assert.deepEqual(saves, [{ scheduler: { routingMode: 'balance' } }], 'one save for two presses');
+  assert.equal(am.scheduler.routingMode, 'sticky', 'the pool still runs the saved mode while the save is in flight');
+  release();
+  await first;
+  assert.equal(am.scheduler.routingMode, 'balance', 'the pool switches once the save has succeeded');
+  assert.equal(config.scheduler.routingMode, 'balance');
+});
+
+// Each terminal action names exactly the settings it changed. Dropping an argument
+// would make that setting revert on the next restart while every other test stays green.
+test('each settings action saves exactly what it changed', async () => {
+  const zai = { type: 'provider', provider: 'zai', credential: 'k', upstream: 'http://127.0.0.1:9' };
+  const cases = [
+    ['_cycleRoutingMode', { scheduler: { routingMode: 'balance' } }],
+    ['_cycleStickyBusyBudget', { scheduler: { stickyBusyBudgetMs: 30000 } }],
+    ['_toggleWeeklyAware', { scheduler: { weeklyAwareScoring: false } }],
+    ['_toggleChatGPTSessionRouting', { providers: { codex: { sessionRouting: 'same-provider' } } }],
+    ['_toggleAutoUpdate', { top: { updateCheck: true, autoUpdate: true, autoApply: true } }],
+    ['_togglePeakDepreference', { providers: { zai: { peakDepreference: false } } }],
+    ['_cyclePeakCap', { providers: { zai: { peakCap: 0.75 } } }],
+  ];
+  for (const [method, expected] of cases) {
+    const saves = [];
+    const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }, zai], 0.9,
+      { routingMode: 'sticky', weeklyAwareScoring: true, stickyBusyBudgetMs: 60000, providers: { zai: { peakWindows: [[0, 24]], peakCap: 1, peakDepreference: true } } });
+    const tui = new TUI({ accountManager: am, config: { scheduler: {}, updateCheck: false, autoUpdate: false, autoApply: false },
+      saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
+    tui._addLog = () => {};
+    await tui[method]();
+    assert.deepEqual(saves, [expected], `${method} saves its own setting`);
+  }
+  // The provider fallback is asked for by key (g = GLM, k = Kimi).
+  const saves = [];
+  const am = new AccountManager([zai], 0.9, { routingMode: 'sticky' });
+  const tui = new TUI({ accountManager: am, config: { scheduler: {} }, saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
+  tui._addLog = () => {};
+  let confirmed = null;
+  tui._confirm = (_title, _text, apply) => { confirmed = apply; };
+  tui._cycleProviderClaudeFallback('zai');   // off to on asks first
+  assert.equal(typeof confirmed, 'function', 'turning the fallback on asks first');
+  await confirmed();
+  assert.deepEqual(saves, [{ providers: { zai: { claudeFallback: 'when-exhausted' } } }], 'the GLM fallback saves its own setting');
 });
 
 test('a renewal registry link added on disk reaches an open terminal without a restart', options, async t => {
