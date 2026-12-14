@@ -5984,16 +5984,16 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   };
   const realWrite = (chunk) => {
     if (requestInfo.queueHeartbeatActive) clearQueueHeartbeat(requestInfo);
-    // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
-    // on headers, never on a ping, never on an error frame alone): the claim, last use,
-    // return home and served line.
     // What the client has really been shown, for the one question the error wording asks:
     // did the reply begin? An event scan counts the empty startup events as payload, so
-    // the one write that releases them from the silent hold is named here instead.
+    // the writes that carry only those are named here instead.
     if (onlyStartupSoFar && !isEmptyThinkingPrefix(chunk, { phase: 'start' })) onlyStartupSoFar = false;
     if (status < 300 && !onlyStartupSoFar && carriesAnswer(chunk)) {
       requestInfo._answerDeliveredAt = attemptSeq;
     }
+    // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
+    // on headers, never on a ping, never on an error frame alone): the claim, last use,
+    // return home and served line.
     if (!ppBooked && status < 300 && carriesAnswer(chunk)) {
       ppBooked = true;
       const pending = requestInfo._ppPending;

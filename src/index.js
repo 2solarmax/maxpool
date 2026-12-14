@@ -20,14 +20,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { RoutingServiceAnalytics } from './routing-service-analytics.js';
 import { RoutingCapacityAnalytics } from './routing-capacity-analytics.js';
-import { applySettingsChange, loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
+import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
 import { setEventLogPath, installConsoleMirror, setConsoleStdoutSuppressed, setConsoleNonBlocking, reassertConsoleNonBlocking, appendEventLog, printFatal } from './event-log.js';
 import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } from './cloud-login.js';
 import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
 import { AccountManager, combineEfficiency } from './account-manager.js';
-import { perPersonSwitchOf, routingToDisk, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
+import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { createProxyServer, REQUEST_IDLE_MAX_MS } from './server.js';
@@ -55,7 +55,7 @@ import { loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon, toke
 import { TUI, writeTerminalSync, reclaimRawModeLogged, whenTerminalCaughtUp } from './tui.js';
 import { createTerminalModeSwitcher } from './terminal-mode.js';
 import { RestartController } from './restart-controller.js';
-import { applyTuiAccountChange, canPersistOAuthRefresh, findAccountConfigIndex, isClaudeOAuthAccount, oauthTokensForDiskSync, planClaudeOAuthLogin, resolveAccounts } from './account-config.js';
+import { canPersistOAuthRefresh, findAccountConfigIndex, isClaudeOAuthAccount, oauthTokensForDiskSync, planClaudeOAuthLogin, resolveAccounts } from './account-config.js';
 import { maybeCheckForUpdate, getCurrentVersion, markApplied, clearQuarantine, captureBootVersion } from './updater.js';
 import {
   runReloadBaton,
@@ -1575,12 +1575,9 @@ async function serverWorkerCommand() {
       saveConfig: (_config, accountChange, settings) => {
         let committed = null;
         const saved = atomicConfigUpdate(diskConfig => {
-          // Every save that is not a settings change carries routing (the pin and the
-          // per-person switch), including an account edit that clears or retargets a
-          // pin. A settings save writes only its own setting and leaves routing alone.
-          if (settings) applySettingsChange(diskConfig, settings);
-          else committed = routingToDisk(diskConfig, config, switchState);
-          if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
+          const applied = applyTerminalSave(diskConfig, config, switchState, { accountChange, settings });
+          committed = applied.committed;
+          return applied.changed;
         });
         // A committed toggle is not done until memory, disk and the router agree. Memory
         // takes the block exactly as committed — the switch it asked for, every other

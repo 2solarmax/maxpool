@@ -7,8 +7,7 @@ import { createInterface } from 'node:readline';
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { TUI } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-import { applyTuiAccountChange } from '../src/account-config.js';
-import { adoptCommittedSwitch, routingToDisk } from '../src/per-person-routing.js';
+import { adoptCommittedSwitch, applyTerminalSave } from '../src/per-person-routing.js';
 import { applySettingsChange } from '../src/config.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,8 +27,8 @@ const KEY = 'tc-admin';
 const accounts = () => [oauth('a1'), oauth('a2')];
 
 /**
- * The production save hook exactly as src/index.js wires it, on one fixture file:
- * read the file, apply this save's change, write it back.
+ * The production save (applyTerminalSave, the function src/index.js calls inside the
+ * config lock), on one fixture file: read the file, apply the save, write it back.
  */
 async function withConfigFile(t, run) {
   const dir = await mkdtemp(join(tmpdir(), 'maxpool-rmhook-'));
@@ -44,15 +43,13 @@ async function withConfigFile(t, run) {
     return committed;
   };
   const saveConfig = (_config, accountChange, settings) => {
-    const saved = write(disk => {
-      let committed = null;
-      if (settings) applySettingsChange(disk, settings);
-      else committed = routingToDisk(disk, config, switchState);
-      if (accountChange) return applyTuiAccountChange(disk, accountChange);
-      return committed;
-    });
-    return saved.then(result => {
-      if (result) adoptCommittedSwitch(config, result, switchState);
+    let committed = null;
+    return write(disk => {
+      const applied = applyTerminalSave(disk, config, switchState, { accountChange, settings });
+      committed = applied.committed;
+      return applied.changed;
+    }).then(result => {
+      if (committed) adoptCommittedSwitch(config, committed, switchState);
       return result;
     });
   };
