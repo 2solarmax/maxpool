@@ -1,10 +1,5 @@
-// Owner report 2026-12-12: after his GLM/Kimi accounts moved to the team pool, the
-// Mac's dashboard still listed "glm-fallback" (Local z.ai) and "kimi-fallback" (Local
-// Moonshot), accounts he does not have. `cc all` sends the company z.ai/Kimi keys on
-// every request; the proxy turned them into rows because only keyed LOCAL config
-// accounts counted as covering a provider, and cloud rows hold no key on the Mac.
-// A live cloud row now counts too. These tests drive the real proxy over HTTP: a
-// stub team pool, a stub z.ai upstream, and a `cc all` request carrying the keys.
+// Session keys can refer to the same GLM and Kimi accounts the team pool lists.
+// Exercise the real proxy over HTTP with a linked pool and local provider stubs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -16,8 +11,8 @@ function listen(server) { return new Promise(r => server.listen(0, '127.0.0.1', 
 function close(server) { return new Promise(r => { server.closeAllConnections?.(); server.close(r); }); }
 
 const POOL_KEY = 'mp-max';
-const SESSION_ZAI_KEY = 'company-zai-key';
-const SESSION_KIMI_KEY = 'company-kimi-key';
+const SESSION_ZAI_KEY = 'session-zai-key';
+const SESSION_KIMI_KEY = 'session-kimi-key';
 const msgBody = JSON.stringify({ model: 'claude-sonnet-test', messages: [{ role: 'user', content: 'hi' }] });
 
 // The team pool: key-gated status listing GLM rows only, and /v1/messages that
@@ -58,7 +53,7 @@ function zaiStub() {
   return { server, auth };
 }
 
-// What `cc all` sends (see ~/.zshrc `cc`): profile all + the company provider keys.
+// What `cc all` sends (see ~/.zshrc `cc`): profile all + the session provider keys.
 function ccAllHeaders(zaiPort, { kimiPort = null } = {}) {
   const h = {
     'content-type': 'application/json',
@@ -112,7 +107,7 @@ test('cloud-only GLM covers z.ai: the session key makes no row, a restored idle 
     assert.equal(res.status, 200);
     assert.equal((await res.json()).via, 'team-pool', 'served by the cloud GLM account');
     assert.equal(team.state.forwarded, 1);
-    assert.deepEqual(zai.auth, [], 'the company z.ai key was never used');
+    assert.deepEqual(zai.auth, [], 'the session z.ai key was never used');
     assert.ok(!names(am).includes('glm-fallback'), `no glm-fallback row: ${names(am).join(', ')}`);
     assert.ok(!am.exportRuntimeProviders().some(p => p.provider === 'zai'), 'and none is saved for the next restart');
 
@@ -122,7 +117,7 @@ test('cloud-only GLM covers z.ai: the session key makes no row, a restored idle 
     assert.equal(res2.status, 200);
     assert.ok(names(am).includes('kimi-fallback'), 'a kind the cloud does not cover keeps its fallback');
     assert.ok(!names(am).includes('glm-fallback'));
-    assert.deepEqual(zai.auth, [], 'the company z.ai key was still never used');
+    assert.deepEqual(zai.auth, [], 'the session z.ai key was still never used');
   } finally {
     am.setPoolLinks([]);
     await close(proxy); await close(team.server); await close(zai.server); await close(kimi.server);

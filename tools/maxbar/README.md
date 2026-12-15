@@ -20,8 +20,8 @@ Ported from Max's personal SleepMenu; the hotspot name is now per-user configura
 | Radio refresh | After ~2 min of failed dials, Wi-Fi is switched off/on for a fresh scan |
 | Battery: lid closed in sleep-on | If the Mac rides the phone hotspot with sleep ON and the lid closes, Wi-Fi is switched off (maintenance wakes would keep re-waking the phone's hotspot all night); switched back on when the lid opens |
 | Lock when lid closes | With sleep OFF, macOS no longer locks on lid close (its lock is tied to sleep). The app watches the lid every 2s and locks with the same call as Apple menu → Lock Screen. Skipped when an external monitor is connected. Checkbox, on by default |
-| Claude routing | Pool writes the local proxy, mkcert CA, and an opt-in for the gate's `all` profile to `~/.claude/settings.json`. Direct removes those settings. The gate updates its default without restarting. Explicit client profiles and `RC_GATE_PROFILE` take precedence. Restart the Claude Mac app to apply changed proxy settings |
-| Codex routing | Pool selects MaxPool's authenticated loopback Codex listener. Direct restores the previous provider setting. Restart Codex or open a new CLI process, then reopen your chat |
+| Claude routing | Pool writes the local proxy, mkcert CA, and an opt-in for the gate's `all` profile to `~/.claude/settings.json`, and sets the gate's route switch `~/.config/rc-gate-route` to `pool`. Direct removes those settings and sets the switch to `direct`, which sends every Claude request going through the gate straight to Anthropic, terminal `cc` sessions included (they sign in with your own Claude login, so they keep working). Maxbar shows Direct whenever the switch says `direct`, even if it was set with `maxpool route`. `maxpool route pool\|direct` sets the same switch. The gate re-reads it on every request, so chats already going through the gate change on their next request in both directions. A Claude app started without the proxy needs one restart after Pool. Explicit client profiles and `RC_GATE_PROFILE` take precedence over the profile default |
+| Codex routing | Pool selects MaxPool's authenticated loopback Codex listener. Direct restores the previous provider setting. New chats use the selected route at once, and the running Codex app needs no restart. A chat already open keeps the route it started on |
 | Launch at Login | Toggle in the menu (SMAppService) |
 
 ## Setup (per machine, ~5 minutes)
@@ -65,8 +65,12 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
 
 4. **Claude routing (optional).** Works only on machines where the maxpool rc-gate
    proxy is installed (`tools/rc-gate/`, incl. its mkcert root CA and LaunchAgent).
-   Toggle "Claude routing" in the menu, then **restart the Claude app** — running
-   sessions keep the env they started with. If Pool was already selected before
+   Toggle "Claude routing" in the menu. It also sets the gate's live route switch
+   (`~/.config/rc-gate-route`, the same one `maxpool route pool|direct` sets), so open
+   chats that already go through the gate change on their next request, with no restart,
+   in both directions. Restart the Claude app once only if it was started without the
+   proxy setting, because a running session keeps the proxy setting it started with.
+   If Pool was already selected before
    upgrading Maxbar, switch to Direct and back to Pool once to opt into `all`.
 
 5. **Codex routing (optional).** Start MaxPool with an authenticated loopback listener.
@@ -75,7 +79,8 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
    team key and HTTPS or a loopback tunnel. The team pool receives your Codex requests
    and owns account selection. Maxbar checks the configured model before switching.
 
-   Restart the ChatGPT app's Codex client or open a new CLI process after switching.
+   No restart is needed: a running Codex re-reads its provider default, so new chats use
+   the selected route at once. A chat already open stays on the route it started on.
    Codex keeps the provider ID of each saved chat. Direct restores your previous default.
    Saved Pool chats use `maxbar_pool` as an alias for Codex's own OpenAI login. Reopen the
    same chat, or use `codex resume <thread-id>`. If an older version removed the alias,

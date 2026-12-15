@@ -51,6 +51,102 @@ async function decodeRequestBody(req, raw) {
   return out;
 }
 
+/** A negotiated pin's eligible set: comma-separated, each name URI-encoded (account names
+ *  may hold commas or non-ASCII). Null when absent or empty; at most MAX_ELIGIBLE_NAMES. */
+function parseEligibleNames(value) {
+  if (value == null || value === '') return null;
+  const out = new Set();
+  for (const part of String(value).split(',')) {
+    if (out.size >= MAX_ELIGIBLE_NAMES) break;
+    const t = part.trim();
+    if (!t) continue;
+    try { out.add(decodeURIComponent(t)); } catch { /* a malformed name is skipped */ }
+  }
+  return out.size ? out : null;
+}
+/** The mirror row (same link) of the cloud account a linked pool says it served on, when
+ *  that differs from the row this pool picked; null otherwise. */
+function linkServedRow(accountManager, account, headers) {
+  const raw = headers?.get?.(SERVED_ACCOUNT_HEADER);
+  if (!raw || !account?.remote) return null;
+  // A refusal made before any of the linked pool's rows was acquired names no server.
+  if (headers.get('x-maxpool-pin-refusal')) return null;
+  let name;
+  try { name = decodeURIComponent(raw); } catch { return null; }
+  return linkMirrorNamed(accountManager, account, name);
+}
+/** The mirror row (same link as `account`) of the linked pool's account `name`, when that
+ *  is not `account` itself; null otherwise. */
+function linkMirrorNamed(accountManager, account, name) {
+  if (!name || typeof name !== 'string' || !account?.remote || name === account.remote.remoteName) return null;
+  return accountManager.accounts.find(a => a.remote?.linkName === account.remote.linkName && a.remote.remoteName === name) || null;
+}
+
+/** LINK (relaying side): read a relayed 2xx chunk BEFORE anything is booked on it. Says
+ *  whether the answer has begun (an event that is not a keep-alive ping, a comment or an
+ *  error frame; for a plain body, its first non-blank byte) and keeps the account the
+ *  serving pool named in-band (its keep-alive had already sent the headers, so a failover
+ *  there can only be told this way). SSE events split across chunks are re-joined. */
+function scanLinkChunk(chunk, requestInfo, sse) {
+  const st = requestInfo._linkScan ||= { buf: '', payload: false, account: null, decoder: new TextDecoder() };
+  if (st.payload || !chunk?.length) return st;
+  // a character split across chunks stays whole
+  return scanAnswerChunk(st, st.decoder.decode(chunk, { stream: true }), sse);
+}
+
+/** One decoded chunk of the answer scan, for the link path (scanLinkChunk) and the direct
+ *  path (streamResponse) alike: the same events count as "the answer has begun" on both. */
+function scanAnswerChunk(st, text, sse) {
+  if (st.payload || !text) return st;
+  if (!sse) {
+    if (text.trim()) st.payload = true;
+    return st;
+  }
+  const events = (st.buf + text).replace(/\r\n/g, '\n').split('\n\n');
+  st.buf = events.pop();
+  for (const event of events) {
+    let name = null;
+    const data = [];
+    for (const line of event.split('\n')) {
+      if (line.startsWith('event:')) name = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    }
+    if (name == null && !data.length) continue;   // a comment or a blank frame
+    let parsed = null;
+    try { parsed = data.length ? JSON.parse(data.join('\n')) : null; } catch { parsed = null; }
+    const type = parsed?.type ?? name;
+    if (type === 'ping' || name === 'ping') {
+      const served = parsed?.maxpool_served?.account;
+      if (typeof served === 'string' && served) st.account = served;
+      continue;
+    }
+    if (type === 'error' || name === 'error') continue;
+    st.payload = true;
+    st.buf = '';
+    return st;
+  }
+  // One event larger than this is no keep-alive: something real is flowing.
+  if (st.buf.length > 64 * 1024) { st.payload = true; st.buf = ''; }
+  return st;
+}
+const encodeEligibleNames = (names) => names.slice(0, MAX_ELIGIBLE_NAMES).map(n => encodeURIComponent(n)).join(',');
+
+// Which linked pools (by base URL) said on their latest reply that they read an eligible
+// set (per-person link protocol). In memory only, like the gzip map below.
+const linkPerPersonCapable = new Map();
+/** Records what a linked pool's reply said about reading an eligible set. A successful
+ *  reply without the header (an older pool, or a rollback) switches the eligible set off
+ *  again. An error reply without it says nothing either way (a restarting pool refuses
+ *  before intake, where the header is set): the last answer stands. */
+function noteLinkPerPersonCapability(linkBase, headers, sentHop, status = 200) {
+  const raw = headers?.get?.(LINK_PER_PERSON_HEADER);
+  if (!raw && Number(status) >= 400) return linkPerPersonCapable.get(linkBase) === true;
+  const parts = String(raw || '').toLowerCase().split(';').map(x => x.trim());
+  const capable = parts[0] === 'v1' && parts.includes(`hop=${String(sentHop ?? '').trim()}`);
+  linkPerPersonCapable.set(linkBase, capable);
+  return capable;
+}
+
 // Which linked pools (by base URL) said on their latest reply that they read gzip bodies.
 // In memory only: after a restart the first reply from each pool sets it again.
 const linkGzipCapable = new Map();
@@ -78,6 +174,7 @@ async function linkUploadBody(body, linkBase, requestInfo) {
 }
 import { modelFamily, organizationUnknownMatch, sameAccountIdentity, sameUser } from './oauth.js';
 import { resolveStickyBusyBudget } from './account-manager.js';
+import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -413,6 +510,23 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     }
   }
   const clientByKey = new Map(clientList.map(c => [c.key, c.name]));
+  // PER-PERSON ROUTING (owner 2026-12-10): the people are exactly these client names; the
+  // switch, its settings and each account's hand-set assignedTo / exclusive are read from
+  // the live config on every use, so a TUI toggle or a synced edit applies at once.
+  const perPersonClientNames = new Set(clientList.map(c => c.name).filter(n => typeof n === 'string' && n));
+  accountManager.setPerPersonSource?.({
+    getConfig: () => config.routing?.perPerson,
+    getClientNames: () => perPersonClientNames,
+    getAccountSettings: (name) => {
+      for (const list of [config.accounts, config.providers]) {
+        if (!Array.isArray(list)) continue;
+        const entry = list.find(e => e && e.name === name);
+        if (entry) return typeof entry.assignedTo === 'string' && entry.assignedTo
+          ? { assignedTo: entry.assignedTo, exclusive: entry.exclusive === true } : null;
+      }
+      return null;
+    },
+  });
   // '0.0.0.0' stays in the trusted set for backward compatibility (a solo user who
   // binds every interface keeps keyless local use); it is warned about at startup
   // because it also exposes the pool to the network. Shared pools set `clients`.
@@ -553,7 +667,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // Compact JSON (was pretty-printed: ~2x the bytes, ~1 MB per linked-laptop poll
         // through the tunnel — 2026-11-18 false-outage fix). Same field set. Gzipped
         // when the caller asks for it (every consumer is fetch(), which decodes it).
-        const body = JSON.stringify(accountManager.getStatus());
+        // Each row says whether THIS caller may use it (a linked pool polls with its
+        // person's key and skips another person's exclusive account).
+        const status = accountManager.getStatus();
+        accountManager.annotateLinkUsable?.(status, caller.name || (strictClients ? 'legacy-key' : null));
+        const body = JSON.stringify(status);
         if (/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))) {
           let gz = null;
           try { gz = await gzipAsync(body); } catch { gz = null; }
@@ -939,6 +1057,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           return;
         }
         if (!res.headersSent) res.setHeader(LINK_GZIP_HEADER, `gzip; hop=${String(headerValue(req.headers, HOP_HEADER) || '0').trim()}`);
+        // Per-person link protocol: this pool reads an eligible set beside a pin and names
+        // the account it served (bound to the hop it received, like the gzip header).
+        if (!res.headersSent) res.setHeader(LINK_PER_PERSON_HEADER, `v1; hop=${String(headerValue(req.headers, HOP_HEADER) || '0').trim()}`);
         const retryConfig = { ...DEFAULT_RETRY, ...(config.retry || {}) };
         const queueConfig = { ...DEFAULT_QUEUE, ...(config.queue || {}) };
         const canRetryBufferedBody = body.length <= retryConfig.maxRetryBufferBytes;
@@ -979,7 +1100,23 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // here. Honored only for an authenticated NAMED client — an anonymous/legacy
         // caller can't steer routing. Applied by selection as an exclusive filter.
         const pin = headerValue(req.headers, 'x-maxpool-pin-account');
-        if (pin && req.callerName && req.callerName !== 'legacy-key') requestInfo.pinAccount = String(pin);
+        if (pin && req.callerName && req.callerName !== 'legacy-key') {
+          requestInfo.pinAccount = String(pin);
+          // The hop the pin arrived on: >0 means a linked pool sent it (a bare one is an
+          // older Mac's "legacy pin"); 0 is a client's own explicit pin.
+          requestInfo.pinHop = String(headerValue(req.headers, HOP_HEADER) || '0').trim();
+          // NEGOTIATED PIN (per-person link protocol): a new Mac sends the cloud rows it
+          // would accept beside its pick, and whether its pick is the conversation's warm
+          // holder. Selection decides per person; with the switch off the pin is plain.
+          // Read only while this pool's switch is on: off, the set is ignored and the pin is
+          // plain in every respect (refusal evidence, served-account ping), as v1.24.136.
+          const eligible = accountManager.perPerson?.config().enabled === true
+            ? parseEligibleNames(headerValue(req.headers, PIN_ELIGIBLE_HEADER)) : null;
+          if (eligible) {
+            requestInfo.pinEligible = eligible;
+            requestInfo.pinWarm = String(headerValue(req.headers, PIN_WARM_HEADER) || '') === '1';
+          }
+        }
       else if (pin) {
         // A pin from a legacy-key link is silently dropped — the local pool has
         // already made mirror-specific decisions on it. Name the misconfiguration
@@ -1221,6 +1358,9 @@ async function forwardRequest(
 ) {
   const configuredAttempts = Number(retryConfig.maxAttemptsPerRequest) || accountManager.accounts.length;
   const maxAttempts = Math.max(1, configuredAttempts);
+  // Which attempt of this request this step is. A step is judged on what ITS OWN
+  // attempt delivered to the client, never on an earlier one's.
+  const attempt = requestInfo._attemptSeq = (requestInfo._attemptSeq ?? 0) + 1;
   // A body REPAIR (strip a block, convert a tool pair, downgrade effort) is not an
   // account failover — it re-sends a FIXED body and consumes no account. Charging both
   // to one budget sized by ACCOUNT COUNT meant a 1-account fleet could never repair
@@ -1292,7 +1432,13 @@ async function forwardRequest(
     }
   }
   const lease = accountManager.acquireAccount(requestInfo, excludedIndexes);
-  const account = lease?.account;
+  // `let`: a negotiated link hop re-points it at the cloud row that really served (below).
+  let account = lease?.account;
+  // Per-person link protocol (cloud side): name the account this request is served on, so
+  // the Mac books the right row. Set on every acquire; a failover overwrites it.
+  if (account && !account.remote && requestInfo.pinAccount != null && !res.headersSent) {
+    try { res.setHeader(SERVED_ACCOUNT_HEADER, encodeURIComponent(account.name)); } catch { /* headers sent */ }
+  }
   if (account && requestInfo._service) {
     const trace = requestInfo._service;
     trace.terminal = null;
@@ -1527,6 +1673,7 @@ async function forwardRequest(
       // locally went live remotely). The remote pool owns its own accounts.
       if (/^x-maxpool-(zai|kimi)-/.test(lk)) continue;
       if (lk === 'x-maxpool-pin-account') continue;   // M4: only this pool sets a pin
+      if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER) continue;   // same: only this pool sets them
       if (lk === 'x-maxpool-deadline-ms') continue;   // B4: ONE number — this hop computes its own below
       linkHeaders[k] = v;
     }
@@ -1536,6 +1683,18 @@ async function forwardRequest(
     delete linkHeaders.authorization;
     if (account.remote) linkHeaders['x-maxpool-pin-account'] = account.remote.remoteName;
     const linkBase = account.remote ? String(account.remote.url).replace(/\/+$/, '') : account.upstream;
+    // NEGOTIATED PIN (per-person link protocol): toward a cloud that said it reads one, send
+    // every cloud row this pool would accept for the request beside the pick, and whether
+    // the pick is the conversation's warm holder. The cloud picks per person and names the
+    // account it served. The plain pin stays in the request, so a cloud rolled back to an
+    // older version serves it exactly as before.
+    if (account.remote && linkPerPersonCapable.get(linkBase)) {
+      const names = accountManager.linkEligibleNames?.(account, requestInfo, excludedIndexes);
+      if (names && names.length) {
+        linkHeaders[PIN_ELIGIBLE_HEADER] = encodeEligibleNames(names);
+        if (accountManager.linkPickIsWarm?.(account, requestInfo)) linkHeaders[PIN_WARM_HEADER] = '1';
+      }
+    }
     const linkUrl = `${linkBase}${req.url}`;
     ctx.account = account.name;
     // The client-gone listener from the pre-response window would release the
@@ -1614,6 +1773,7 @@ async function forwardRequest(
         const upload = hasBody ? await linkUploadBody(body, linkBase, requestInfo) : { body: undefined, gzip: false };
         const sendHeaders = upload.gzip ? { ...linkHeaders, 'content-encoding': 'gzip' } : linkHeaders;
         upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal });
+        noteLinkPerPersonCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER], upRes.status);
         const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
         // Rollback window: a compressed upload refused by a pool that no longer says it reads
         // gzip is sent once more, uncompressed, before anything reaches the client.
@@ -1622,8 +1782,21 @@ async function forwardRequest(
           logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
           upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
           noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
+          noteLinkPerPersonCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER], upRes.status);
         }
       } finally { clearTimeout(linkTtfb); if (linkGraceTimer) clearTimeout(linkGraceTimer); }
+      // The cloud answered a negotiated request from another of its rows: book it on that
+      // row's mirror (lease, trace, conversation memory, every line below, and on an error
+      // its cooldown, exclusion or failure) instead of the Mac's pick. A refusal made before
+      // any row was acquired names no row and stays on the pick.
+      if (account.remote) {
+        const servedRow = linkServedRow(accountManager, account, upRes.headers);
+        if (servedRow && accountManager.reattributeLease?.(lease, servedRow)) {
+          console.log(`[Maxpool] team pool ${upRes.status < 300 ? 'served' : `answered ${upRes.status} for`} "${account.name}" on "${servedRow.name}" (per-person routing)`);
+          account = servedRow;
+          ctx.account = account.name;
+        }
+      }
       if (upRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       linkStatus = upRes.status;
       ctx.status = upRes.status;
@@ -1659,8 +1832,15 @@ async function forwardRequest(
       // next-best account, local or cloud — exactly like a local account's 429.
       if (account.remote && (upRes.status === 429 || upRes.status === 503) && !clientHasRealBytes(res, requestInfo)) {
         const refusal = await readPinRefusal(upRes);
+        // A linked worker can lose its own upstream. Preserve pre-output failover,
+        // without treating the worker's network error as a refusal by this account.
+        const transport = upRes.status === 503 && !upRes.headers.has('x-maxpool-pin-refusal')
+          && refusal.bodyType === 'connection_unavailable';
         accountManager.noteRemoteDepth?.(account.name, refusal.inflight, refusal.limit);
-        if (refusal.cause === 'busy') {
+        if (transport) {
+          finishLink({ neutral: true, status: 503, error: 'remote_connection_unavailable' });
+          requestInfo._moveCause = 'link';
+        } else if (refusal.cause === 'busy') {
           // BUSY is seconds, not an account fault: a bounce (no cooldown, no failure
           // count), and the row repels new placements for a moment.
           const raMs = (refusal.retryAfterS ?? 1) * 1000;
@@ -1704,6 +1884,13 @@ async function forwardRequest(
           }
           (requestInfo._busyExcluded ||= new Set()).add(account.name);
           requestInfo._moveCause = 'busy';
+        } else if (refusal.cause === 'ineligible') {
+          // The linked pool keeps THIS link's person off the row (another person's exclusive
+          // account): not a fault of the row and not true for everyone, so no cooldown.
+          // Left for this request, and for new picks until the next status poll says.
+          finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_ineligible', refusal: 'ineligible' });
+          accountManager.noteRemoteLinkUsable?.(account, false);
+          requestInfo._moveCause = 'wall';
         } else if (refusal.cause === 'throttled') {
           // The linked pool's egress is held: every row behind it is out — one move.
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_throttled', refusal: 'throttled' });
@@ -1719,21 +1906,24 @@ async function forwardRequest(
         }
         excludedIndexes.add(account.index);
         if (retryCount + 1 < maxAttempts && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
-          logFailedAttempt(account.name, `remote-${upRes.status}`, `linked pool refused before any byte (${refusal.cause})`, 'moved');
+          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})`, 'moved');
           detachLinkClose();
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
         }
-        // Every route refused: that is capacity, so it waits here. The body was cancelled
-        // above, so falling through handed the client a 503 with no body.
+        // A transport failure uses the bounded network hold, not the capacity queue.
         detachLinkClose();
         const queued = await queueAndRetry(
           `all routes failed after ${upRes.status} from "${account.name}"`,
           req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-          retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
-          { attempt: [account.name, `remote-${upRes.status}`, 'linked pool refused before any byte; no other route'] },
+          retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, transport ? 'network' : 'capacity',
+          { attempt: [account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : 'linked pool refused before any byte; no other route'] },
         );
         if (queued) return;
         ctx.status = upRes.status;
+        if (transport) {
+          sendErrorBody(res, requestInfo, 503, refusal.bodyText, upRes.headers);
+          return;
+        }
         if (requestInfo._service) requestInfo._service.denied ||= refusal.cause === 'busy' ? 'concurrencyDenied' : 'unclassifiedDenied';
         sendErrorResponse(res, requestInfo, upRes.status, { type: 'error', error: { type: 'overloaded_error', message: `Team pool account "${account.name}" is at capacity` } });
         return;
@@ -1767,7 +1957,7 @@ async function forwardRequest(
       }
       const outHeaders = {};
       // LINK_GZIP_HEADER is this pool's own (set at intake); a linked pool's must not override it.
-      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER) outHeaders[k] = v; });
+      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER && k !== LINK_PER_PERSON_HEADER && k !== SERVED_ACCOUNT_HEADER) outHeaders[k] = v; });
       // Headers committed exactly as before (review r4: the batch-7 deferral is REVERTED
       // — it let a stale grace timer commit keep-alive mid-failover, ERR_HTTP_HEADERS_SENT
       // on the next hop, and leaked pings into the real stream). Consequence, accepted:
@@ -1790,6 +1980,15 @@ async function forwardRequest(
       // the same line shape as the direct path.
       const refusalTap = (upRes.status >= 400 && upRes.status < 500 && upRes.status !== 429) ? [] : null;
       let refusalTapBytes = 0;
+      // The answer's first real byte (not a keep-alive ping or an error frame) is where the
+      // conversation, the per-person booking and the served row are fixed.
+      const linkSse = /text\/event-stream/i.test(upRes.headers.get('content-type') || '');
+      // The switch read once for this reply, the same read the release below uses.
+      const linkOff = accountManager.perPerson?.config().enabled !== true;
+      let linkAnswered = false;
+      let linkNoted = false;
+      let linkBodyBytes = false;
+      requestInfo._linkScan = null;
       if (upRes.body) {
         const reader = upRes.body.getReader();
         // R3-3/r4: bound the link body like the direct path bounds its stream
@@ -1825,10 +2024,33 @@ async function forwardRequest(
             // timer had already fired).
             if (requestInfo.queueHeartbeatActive) clearQueueHeartbeat(requestInfo);
             if (upRes.status < 300) {
-              // The conversation now lives on this row (first REAL byte), and its usage
-              // is read off the relayed bytes — figures only, never a booking.
-              accountManager.stampMovedFrom?.(requestInfo);
-              accountManager.noteConversationServed?.(requestInfo, account);
+              linkBodyBytes = true;
+              // Read the chunk BEFORE booking anything on it: the serving pool may name, in
+              // band, the row its failover really served on; keep-alive pings and error
+              // frames are not an answer and commit nothing.
+              const scan = scanLinkChunk(value, requestInfo, linkSse);
+              if (!linkAnswered) {
+                const servedRow = linkMirrorNamed(accountManager, account, scan.account);
+                if (servedRow && accountManager.reattributeLease?.(lease, servedRow)) {
+                  console.log(`[Maxpool] team pool served "${account.name}" on "${servedRow.name}" (per-person routing, named in band)`);
+                  account = servedRow;
+                  ctx.account = account.name;
+                }
+                linkAnswered = scan.payload;
+              }
+              // Answer content has reached this relay's client. Kept per attempt: a later
+              // attempt starts clean, since this request may have failed over after it.
+              if (linkAnswered) requestInfo._answerDeliveredAt = attempt;
+              // The conversation now lives on this row, and its usage is read off the relayed
+              // bytes — figures only, never a booking. With the switch off it is noted on the
+              // first 2xx byte exactly as v1.24.136 did (a keep-alive included); with the switch
+              // on, only once the answer has begun, on the row that is really serving it.
+              const noteServed = () => { accountManager.stampMovedFrom?.(requestInfo); accountManager.noteConversationServed?.(requestInfo, account); };
+              if (linkOff && !linkNoted) { linkNoted = true; noteServed(); }
+              if (linkAnswered) {
+                if (!linkOff) noteServed();
+                accountManager.commitPerPersonServed?.(requestInfo, account);
+              }
               tapLinkUsage(value, requestInfo);
             }
             if (refusalTap && refusalTapBytes < 4096) { refusalTap.push(Buffer.from(value)); refusalTapBytes += value.length; }
@@ -1836,7 +2058,11 @@ async function forwardRequest(
             res.write(Buffer.from(value));
           }
         } finally { try { await reader.cancel(); } catch { /* already done */ } }
-        if (upRes.status < 300) tapLinkUsage(null, requestInfo);   // flush the non-stream tail
+        if (upRes.status < 300) {
+          tapLinkUsage(null, requestInfo);   // flush the non-stream tail
+          // A last event with no closing blank line still counts as the answer.
+          if (!linkAnswered && linkBodyBytes && linkSse) linkAnswered = scanLinkChunk(Buffer.from('\n\n'), requestInfo, true).payload;
+        }
       }
       // LINK LAST-ROUTE (2026-11-26): remember which provider/model served this relayed
       // reply, from the serving pool's served-route headers. Without it every link-served
@@ -1860,8 +2086,17 @@ async function forwardRequest(
         try { why = JSON.parse(text)?.error?.message || text; } catch { /* not JSON — log raw */ }
         console.log(`[Maxpool] ${upRes.status} from "${account.name}": ${String(why).slice(0, 300)}`);
       }
+      // An empty 2xx body is a complete answer (idempotent after a booked chunk). A body of
+      // keep-alive pings or an error frame only is not.
+      if (upRes.status < 300 && (!linkBodyBytes || linkAnswered)) accountManager.commitPerPersonServed?.(requestInfo, account);
       res.end();   // an empty 2xx body: the heartbeat reaps itself on res.writableEnded
-      finishLink({ success: ctx.status < 500, status: ctx.status });
+      // A 2xx that carried only keep-alive pings or an error frame delivered no answer: the
+      // serving pool booked its own failure, and no row here served the conversation. That
+      // is the feature's reading and applies only with the switch on; off, the reply is
+      // released exactly as v1.24.136 released it.
+      if (upRes.status < 300 && linkBodyBytes && !linkAnswered && !linkOff) {
+        finishLink({ neutral: true, status: ctx.status, error: 'link_no_answer' });
+      } else finishLink({ success: ctx.status < 500, status: ctx.status });
       // SC22 no-double-count: this request was counted at auth; the serving pool
       // counted it too. Undo the local one.
       if (req.callerName && ctx.status < 500) {
@@ -3087,9 +3322,15 @@ async function forwardRequest(
         if (sent) responseHeaders[SERVED_MODEL_HEADER] = sent;
       }
     }
+    // Per-person link protocol: the account this attempt serves on. When a keep-alive has
+    // already sent the headers (naming an earlier attempt's account), streamResponse
+    // carries it in band instead.
+    if (requestInfo.pinEligible && requestInfo.pinAccount != null && !account.remote) responseHeaders[SERVED_ACCOUNT_HEADER] = encodeURIComponent(account.name);
 
     if (!upstreamRes.body) {
       if (!res.headersSent) res.writeHead(upstreamRes.status, responseHeaders);
+      // An empty 2xx is the whole answer: book it before the release gives the claim back.
+      if (upstreamRes.status < 300 && !requestInfo.queueHeartbeatActive) accountManager.commitPerPersonServed?.(requestInfo, account);
       accountManager.releaseAccount(lease, { success: upstreamRes.status < 500, status: upstreamRes.status });
       if (logDir) {
         logSections.push(`=== RESPONSE BODY ===\n(empty)`);
@@ -3114,14 +3355,16 @@ async function forwardRequest(
       // are real capacity; skipping them under-counts exactly the longest
       // generations (red-team F5). One accrual per request, per-stream running max
       // (M3 — cumulative interim deltas must not be summed).
+      const discardedPrefix = {};
       try {
-        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber);
+        await streamResponse(upstreamRes.body, res, upstreamRes.status, responseHeaders, account.index, accountManager, streamLog, requestInfo, undefined, scrubber, discardedPrefix, attempt);
       } finally {
+        const capacity = discardedPrefix.usage ?? requestInfo;
         accountManager.accrueCapacity?.(account.index, {
-          input: requestInfo._capacityInput || 0,
-          output: requestInfo._capacityOutput || 0,
-          cacheRead: requestInfo._capacityCacheRead || 0,
-          cacheCreation: requestInfo._capacityCacheCreation || 0,
+          input: capacity._capacityInput || 0,
+          output: capacity._capacityOutput || 0,
+          cacheRead: capacity._capacityCacheRead || 0,
+          cacheCreation: capacity._capacityCacheCreation || 0,
           model: requestInfo.model,
         });
       }
@@ -3195,6 +3438,11 @@ async function forwardRequest(
       // A heartbeat already committed SSE. The buffered answer below becomes a
       // downstream error; settle the placement comparison on that same outcome.
       if (requestInfo.queueHeartbeatActive && requestInfo._service) requestInfo._service.terminal = 'failed';
+      // PER-PERSON booking: the whole body is in hand and goes to the client right below (a
+      // heartbeat-committed stream gets an error instead, a gone client gets nothing).
+      if (upstreamRes.status < 300 && !requestInfo.queueHeartbeatActive && !res.destroyed) {
+        accountManager.commitPerPersonServed?.(requestInfo, account);
+      }
       accountManager.releaseAccount(lease, { success: upstreamRes.status < 500, status: upstreamRes.status });
       if (logDir) {
         try {
@@ -3365,7 +3613,8 @@ async function forwardRequest(
       // account once — no cooldown (it would make the account unavailable to its own
       // retry), no exclusion, through the normal acquire path via a one-hop hint (P1).
       // The second timeout falls through to the move path below.
-      if (err.code === 'UPSTREAM_TTFB' && canRetryBufferedBody && retrySameEligible(account, requestInfo, res, queueConfig)) {
+      if (err.code === 'UPSTREAM_TTFB' && canRetryBufferedBody && !res.destroyed && !res.writableEnded
+        && retrySameEligible(account, requestInfo, res, queueConfig)) {
         requestInfo.sameAccountRetried = true;
         requestInfo.retrySameAccountName = account.name;
         accountManager.releaseAccount(lease, { error: 'upstream_ttfb', scope: 'request' });
@@ -3389,6 +3638,7 @@ async function forwardRequest(
         { network: true, scope: requestScoped ? 'request' : 'account' });
       accountManager.releaseAccount(lease);
       excludedIndexes.add(account.index);
+      if (res.destroyed || res.writableEnded) return;
       // hasEligibleRoute like every sibling gate: with no route left the network-cause
       // hold below is the honest path (a move would land in the no-account queue and
       // answer with a misleading quota message).
@@ -3401,7 +3651,9 @@ async function forwardRequest(
           retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
         );
       }
-      const queued = await queueAndRetry(
+      const interrupted = requestInfo._answerDeliveredAt === attempt;
+      if (interrupted) logFailedAttempt(account.name, transientKind, 'interrupted after output', 'surfaced');
+      const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
@@ -3420,21 +3672,15 @@ async function forwardRequest(
       ctx.status = 503;
       // Record the user-facing failure explicitly so it's greppable in the event
       // log (the in-memory TUI feed scrolls away). `err` is the last network error.
-      console.error(`[Maxpool] Returned connection_unavailable (503) after network errors on all routes (last: "${account.name}" — ${err.code || err.message})`);
-      // Name what actually happened. "Check your internet connection" sent the user
-      // hunting a fault that wasn't there: measured 2026-08-04, 10 requests failed this
-      // way within one hour while every other session kept working — the connection to
-      // Anthropic dropped mid-flight (`terminated`) on each account tried, which is not
-      // the same as the machine being offline. Carrying the real code makes it greppable
-      // and stops the misdiagnosis.
       const lastCode = err.code || err.cause?.code || (err.message || '').slice(0, 40);
+      console.error(`[Maxpool] Returned connection_unavailable ${interrupted ? 'after output' : 'before output'} (last: "${account.name}" — ${lastCode})`);
       sendErrorResponse(res, requestInfo, 503, {
         type: 'error',
         error: {
           type: 'connection_unavailable',
-          message: `The connection to Claude dropped on every account maxpool tried (${lastCode}). `
-            + 'This is not a quota problem, and it is usually brief — sending the message again normally works. '
-            + 'If it keeps happening, the link between this machine and Anthropic is unstable.',
+          message: interrupted
+            ? `The reply was interrupted (${lastCode}). Check any actions already taken before continuing`
+            : `The connection dropped before the reply started (${lastCode}). This is not a quota problem. Try sending the message again`,
         },
       });
       return;
@@ -3564,23 +3810,37 @@ async function readPinRefusal(upRes) {
   const ra = num(upRes.headers.get('retry-after'));
   const retryAfterS = ra != null && ra > 0 ? ra : null;
   let bodyType = null;
+  let bodyText = '';
   if (upRes.body) {
     try {
       const reader = upRes.body.getReader();
-      const r = await Promise.race([reader.read(), sleep(2000).then(() => null)]);
-      if (r?.value) {
-        try { bodyType = JSON.parse(Buffer.from(r.value).subarray(0, 4096).toString())?.error?.type ?? null; } catch { /* not JSON */ }
+      const chunks = [];
+      let timer;
+      const limit = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      try {
+        let size = 0;
+        while (size < 4096) {
+          const part = await Promise.race([reader.read(), limit]);
+          if (!part || part.done) break;
+          const bytes = part.value.subarray(0, 4096 - size);
+          chunks.push(bytes);
+          size += bytes.length;
+          bodyText = Buffer.concat(chunks).toString();
+          try { bodyType = JSON.parse(bodyText)?.error?.type ?? null; break; } catch { /* split frame */ }
+        }
+      } finally {
+        clearTimeout(timer);
+        reader.cancel().catch(() => {});
       }
-      reader.cancel().catch(() => {});
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
-  const cause = ['busy', 'unavailable', 'throttled'].includes(header) ? header
+  const cause = ['busy', 'unavailable', 'throttled', 'ineligible'].includes(header) ? header
     : bodyType === 'pinned_account_busy' ? 'busy'
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'
           : 'unavailable';
-  return { cause, retryAfterS, bodyType,
+  return { cause, retryAfterS, bodyType, bodyText,
     inflight: num(upRes.headers.get('x-maxpool-pin-inflight')), limit: num(upRes.headers.get('x-maxpool-pin-limit')) };
 }
 
@@ -3864,7 +4124,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';
@@ -4584,7 +4844,8 @@ function sendErrorResponse(res, requestInfo, status, payload, headers = {}) {
       // which process.exit()s and bounces EVERY other in-flight stream. ensureQueueHeartbeat
       // already guards its identical write; this one did not.
       try {
-        res.write(`event: error\ndata: ${JSON.stringify(payload)}\n\n`);
+        const separator = payload.error?.type === 'connection_unavailable' && clientHasRealBytes(res, requestInfo) ? '\n\n' : '';
+        res.write(`${separator}event: error\ndata: ${JSON.stringify(payload)}\n\n`);
       } catch { /* peer vanished mid-write — nothing to deliver, fall through to end() */ }
       try { res.end(); } catch { /* already torn down */ }
     }
@@ -4614,6 +4875,7 @@ function sendErrorBody(res, requestInfo, status, body, headers) {
     if (key === 'transfer-encoding' || key === 'connection') continue;
     if (key === 'content-encoding' || key === 'content-length') continue;
     if (key === LINK_GZIP_HEADER) continue;   // this pool's own, set at intake
+    if (key === LINK_PER_PERSON_HEADER || key === SERVED_ACCOUNT_HEADER) continue;   // same
     responseHeaders[key] = value;
   }
   responseHeaders['content-type'] ||= 'application/json';
@@ -5119,6 +5381,7 @@ function describeRequest(req, body) {
     info.codexCompatible = req.method === 'POST' && /^\/v1\/messages(?:\?|$)/.test(req.url)
       && Array.isArray(json.messages) && json.messages.length > 0;
     if (json.stream) info.stream = true;
+    info._emptyThinkingReplaySafe = info.codexCompatible && isReplaySafeClaudeBody(json);
     const clientIdentity = json.metadata?.user_id;
     let sessionId;
     let agentId;
@@ -5314,18 +5577,10 @@ function getMaxpoolProfile(headers) {
 }
 
 /**
- * Provider kinds the pool already serves with accounts of its own, so a `cc all`
- * session key for that kind is not needed. Two sources count:
- *  - a config account holding a key (its key lives on this machine);
- *  - a cloud row from a linked team pool (2026-12-12): its key stays in the cloud,
- *    so the row carries no credential here. A Mac whose GLM/Kimi accounts all came
- *    from the team pool otherwise showed an extra "glm-fallback"/"kimi-fallback" row
- *    built from the company key the shell sends, which the owner did not recognise.
- * A cloud row counts only while it can take a request: enabled, its link up (same
- * test as _isAvailable, plus the dead-link probe), not on the link-fault bench (the
- * up-to-30 s window after a dead tunnel is found, before the link is declared down)
- * and the cloud row itself not in error. Quota or throttle state does not matter,
- * as for a local key.
+ * A session key may belong to a login already in the pool. Check coverage by
+ * provider, not token: a linked account keeps its key on the other machine.
+ * Link faults can bench mirrors before the link is declared down. Preserve
+ * failover then, but not for ordinary quota or throttling.
  */
 function managedProviderKinds(accounts, now = Date.now()) {
   const kinds = new Set();
@@ -5680,7 +5935,7 @@ function totalLen(chunks) {
   return n;
 }
 
-async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null) {
+async function streamResponse(webStream, res, status, responseHeaders, accountIndex, accountManager, streamLog, requestInfo = {}, idleMs = STREAM_IDLE_MS, scrubber = null, discardedPrefix = {}, attemptSeq = null) {
   const reader = webStream.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
@@ -5689,9 +5944,20 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   // (a slow provider first byte past the stream-forward grace), the served-route headers
   // can no longer be sent. Carry them in one keep-alive-shaped ping instead, before the
   // first real byte; clients already ignore pings, and a relaying pool reads it.
-  let servedRoutePing = committed && responseHeaders?.[SERVED_PROVIDER_HEADER] && responseHeaders?.[SERVED_MODEL_HEADER]
-    ? `event: ping\ndata: ${JSON.stringify({ type: 'ping', maxpool_served: { provider: responseHeaders[SERVED_PROVIDER_HEADER], model: responseHeaders[SERVED_MODEL_HEADER] } })}\n\n`
-    : null;
+  // The served ACCOUNT rides the same ping for a linked pool's request (per-person link
+  // protocol): after a failover behind committed headers, the header names the wrong one.
+  let servedRoutePing = null;
+  if (committed) {
+    const served = {};
+    if (responseHeaders?.[SERVED_PROVIDER_HEADER] && responseHeaders?.[SERVED_MODEL_HEADER]) {
+      served.provider = responseHeaders[SERVED_PROVIDER_HEADER];
+      served.model = responseHeaders[SERVED_MODEL_HEADER];
+    }
+    if (responseHeaders?.[SERVED_ACCOUNT_HEADER]) {
+      try { served.account = decodeURIComponent(responseHeaders[SERVED_ACCOUNT_HEADER]); } catch { /* malformed — say nothing */ }
+    }
+    if (Object.keys(served).length) servedRoutePing = `event: ping\ndata: ${JSON.stringify({ type: 'ping', maxpool_served: served })}\n\n`;
+  }
   let readFailed = false;
 
 
@@ -5718,8 +5984,42 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     }, ms);
     scrubPingTimer.unref?.();
   };
+  let ppBooked = false;
+  // BOOKING PARITY WITH THE LINK PATH (2026-12-11): the first chunk forwarded is not
+  // always the answer. An upstream can send keep-alive pings and then close, or end with
+  // nothing but an error frame; such a turn is relayed byte for byte and books nothing on
+  // the link path (scanLinkChunk), and must book nothing here either. Only what is written
+  // to the client is read (a scrubbed stream through the scrubber's whole events); the
+  // bytes themselves, the keep-alives and every flush above are untouched. A plain body's
+  // first write is its first deliverable byte, as before.
+  const sseStream = /text\/event-stream/i.test(responseHeaders?.['content-type'] || '');
+  const answerScan = { buf: '', payload: false, account: null, decoder: new TextDecoder() };
+  // True while what is on its way to the client is only the empty startup events: from
+  // the moment the hold is armed until a chunk with real content is written. The error
+  // wording asks one question, did the reply begin, and these events do not begin it.
+  let onlyStartupSoFar = false;
+  const carriesAnswer = (chunk) => {
+    if (!sseStream) return true;
+    scanAnswerChunk(answerScan, typeof chunk === 'string' ? chunk : answerScan.decoder.decode(chunk, { stream: true }), true);
+    return answerScan.payload;
+  };
   const realWrite = (chunk) => {
     if (requestInfo.queueHeartbeatActive) clearQueueHeartbeat(requestInfo);
+    // What the client has really been shown, for the one question the error wording asks:
+    // did the reply begin? An event scan counts the empty startup events as payload, so
+    // the writes that carry only those are named here instead.
+    if (onlyStartupSoFar && !isEmptyThinkingPrefix(chunk, { phase: 'start' })) onlyStartupSoFar = false;
+    if (status < 300 && !onlyStartupSoFar && carriesAnswer(chunk)) {
+      requestInfo._answerDeliveredAt = attemptSeq;
+    }
+    // PER-PERSON booking at the first deliverable payload of THIS attempt's answer (never
+    // on headers, never on a ping, never on an error frame alone): the claim, last use,
+    // return home and served line.
+    if (!ppBooked && status < 300 && carriesAnswer(chunk)) {
+      ppBooked = true;
+      const pending = requestInfo._ppPending;
+      if (pending?.account && pending.account.index === accountIndex) accountManager.commitPerPersonServed?.(requestInfo, pending.account);
+    }
     const ok = res.write(chunk);
     armScrubPing();
     return ok;
@@ -5756,43 +6056,85 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
   const refusalWatch = requestInfo?._refusalRerouteEligible === true;
   let refusalHoldBuffer = refusalWatch ? [] : null;
   let holdByteAt = null;   // r4/r5: when the FIRST byte entered the (refusal or echo) hold — ONE 30s budget from there
+  const thinkingPrefix = { phase: 'start' };
+  let thinkingChunks = null;
+  let thinkingBytes = 0;
+  let thinkingDeadline;
+  const releaseThinking = (tail) => {
+    const chunks = thinkingChunks;
+    thinkingChunks = null;
+    if (tail) chunks.push(tail);
+    return concatUint8(chunks);
+  };
+  let pendingRead;
+  let idleTimer;
+  let eof = false;
 
   try {
-    while (true) {
+    while (!eof) {
       // Idle guard: a half-open upstream (headers, then silence, never closes) would
       // block reader.read() forever → the whole request handler hangs → neither the
       // lease nor onRequestEnd is released (the "106 phantom active" leak). Bound each
       // read by a per-chunk idle timeout, RESET every chunk so a healthy slow stream
       // is never cut; on a real stall, UPSTREAM_IDLE → the caller frees the lease and
       // ends the client SSE cleanly (isTransient → sendErrorResponse).
-      const readP = reader.read();
-      readP.catch(() => {});  // race-loser must not surface as an unhandled rejection
-      let idleTimer;
-      const idle = new Promise((_, reject) => {
-        idleTimer = setTimeout(
-          () => reject(Object.assign(new Error('upstream idle timeout'), { code: 'UPSTREAM_IDLE' })),
-          idleMs,
-        );
-        idleTimer.unref?.();
-      });
-      let result;
-      try {
-        result = await Promise.race([readP, idle]);
-      } finally {
-        clearTimeout(idleTimer);  // single live timer at a time — no per-chunk timer accumulation
+      if (!pendingRead) {
+        const idle = new Promise((_, reject) => {
+          idleTimer = setTimeout(
+            () => reject(Object.assign(new Error('upstream idle timeout'), { code: 'UPSTREAM_IDLE' })),
+            idleMs,
+          );
+          idleTimer.unref?.();
+        });
+        pendingRead = Promise.race([reader.read(), idle]).finally(() => clearTimeout(idleTimer));
+        pendingRead.catch(() => {}); // a rejection can arrive while a deadline flush is writing
       }
-      const { done, value: chunkValue } = result;
-      if (done) break;
-      let value = chunkValue;
-
-      // Client disconnected — stop reading from upstream
-      if (res.destroyed) break;
+      let result;
+      if (thinkingChunks) {
+        // Flush on the prefix deadline, not the next upstream byte. Keep the same
+        // outstanding read and its original idle timer when the flush wins the race.
+        const remaining = thinkingDeadline - globalThis.performance.now();
+        if (remaining > 0) {
+          let prefixTimer;
+          try {
+            result = await Promise.race([pendingRead, new Promise(resolve => {
+              prefixTimer = setTimeout(resolve, remaining);
+            })]);
+          } catch (err) {
+            if (globalThis.performance.now() < thinkingDeadline) throw err;
+            // Commit the expired hold before consuming this already-failed read.
+          } finally {
+            clearTimeout(prefixTimer);
+          }
+        }
+      } else {
+        result = await pendingRead;
+      }
+      if (result) pendingRead = null;
+      if (res.destroyed || res.writableEnded) break;
+      eof = result?.done === true;
+      let value = result?.value;
+      if (!value) {
+        if (!thinkingChunks) break;
+        value = releaseThinking();
+      } else if (thinkingChunks) {
+        thinkingBytes += value.byteLength;
+        if (thinkingBytes < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
+            && isEmptyThinkingPrefix(value, thinkingPrefix)) {
+          thinkingChunks.push(value);
+          continue;
+        }
+        value = releaseThinking(value);
+      }
 
       // SAFEGUARD-REFUSAL HOLD (see the state block above). Runs BEFORE writeHead so a
       // rerouted turn leaves the client socket completely untouched — the caller can
       // then re-dispatch onto a provider as if the Anthropic attempt never happened.
       if (refusalHoldBuffer) {
-        holdByteAt ??= Date.now();
+        if (holdByteAt == null) {
+          holdByteAt = Date.now();
+          thinkingDeadline = globalThis.performance.now() + EMPTY_THINKING_MAX_MS;
+        }
         refusalHoldBuffer.push(value);
         const held = decoder.decode(concatUint8(refusalHoldBuffer));
         const verdict = classifyHeldStreamPrefix(held);
@@ -5813,6 +6155,16 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
         value = concatUint8(refusalHoldBuffer);
         refusalHoldBuffer = null;
         modelEchoHoldStart = holdByteAt;
+        if (verdict.decision === 'content' && requestInfo._emptyThinkingReplaySafe
+            && !requestInfo._emptyThinkingHoldUsed && status >= 200 && status < 300 && sseStream
+            && value.byteLength < EMPTY_THINKING_MAX_BYTES && globalThis.performance.now() < thinkingDeadline
+            && !clientHasRealBytes(res, requestInfo) && isEmptyThinkingPrefix(value, thinkingPrefix)) {
+          requestInfo._emptyThinkingHoldUsed = true;
+          onlyStartupSoFar = true;
+          thinkingChunks = [value];
+          thinkingBytes = value.byteLength;
+          continue;
+        }
       }
 
       if (!committed) {
@@ -5940,6 +6292,13 @@ async function streamResponse(webStream, res, status, responseHeaders, accountIn
     if (err?.code === 'REFUSAL_RETRY') refusalRerouting = true;
     throw err;
   } finally {
+    clearTimeout(idleTimer);
+    if (thinkingChunks) {
+      // The discarded attempt consumed upstream capacity, but never owned a reply,
+      // protected a thinking session, or served the client.
+      const usage = discardedPrefix.usage = {};
+      if (thinkingPrefix.usage) noteCapacityUsage(usage, thinkingPrefix.usage, false);
+    }
     // B9: stop the keep-alive before anything else in the teardown, and never re-arm it.
     scrubPingStopped = true;
     if (scrubPingTimer) { clearInterval(scrubPingTimer); scrubPingTimer = null; }
@@ -6114,7 +6473,7 @@ function tapLinkUsage(chunk, requestInfo) {
     try { data = JSON.parse(dataLine.slice(6)); } catch { continue; }
     noteMessageEvent(requestInfo, data);
     if (data?.type === 'message_start' && typeof data.message?.id === 'string') requestInfo._linkMessageId ??= data.message.id;
-    if (data?.type === 'ping' && data.maxpool_served && typeof data.maxpool_served === 'object') requestInfo._linkServed ??= data.maxpool_served;
+    if (data?.type === 'ping' && data.maxpool_served && typeof data.maxpool_served === 'object' && typeof data.maxpool_served.provider === 'string') requestInfo._linkServed ??= data.maxpool_served;
     const u = usageFromSseData(data);
     if (u) noteCapacityUsage(requestInfo, u, data.type === 'message_delta');
   }
@@ -6202,6 +6561,100 @@ function classifyHeldStreamPrefix(prefix) {
     }
   }
   return { decision: 'hold' };
+}
+
+const EMPTY_THINKING_MAX_BYTES = 64 * 1024;
+const EMPTY_THINKING_MAX_MS = 20_000;
+const STATELESS_CLAUDE_KEYS = [
+  'model', 'stream', 'messages', 'max_tokens', 'system', 'metadata', 'diagnostics',
+  'temperature', 'top_p', 'top_k', 'stop_sequences', 'thinking', 'output_config',
+  'output_format', 'service_tier', 'inference_geo', 'tools', 'tool_choice',
+];
+
+function isReplaySafeClaudeBody(body) {
+  // Unknown request extensions may carry server state. Only arm for the stateless
+  // Messages shape; tools must be client callbacks, never hosted tools.
+  return body.stream === true && typeof body.model === 'string' && /^claude-/i.test(body.model)
+    && hasOnlyKeys(body, STATELESS_CLAUDE_KEYS)
+    && (body.tools === undefined || (Array.isArray(body.tools) && body.tools.every(tool =>
+      (tool?.type === undefined || tool.type === 'custom') && typeof tool?.name === 'string'
+      && tool.input_schema && typeof tool.input_schema === 'object' && !Array.isArray(tool.input_schema))))
+    && body.messages.every(message => typeof message?.content === 'string'
+      || (Array.isArray(message?.content) && message.content.every(block =>
+        ['text', 'image', 'document', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'search_result'].includes(block?.type))));
+}
+
+function hasOnlyKeys(value, keys) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => keys.includes(key));
+}
+
+function isPrefixUsage(usage) {
+  if (usage === undefined) return true;
+  return hasOnlyKeys(usage, ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens',
+    'cache_creation', 'service_tier', 'inference_geo', 'server_tool_use'])
+    && Object.entries(usage).every(([key, value]) => {
+      if (value === null) return true;
+      if (key === 'service_tier' || key === 'inference_geo') return typeof value === 'string';
+      if (key === 'cache_creation') {
+        return hasOnlyKeys(value, ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'])
+          && Object.values(value).every(n => Number.isSafeInteger(n) && n >= 0);
+      }
+      if (key === 'server_tool_use') {
+        return hasOnlyKeys(value, ['web_search_requests', 'web_fetch_requests'])
+          && Object.values(value).every(n => n === 0);
+      }
+      return Number.isSafeInteger(value) && value >= 0;
+    });
+}
+
+function isEmptyThinkingPrefix(bytes, state) {
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return false; }
+  if (text.includes('\r')) return false;
+  const events = text.split('\n\n');
+  if (events.pop() !== '' || !events.length) return false;
+  // Scan the entire chunk, not just the first decisive event used by the refusal
+  // classifier: the same read may already include real output or a partial frame.
+  for (const event of events) {
+    const [name, data, ...rest] = event.split('\n');
+    if (!name.startsWith('event: ') || !data?.startsWith('data: ') || rest.length) return false;
+    let payload;
+    try { payload = JSON.parse(data.slice(6)); } catch { return false; }
+    if (typeof payload?.type !== 'string' || name.slice(7) !== payload.type) return false;
+    if (payload.type === 'ping' && hasOnlyKeys(payload, ['type'])) continue;
+    if (state.phase === 'start' && payload.type === 'message_start' && hasOnlyKeys(payload, ['type', 'message'])) {
+      const message = payload.message;
+      if (!hasOnlyKeys(message, ['id', 'type', 'role', 'model', 'content', 'stop_reason', 'stop_sequence',
+        'stop_details', 'usage', 'container', 'context_management'])
+        || message.type !== 'message' || message.role !== 'assistant' || !message.id || typeof message.id !== 'string'
+        || typeof message.model !== 'string' || !/^claude-/i.test(message.model)
+        || !Array.isArray(message.content) || message.content.length !== 0
+        || message.stop_reason != null || message.stop_sequence != null || message.stop_details != null
+        || message.container != null || message.context_management != null || !isPrefixUsage(message.usage)) return false;
+      state.usage = usageFromSseData(payload);
+      state.phase = 'block';
+    } else if (state.phase === 'block' && payload.type === 'content_block_start' && payload.index === 0
+        && hasOnlyKeys(payload, ['type', 'index', 'content_block'])
+        && hasOnlyKeys(payload.content_block, ['type', 'thinking', 'signature'])
+        && payload.content_block.type === 'thinking' && payload.content_block.thinking === ''
+        && (payload.content_block.signature === undefined || payload.content_block.signature === '')) {
+      state.phase = 'thinking';
+    } else if ((state.phase === 'thinking' || state.phase === 'signed') && payload.index === 0
+        && payload.type === 'content_block_stop' && hasOnlyKeys(payload, ['type', 'index'])) {
+      state.phase = 'stopped';
+    } else if (state.phase === 'thinking' && payload.index === 0 && payload.type === 'content_block_delta'
+        && hasOnlyKeys(payload, ['type', 'index', 'delta'])) {
+      if (payload.delta?.type === 'thinking_delta' && payload.delta.thinking === ''
+          && hasOnlyKeys(payload.delta, ['type', 'thinking'])) continue;
+      if (payload.delta?.type !== 'signature_delta' || typeof payload.delta.signature !== 'string'
+          || !hasOnlyKeys(payload.delta, ['type', 'signature'])) return false;
+      state.phase = 'signed';
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 function extractUsageFromBody(buffer, accountIndex, accountManager, requestInfo = {}) {

@@ -771,7 +771,9 @@ test('the 5h column: the account-level count no longer folds five-hour cards in'
 
 test('the 5h column never squeezes a quota bar: it is shown only where it costs no bar width', async () => {
   const { __tuiTest } = await import('../src/tui.js');
-  const { barStart, barLayout, show5hColumn } = __tuiTest;
+  // Measured without the per-person columns, which share the row with the bars on purpose
+  // (owner ruling 2026-12-10); the 5hR column on its own never squeezes a bar.
+  const { fixedStart: barStart, barLayoutWithoutPerson: barLayout, show5hColumn } = __tuiTest;
   // The column is shown from exactly one width, and adds exactly its own span there.
   assert.equal(show5hColumn(138), false);
   assert.equal(show5hColumn(139), true, 'the first width where the column costs nothing');
