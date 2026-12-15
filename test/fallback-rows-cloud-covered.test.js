@@ -18,7 +18,7 @@ const msgBody = JSON.stringify({ model: 'claude-sonnet-test', messages: [{ role:
 // The team pool: key-gated status listing GLM rows only, and /v1/messages that
 // answers 200. `glmStatus` is mutable so a test can put the cloud row into error.
 function teamPoolStub() {
-  const state = { glmStatus: 'active', forwarded: 0 };
+  const state = { glmStatus: 'active', forwarded: 0, extraRows: [] };
   const server = http.createServer(async (req, res) => {
     for await (const _ of req) { /* drain */ }
     if (req.headers['x-api-key'] !== POOL_KEY) { res.writeHead(401); res.end('{}'); return; }
@@ -27,6 +27,7 @@ function teamPoolStub() {
       res.end(JSON.stringify({ accounts: [
         { name: 'glm glm1@gomokka.com', type: 'provider', provider: 'zai', keyFingerprint: 'aaaaaaaaaaaa',
           enabled: true, status: state.glmStatus, inFlight: 0, quota: { providerSes: 0.1, providerWk: 0.2 } },
+        ...state.extraRows,
       ] }));
       return;
     }
@@ -232,5 +233,46 @@ test('safety net: the tunnel just died (cloud rows on the link-fault bench, link
   } finally {
     am.setPoolLinks([]);
     await close(proxy); await close(team.server); await close(zai.server);
+  }
+});
+
+test('a Kimi account the team pool lists as switched off covers Kimi: no second Kimi row; with the pool unreachable the session key still serves', async () => {
+  const team = teamPoolStub();
+  // The live shape: the team pool's Kimi row is switched off and in error, with no key fingerprint.
+  team.state.extraRows.push({ name: 'kimi kimi1@gomokka.com', type: 'provider', provider: 'kimi', enabled: false, status: 'error', inFlight: 0, quota: {} });
+  const zai = zaiStub();
+  const kimi = zaiStub();
+  const teamPort = await listen(team.server);
+  const zaiPort = await listen(zai.server);
+  const kimiPort = await listen(kimi.server);
+  const am = new AccountManager([], 0.9, { routingMode: 'balance' });
+  // As restored from state.json on boot: the duplicate Kimi row.
+  am.upsertRuntimeAccount({ name: 'kimi-fallback', type: 'provider', provider: 'kimi', authToken: SESSION_KIMI_KEY,
+    upstream: `http://127.0.0.1:${kimiPort}`, authHeader: 'authorization', profiles: ['all'], priority: 20 });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', queue: { enabled: false } });
+  const proxyPort = await listen(proxy);
+  try {
+    const link = await linkedPool(teamPort);
+    am.setPoolLinks([link]);
+    const send = () => fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, { method: 'POST', headers: ccAllHeaders(zaiPort, { kimiPort }), body: msgBody });
+
+    const res = await send();
+    assert.equal(res.status, 200);
+    assert.ok(!names(am).includes('kimi-fallback'), `no second Kimi row: ${names(am).join(', ')}`);
+    assert.ok(!am.exportRuntimeProviders().some(p => p.provider === 'kimi'), 'and none is saved for the next restart');
+    assert.deepEqual(kimi.auth, [], 'the session Kimi key was never used');
+
+    // Control: with the team pool unreachable the switched-off row says nothing, so the
+    // session key is the safety net again.
+    await close(team.server);
+    for (let i = 0; i < FAILS_BEFORE_DOWN; i++) await pollNow(link);
+    assert.ok(link.lastError, 'fixture: link is down');
+    am.applyPoolLinks();
+    const res2 = await send();
+    assert.equal(res2.status, 200);
+    assert.ok(names(am).includes('kimi-fallback'), 'Kimi session route is back while the pool is unreachable');
+  } finally {
+    am.setPoolLinks([]);
+    await close(proxy); await close(zai.server); await close(kimi.server);
   }
 });

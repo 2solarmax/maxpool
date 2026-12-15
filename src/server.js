@@ -5580,19 +5580,28 @@ function getMaxpoolProfile(headers) {
  * A session key may belong to a login already in the pool. Check coverage by
  * provider, not token: a linked account keeps its key on the other machine.
  * Link faults can bench mirrors before the link is declared down. Preserve
- * failover then, but not for ordinary quota or throttling.
+ * failover then, but not for ordinary quota or throttling. An account the linked
+ * pool lists as switched off also covers its provider.
  */
-function managedProviderKinds(accounts, now = Date.now()) {
+function managedProviderKinds(accountManager, now = Date.now()) {
   const kinds = new Set();
-  for (const a of accounts || []) {
+  const linkUp = l => Boolean(l && l.lastOkAt != null && !l.lastError && !l.probeDown);
+  for (const a of accountManager.accounts || []) {
     if (!a.provider) continue;
     if (a.remote) {
-      const link = a.remote.link;
-      const linkUp = Boolean(link && link.lastOkAt != null && !link.lastError && !link.probeDown);
       const linkFaultBenched = a._linkFaultUntil != null && a._linkFaultUntil > now;
-      if (linkUp && !linkFaultBenched && a.enabled !== false && !a.refreshDead && a.status !== 'error') kinds.add(a.provider);
+      if (linkUp(a.remote.link) && !linkFaultBenched && a.enabled !== false && !a.refreshDead && a.status !== 'error') kinds.add(a.provider);
     } else if (a.configSourced && a.credential) {
       kinds.add(a.provider);
+    }
+  }
+  // An account the linked pool lists but has switched off still covers its provider:
+  // the session key is another route to that same login, and using it would undo the
+  // off switch. Only a reachable link says so; an unreachable one keeps the safety net.
+  for (const l of accountManager.poolLinks || []) {
+    if (!linkUp(l)) continue;
+    for (const ra of l.status?.accounts || []) {
+      if (ra && !ra.remote && ra.provider && ra.enabled === false) kinds.add(ra.provider);
     }
   }
   return kinds;
@@ -5619,7 +5628,7 @@ function prepareRuntimeProviders(accountManager, headers) {
   // a config account HOLDING a key, or a live cloud row (managedProviderKinds). If every
   // one is unresolved (the secret-unresolved outages of 2026-10-05/08) or the cloud is
   // unreachable, the session key still stands in as the safety net.
-  const managedKinds = managedProviderKinds(accountManager.accounts);
+  const managedKinds = managedProviderKinds(accountManager);
   // Self-clean: a fallback created before the config keys loaded or while the cloud
   // was down (or restored from state) is dropped as soon as it is idle — no restart,
   // no waiting for old sessions. (removeAccount refuses an account with a request in flight.)
