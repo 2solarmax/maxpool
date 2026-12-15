@@ -286,7 +286,8 @@ test('real cloud Anthropic throttle: a Claude turn moves to a ready Codex row at
   served(result, 'the Claude-compatible turn is answered');
   assert.ok(elapsed < BUDGET, `the move needs no queue wait; took ${elapsed} ms`);
   assert.doesNotMatch(result.text, /event: error/, 'the answer carries no error event');
-  assert.ok(refusals.includes('throttled'), 'the cloud refused the Claude pin as throttled, with no Anthropic upstream call');
+  // The cloud's 'finish' event can land just after the Mac's answer; wait for it rather than race it.
+  await until(() => refusals.includes('throttled'), 'the cloud refused the Claude pin as throttled, with no Anthropic upstream call');
   assert.ok(CODEX.includes(seen.at(-1)) && seen.slice(0, -1).every(name => !CODEX.includes(name) && name !== GLM),
     'the Mac tried Claude pins first, then sent one Codex pin');
   assert.equal(hits.length, 1, 'exactly one upstream request: the Codex answer');
