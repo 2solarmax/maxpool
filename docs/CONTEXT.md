@@ -16,6 +16,22 @@
 
 ---
 
+## 2026-12-12 — GLM and Kimi session routes are not separate accounts
+
+Context: `cc all` can supply another key for a login already in the team pool.
+Key fingerprints identify keys, not accounts. Counting only local credentials
+created duplicate `glm-fallback` and `kimi-fallback` rows on linked Macs.
+
+Decision: `prepareRuntimeProviders` ignores the session key and removes idle
+fallbacks when a keyed local account or a usable linked account covers the
+provider. An account the linked pool lists as switched off also covers it: the
+session key would be another route to that same login. An errored mirror, a down
+link or a link-fault cooldown does not count. Quota and ordinary throttling do
+not trigger failover.
+
+Consequences: keep the session route available when all accounts are unresolved
+or offline. The next `cc all` request after recovery removes the idle route.
+
 ## 2026-12-10 — per-person account routing in the team pool
 
 Context: on the team pool every account served every teammate, so one person's long

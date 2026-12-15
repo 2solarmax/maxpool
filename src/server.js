@@ -5576,6 +5576,37 @@ function getMaxpoolProfile(headers) {
   return profile || 'claude';
 }
 
+/**
+ * A session key may belong to a login already in the pool. Check coverage by
+ * provider, not token: a linked account keeps its key on the other machine.
+ * Link faults can bench mirrors before the link is declared down. Preserve
+ * failover then, but not for ordinary quota or throttling. An account the linked
+ * pool lists as switched off also covers its provider.
+ */
+function managedProviderKinds(accountManager, now = Date.now()) {
+  const kinds = new Set();
+  const linkUp = l => Boolean(l && l.lastOkAt != null && !l.lastError && !l.probeDown);
+  for (const a of accountManager.accounts || []) {
+    if (!a.provider) continue;
+    if (a.remote) {
+      const linkFaultBenched = a._linkFaultUntil != null && a._linkFaultUntil > now;
+      if (linkUp(a.remote.link) && !linkFaultBenched && a.enabled !== false && !a.refreshDead && a.status !== 'error') kinds.add(a.provider);
+    } else if (a.configSourced && a.credential) {
+      kinds.add(a.provider);
+    }
+  }
+  // An account the linked pool lists but has switched off still covers its provider:
+  // the session key is another route to that same login, and using it would undo the
+  // off switch. Only a reachable link says so; an unreachable one keeps the safety net.
+  for (const l of accountManager.poolLinks || []) {
+    if (!linkUp(l)) continue;
+    for (const ra of l.status?.accounts || []) {
+      if (ra && !ra.remote && ra.provider && ra.enabled === false) kinds.add(ra.provider);
+    }
+  }
+  return kinds;
+}
+
 function prepareRuntimeProviders(accountManager, headers) {
   if (getMaxpoolProfile(headers) !== 'all') return;
 
@@ -5593,24 +5624,23 @@ function prepareRuntimeProviders(accountManager, headers) {
   // token alone was not enough: a session launched before a key rotation keeps sending
   // the OLD key for its whole life, and it surfaced as a duplicate "glm-fallback"
   // account for the same z.ai login (1,578 requests on the old key in 2 days).
-  // A kind counts as proxy-managed only while at least one of its config accounts
-  // HOLDS a key: if every one is unresolved (the secret-unresolved outages of
-  // 2026-10-05/08) the session key still stands in as the safety net.
-  const configKinds = new Set(
-    (accountManager.accounts || []).filter(a => a.configSourced && a.credential).map(a => a.provider),
-  );
-  // Self-clean: a fallback created before the config keys loaded (or restored from
-  // state) is dropped as soon as it is idle — no restart, no waiting for old sessions.
-  // (removeAccount itself refuses an account with a request in flight.)
+  // A kind counts as proxy-managed only while at least one of its accounts can serve:
+  // a config account HOLDING a key, or a live cloud row (managedProviderKinds). If every
+  // one is unresolved (the secret-unresolved outages of 2026-10-05/08) or the cloud is
+  // unreachable, the session key still stands in as the safety net.
+  const managedKinds = managedProviderKinds(accountManager);
+  // Self-clean: a fallback created before the config keys loaded or while the cloud
+  // was down (or restored from state) is dropped as soon as it is idle — no restart,
+  // no waiting for old sessions. (removeAccount refuses an account with a request in flight.)
   for (const a of [...(accountManager.accounts || [])]) {
-    if (a.runtime && !a.configSourced && a.type === 'provider' && configKinds.has(a.provider)
+    if (a.runtime && !a.configSourced && a.type === 'provider' && managedKinds.has(a.provider)
         && accountManager.removeAccount(accountManager.accounts.indexOf(a))) {
-      console.log(`[Maxpool] Dropped session-supplied "${a.name}" — ${a.provider} keys are managed by the pool config`);
+      console.log(`[Maxpool] Dropped session-supplied "${a.name}" — ${a.provider} keys are managed by the pool`);
     }
   }
 
   const zaiToken = headerValue(headers, 'x-maxpool-zai-token');
-  if (zaiToken && !configKinds.has('zai') && !configTokens.has(zaiToken)) {
+  if (zaiToken && !managedKinds.has('zai') && !configTokens.has(zaiToken)) {
     const opus = headerValue(headers, 'x-maxpool-zai-opus-model') || headerValue(headers, 'x-maxpool-zai-model') || 'glm-5.3';
     const sonnet = headerValue(headers, 'x-maxpool-zai-sonnet-model') || headerValue(headers, 'x-maxpool-zai-model') || opus;
     const haiku = headerValue(headers, 'x-maxpool-zai-haiku-model') || 'glm-5.3';
@@ -5629,7 +5659,7 @@ function prepareRuntimeProviders(accountManager, headers) {
   }
 
   const kimiToken = headerValue(headers, 'x-maxpool-kimi-token');
-  if (kimiToken && !configKinds.has('kimi') && !configTokens.has(kimiToken)) {
+  if (kimiToken && !managedKinds.has('kimi') && !configTokens.has(kimiToken)) {
     // Fallback only — `cc all` always sends x-maxpool-kimi-model from the llm_config SSOT,
     // so this is what a bare/older client gets. Kept current deliberately: it read
     // 'kimi-k2.7' while the fleet had moved to k3.
