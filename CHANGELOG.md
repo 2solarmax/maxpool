@@ -5,6 +5,19 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.141] - 2026-12-15
+
+### Changed
+
+- Sync main and clarify that fallback routes are not standalone accounts
+- A Claude throttle must not cool Codex mirror rows
+- Wait for the cloud's refusal record instead of racing it
+
+### Fixed
+
+- A team-pool account switched off still covers its provider, so no second Kimi row
+- A Claude-only throttle no longer cools Codex rows
+
 ## [1.24.140] - 2026-12-14
 
 ### Changed
@@ -77,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Keep Maxbar running when macOS replies to notification permission requests
+- A live team-pool account covers its provider, so no extra GLM/Kimi fallback rows
+- Keep the session key as GLM/Kimi fallback while cloud rows sit on the link-fault bench
 - Show the gate's real route; never delete an unreadable route file
 - Per-person round-1 review fixes, booking at first deliverable byte
 - Per-person round-1 review fixes, book the cloud row that really served
