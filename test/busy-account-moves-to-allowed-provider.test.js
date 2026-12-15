@@ -19,7 +19,7 @@ const GLM = 'glm free';
 const SSE = (type, fields = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 const token = name => `fixture-${name.replaceAll(' ', '-')}`;
 
-async function pools(t, { fallback = 'when-exhausted', claude = false, exclusive = false } = {}) {
+async function pools(t, { fallback = 'when-exhausted', claude = false, exclusive = false, throttle = false } = {}) {
   const random = Math.random;
   Math.random = () => 0.5;
   t.after(() => { Math.random = random; });
@@ -29,6 +29,12 @@ async function pools(t, { fallback = 'when-exhausted', claude = false, exclusive
     for await (const _ of req) { /* drain */ }
     const name = req.headers.authorization?.slice('Bearer fixture-'.length).replaceAll('-', ' ');
     hits.push(name);
+    // throttle: the Anthropic fixture refuses every Claude row with a real 529 + retry-after.
+    if (throttle && name?.startsWith('claude')) {
+      res.writeHead(529, { 'content-type': 'application/json', 'retry-after': '30' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (CODEX.includes(name)) {
       res.end(SSE('response.created', { response: { id: 'resp_fixture', model: 'gpt-6.2-astra' } })
@@ -40,10 +46,10 @@ async function pools(t, { fallback = 'when-exhausted', claude = false, exclusive
   });
   const upstreamUrl = `http://127.0.0.1:${await listen(upstream)}`;
   t.after(() => close(upstream));
-  const incumbent = claude ? ['claude a'] : CODEX;
+  const incumbent = throttle ? ['claude a', 'claude b', ...CODEX] : claude ? ['claude a'] : CODEX;
   const rows = incumbent.map(name => ({ name, type: 'oauth', accountUuid: `fixture-${name}`,
     accessToken: token(name), expiresAt: Date.now() + 3_600_000,
-    ...(claude ? {} : { provider: 'codex', codexAuth: 'native', codexAccountId: `workspace-${token(name)}`,
+    ...(!CODEX.includes(name) ? {} : { provider: 'codex', codexAuth: 'native', codexAccountId: `workspace-${token(name)}`,
       codexModels: [{ slug: 'gpt-6.2-astra', efforts: ['low', 'high'] }], upstream: `${upstreamUrl}/v1/responses` }) }));
   rows.push({ name: GLM, type: 'provider', provider: 'zai', apiKey: token(GLM), upstream: upstreamUrl });
   if (exclusive) rows.push({ ...rows.at(-1), name: 'glm private', apiKey: token('glm private'), assignedTo: 'other', exclusive: true });
@@ -56,8 +62,11 @@ async function pools(t, { fallback = 'when-exhausted', claude = false, exclusive
     proxy: { clients: [{ name: 'edge', key: 'mp-edge' }, { name: 'other', key: 'mp-other' }] },
   });
   const seen = [];
-  cloudServer.prependListener('request', req => {
-    if (req.url === '/v1/messages') seen.push(req.headers['x-maxpool-pin-account']);
+  const refusals = [];
+  cloudServer.prependListener('request', (req, res) => {
+    if (req.url !== '/v1/messages') return;
+    seen.push(req.headers['x-maxpool-pin-account']);
+    res.once('finish', () => refusals.push(res.getHeader('x-maxpool-pin-refusal') ?? null));
   });
   const cloudPort = await listen(cloudServer);
   t.after(() => close(cloudServer));
@@ -94,7 +103,7 @@ async function pools(t, { fallback = 'when-exhausted', claude = false, exclusive
     t.after(release);
     return release;
   };
-  return { cloud, cloudPort, mac, port, hits, seen, occupy };
+  return { cloud, cloudPort, mac, port, hits, seen, refusals, occupy };
 }
 
 function served(result, message) {
@@ -255,4 +264,36 @@ test('a client cancelling during the warm Claude wait releases its lease and is 
   assert.equal(lines.filter(line => line.includes('client left during the wait')).length, 1, 'the busy wait observed cancellation');
   assert.deepEqual(seen.slice(1), [warm], 'past the wait deadline, no replay reached either cloud row');
   assert.ok(mac.accounts.every(account => account.inFlight === 0 && account.activeWeight === 0), 'all Mac leases are released');
+});
+
+test('real cloud Anthropic throttle: a Claude turn moves to a ready Codex row at once, with GLM barred', TIMEOUT, async t => {
+  const { cloud, cloudPort, port, mac, hits, seen, refusals } = await pools(t, { fallback: 'never', throttle: true });
+  // The Mac's link polled before the throttle, so it learns of it only from a real pinned refusal.
+  // Open the cloud's shared Anthropic throttle with genuine upstream 529s from both Claude rows.
+  const opener = await fetch(`http://127.0.0.1:${cloudPort}/v1/messages`, {
+    method: 'POST', signal: AbortSignal.timeout(5_000), body: BODY,
+    headers: { 'content-type': 'application/json', 'x-api-key': 'mp-edge' },
+  });
+  await opener.text();
+  assert.equal(opener.status, 529, 'the Anthropic upstream refused the opening request');
+  assert.deepEqual([...hits].sort(), ['claude a', 'claude b'], 'both Claude rows reached the upstream and were refused');
+  assert.ok(cloud.upstreamThrottle.until > Date.now(), 'the cloud holds a real shared Anthropic throttle');
+  hits.length = 0; seen.length = 0; refusals.length = 0;
+
+  const started = Date.now();
+  const result = await postTurn(port, BODY, ALL);
+  const elapsed = Date.now() - started;
+  served(result, 'the Claude-compatible turn is answered');
+  assert.ok(elapsed < BUDGET, `the move needs no queue wait; took ${elapsed} ms`);
+  assert.doesNotMatch(result.text, /event: error/, 'the answer carries no error event');
+  // The cloud's 'finish' event can land just after the Mac's answer; wait for it rather than race it.
+  await until(() => refusals.includes('throttled'), 'the cloud refused the Claude pin as throttled, with no Anthropic upstream call');
+  assert.ok(CODEX.includes(seen.at(-1)) && seen.slice(0, -1).every(name => !CODEX.includes(name) && name !== GLM),
+    'the Mac tried Claude pins first, then sent one Codex pin');
+  assert.equal(hits.length, 1, 'exactly one upstream request: the Codex answer');
+  assert.ok(CODEX.includes(hits[0]), 'the Codex fixture served the turn; no Claude or GLM upstream was hit');
+  assert.ok(mirror(mac, 'claude a').cooldownUntil > Date.now(), 'the throttled Claude mirror is cooled');
+  assert.ok(!mirror(mac, hits[0]).cooldownUntil, 'the Codex mirror was not cooled');
+  assert.equal(mirror(mac, hits[0]).completedRequests, 1, 'the Mac books the completed turn on the Codex mirror');
+  assert.equal(mirror(mac, GLM).completedRequests || 0, 0, 'GLM stays ineligible and unused');
 });

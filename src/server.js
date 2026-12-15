@@ -1892,7 +1892,8 @@ async function forwardRequest(
           accountManager.noteRemoteLinkUsable?.(account, false);
           requestInfo._moveCause = 'wall';
         } else if (refusal.cause === 'throttled') {
-          // The linked pool's egress is held: every row behind it is out — one move.
+          // The linked pool's Anthropic egress is held: its Claude rows are out (Codex and
+          // provider rows are not cooled) — one move.
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_throttled', refusal: 'throttled' });
           const cooled = accountManager.markLinkMirrorsCooldown(account, Math.min((refusal.retryAfterS || 5) * 1000, 30_000));
           for (const a of cooled) excludedIndexes.add(a.index);
