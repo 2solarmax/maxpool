@@ -14,6 +14,8 @@
 // OFF (routing.perPerson.enabled: false) is today's routing exactly: nothing here runs on
 // the selection path, no key is namespaced, and only the per-request log line remains.
 
+import { applyTuiAccountChange } from './account-config.js';
+import { applySettingsChange } from './config.js';
 import { createHash } from 'node:crypto';
 
 export const PER_PERSON_FAMILIES = Object.freeze(['anthropic', 'codex', 'zai']);
@@ -149,14 +151,32 @@ export function routingForDisk(diskRouting, memoryRouting, appliedSwitch) {
   };
 }
 
-/** The TUI save hook's routing step, run INSIDE the config lock on the disk config just
- *  read: writes routing (routingForDisk) and returns the committed per-person block when
- *  this save carries a toggle, else null — hand it to adoptCommittedSwitch once the write
- *  resolved. */
+/**
+ * The terminal's save, applied to the config just read from disk (run inside the config
+ * lock). One save changes exactly one thing:
+ *  - a settings change (`settings`) writes only the settings its action names, and leaves
+ *    routing alone;
+ *  - any other save carries routing (the pin and the per-person switch), which is how an
+ *    account edit that clears or retargets a pin reaches the disk;
+ *  - an account edit (`accountChange`) is applied on top of either.
+ * Returns the committed per-person block when this save carries a toggle, else null —
+ * hand it to adoptCommittedSwitch once the write resolved.
+ */
+/** The routing step of a terminal save: the pin and the per-person switch as memory has
+ *  them (the switch only when this save carries a toggle). Returns the committed block
+ *  for such a toggle, else null. */
 export function routingToDisk(diskConfig, memConfig, switchState) {
   const committed = perPersonForDisk(diskConfig.routing?.perPerson, memConfig.routing?.perPerson, switchState.applied);
   diskConfig.routing = routingForDisk(diskConfig.routing, memConfig.routing, switchState.applied);
   return committed;
+}
+
+export function applyTerminalSave(diskConfig, memConfig, switchState, { accountChange, settings } = {}) {
+  let committed = null;
+  if (settings) applySettingsChange(diskConfig, settings);
+  else committed = routingToDisk(diskConfig, memConfig, switchState);
+  const changed = accountChange ? applyTuiAccountChange(diskConfig, accountChange) : undefined;
+  return { committed, changed };
 }
 
 /** routing for MEMORY from a disk sync: the disk's block, presence and absence alike (its

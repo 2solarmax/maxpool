@@ -345,6 +345,30 @@ export async function acknowledgeCapacityDrains(ledger, ids, statePath = getStat
   }
 }
 
+/**
+ * Merge one terminal action's settings into the config read from disk, and nothing
+ * else: `scheduler` keys, per-provider `providers` fields, top-level keys and `ui` keys.
+ * Every other value stays as the disk has it, so a save never undoes a change made
+ * elsewhere (a hand edit, another terminal) to a setting this action did not touch.
+ */
+export function applySettingsChange(diskConfig, { scheduler, providers, top, ui } = {}) {
+  // Every current terminal field is a scalar. An undefined value would silently
+  // remove the saved key when serialized, so reject it before mutating anything.
+  for (const fields of [scheduler, top, ui, ...Object.values(providers || {})]) {
+    if (fields && Object.values(fields).includes(undefined)) throw new TypeError('Missing setting value');
+  }
+  if (scheduler || providers) {
+    const next = { ...diskConfig.scheduler, ...scheduler };
+    for (const [key, fields] of Object.entries(providers || {})) {
+      next.providers = { ...next.providers, [key]: { ...next.providers?.[key], ...fields } };
+    }
+    diskConfig.scheduler = next;
+  }
+  for (const [key, value] of Object.entries(top || {})) diskConfig[key] = value;
+  if (ui) diskConfig.ui = { ...diskConfig.ui, ...ui };
+  return diskConfig;
+}
+
 export async function saveConfig(config, path = getConfigPath()) {
   await atomicWrite(path, JSON.stringify(config, null, 2) + '\n');
 }

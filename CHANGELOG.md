@@ -5,6 +5,37 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.140] - 2026-12-14
+
+### Changed
+
+- Reproduce a lost reply after empty streaming events
+- Check both relay and serving worker for duplicate attempts
+- Cover reset timing, cancellation, usage and linked errors
+- Cut the upstream only once the request has reached it
+- Send the drop-after-startup case to the message path
+- Drop a timing-dependent case
+- One function applies a terminal save, shared by the pool and its test
+
+### Fixed
+
+- Recover an interrupted reply before any output and say when it is not retried
+- Save the routing mode when it is changed, so it survives a restart
+- Relay a linked connection drop unchanged and keep recovery before output
+- Leave a congested account family once its wait budget is spent
+- Save only the setting an action changed, and say when a save fails
+- Every terminal save writes only the settings its action changed
+- Switch the routing mode only after it is saved
+- Activate a terminal setting only after it is saved
+- Keep the pin in step with account edits, and reserve "interrupted" for a reply that was shown
+- A relay also marks when answer content has reached its client
+- Judge an interrupted reply by what its own attempt delivered
+- Empty startup events do not count as the reply having begun
+
+### Removed
+
+- Withdraw the congestion escape; ordinary failover already moves a busy turn
+
 ## [1.24.139] - 2026-12-13
 
 ### Changed
