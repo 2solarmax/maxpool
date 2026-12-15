@@ -39,3 +39,24 @@ test('the cooldown still covers every Claude mirror row of the link', () => {
     'both Claude mirror rows of the link are cooled');
   assert.ok(!cooledNames.includes('glm-a ☁'));
 });
+
+// 2026-12-15: a Claude-egress throttle on the cloud cooled the link's CODEX mirror rows
+// too (they are type 'oauth'), so idle Codex accounts that serve Claude turns sat out
+// every throttle window while requests queued. The cloud never throttles Codex.
+test('a throttled link cooldown never touches Codex mirror rows', () => {
+  const am = build();
+  am.addAccount({ name: 'codex-a ☁', type: 'oauth', provider: 'codex', configSourced: true, runtime: false });
+  const codex = am.accounts.find(a => a.name === 'codex-a ☁');
+  codex.remote = { linkName: 'team' };
+  const cooled = am.markLinkMirrorsCooldown(am.accounts[0], 30_000).map(a => a.name);
+  assert.deepEqual(cooled, ['claude-a ☁']);
+  assert.equal(codex.cooldownUntil || 0, 0, 'Codex row has no cooldown set');
+});
+
+test('a link fault still cools Codex mirror rows with every other row', () => {
+  const am = build();
+  am.addAccount({ name: 'codex-a ☁', type: 'oauth', provider: 'codex', configSourced: true, runtime: false });
+  am.accounts.find(a => a.name === 'codex-a ☁').remote = { linkName: 'team' };
+  const cooled = am.markLinkMirrorsCooldown(am.accounts[0], 30_000, { includeProviders: true }).map(a => a.name);
+  assert.deepEqual(cooled, ['claude-a ☁', 'glm-a ☁', 'glm-b ☁', 'codex-a ☁']);
+});
