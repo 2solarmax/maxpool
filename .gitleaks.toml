@@ -11,10 +11,58 @@
 #    identifies the app, not a user.
 #  - a.quota.unified5h: a JS expression (test/tui-split-panes.test.js) matched by
 #    the generic keyword heuristic.
+#  - 0123456789abcdef0123456789abcdef.FAKEtestKEY0000x: the fake z.ai key the
+#    tests use (test/add-account-unified-flow.test.js, test/no-live-keys-in-repo.test.js).
+#
+# A real key that already sits in history is never listed here (that would put
+# the key in this file): its finding goes in .gitleaksignore by fingerprint.
 title = "maxpool gitleaks config"
 
 [extend]
 useDefault = true
+
+# --- Provider keys gitleaks' default rules do not know -----------------------
+# maxpool pools GLM (z.ai) and Kimi (Moonshot) keys. A GLM key was committed here
+# once and stolen; the default rules and GitHub push protection only catch these
+# when a keyword such as "api_key =" sits next to the value. These rules match
+# the bare key wherever it appears. Fixtures: test/gitleaks-rules.test.js.
+
+# Boundaries are spelled out as "not a letter or digit" rather than \b, because
+# \b treats "_" as part of a word and would miss GLM_<key> or <key>_old.
+#
+# z.ai / Zhipu BigModel "id.secret" key. Shape measured on every key the project
+# holds (18 of 18, 2026-12-12): 32 lowercase hex, ".", 16 letters/digits. Two
+# keys joined by a single character report only the first (the separator is
+# consumed); that still refuses the commit. A generated "<32 hex>.<16 hex>"
+# hash pair also matches: allowlist its exact literal below if one ever appears.
+[[rules]]
+id = "zai-api-key"
+description = "z.ai (Zhipu GLM) API key"
+regex = '''(?:^|[^0-9A-Za-z])([0-9a-f]{32}\.[0-9A-Za-z]{16})(?:[^0-9A-Za-z]|$)'''
+secretGroup = 1
+entropy = 3.0
+
+# Kimi Code (kimi.com/code) keys carry their own prefix.
+[[rules]]
+id = "kimi-code-api-key"
+description = "Kimi Code API key"
+regex = '''(?:^|[^0-9A-Za-z])(sk-kimi-[0-9A-Za-z_-]{20,})'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["sk-kimi-"]
+
+# Moonshot / Kimi platform key: "sk-" then a long letters/digits body (the
+# provider does not publish the length; the scan takes 32 or more). Anthropic's
+# "sk-ant-..." and OpenAI's "sk-proj-..." have a dash after the prefix word and
+# are left to the default rules. Also catches legacy OpenAI-shaped "sk-" keys,
+# which are secrets too.
+[[rules]]
+id = "moonshot-api-key"
+description = "Moonshot / Kimi platform API key"
+regex = '''(?:^|[^0-9A-Za-z])(sk-[0-9A-Za-z]{32,})'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["sk-"]
 
 [allowlist]
 description = "Known false positives (exact literals)"
@@ -25,4 +73,5 @@ regexes = [
   '''^dGhlIHNhbXBsZSBub25jZQ==$''',
   '''^9d1c250a-e61b-44d9-88ed-5944d1962f5e$''',
   '''^a\.quota\.unified5h$''',
+  '''^0123456789abcdef0123456789abcdef\.FAKEtestKEY0000x$''',
 ]

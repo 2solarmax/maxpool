@@ -670,6 +670,23 @@ and account quota are separate. Terminals using a direct provider route bypass
 this local control.
 If an armed cap’s run directory goes missing, that terminal receives 403 until you disarm its cap.
 
+## Contributing and secret scanning
+
+Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report a
+security problem privately: see [SECURITY.md](SECURITY.md).
+
+This repository is public, so a key committed here is a leaked key. Every commit
+and push is scanned for secrets with [gitleaks](https://github.com/gitleaks/gitleaks),
+using gitleaks' own rules plus rules for z.ai (GLM) and Kimi/Moonshot keys
+(`.gitleaks.toml`):
+
+- **Before you commit and push:** run `git config core.hooksPath .githooks` once
+  in your clone and install gitleaks (`brew install gitleaks`). The hooks then
+  refuse a commit or push that contains a key, and refuse it too when gitleaks
+  is missing.
+- **On GitHub:** the Secret scan workflow scans the whole history on every pull
+  request and push to `main`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright © 2026 KarpelesLab and Max Krasnykh.

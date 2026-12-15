@@ -8,11 +8,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
+// Boundaries are lookarounds, not \b: \b treats "_" as part of a word and would
+// miss GLM_<key> or <key>_old.
 const PATTERNS = [
-  ['z.ai API key', /\b[0-9a-f]{32}\.[A-Za-z0-9]{16}\b/g],
+  ['z.ai API key', /(?<![0-9A-Za-z])[0-9a-f]{32}\.[A-Za-z0-9]{16}(?![0-9A-Za-z])/g],
   ['Anthropic key/token', /\bsk-ant-(?:api|oat|ort)\d{2}-[A-Za-z0-9_-]{20,}/g],
-  ['Kimi coding key', /\bsk-kimi-[A-Za-z0-9]{24,}/g],
-  ['OpenAI key', /\bsk-(?:proj-)?[A-Za-z0-9]{40,}/g],
+  ['Kimi coding key', /(?<![0-9A-Za-z])sk-kimi-[A-Za-z0-9]{24,}/g],
+  ['OpenAI key', /(?<![0-9A-Za-z])sk-(?:proj-)?[A-Za-z0-9]{40,}/g],
   ['Google API key', /\bAIza[0-9A-Za-z_-]{35}\b/g],
   ['GitHub token', /\bgh[pousr]_[A-Za-z0-9]{36,}\b/g],
 ];

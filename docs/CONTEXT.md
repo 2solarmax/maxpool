@@ -16,6 +16,25 @@
 
 ---
 
+## 2026-12-12 — secret scan knows z.ai and Kimi keys, and runs before commit and push
+
+Context: a real z.ai key sat in a public test fixture from 2026-08-10 (7b40cde) to
+2026-10-27 (89b8115) and an outsider used it. Since then a test fails on key-shaped
+literals and CI runs gitleaks over the whole history, but both run after the push, and
+neither gitleaks' default rules nor GitHub push protection know the z.ai or Kimi formats.
+Decision: `.gitleaks.toml` gains `zai-api-key` (32 hex "." 16 letters/digits, the shape of
+all 18 keys the project holds), `kimi-code-api-key` (`sk-kimi-…`) and `moonshot-api-key`
+(`sk-` + 32 or more letters/digits; Anthropic and OpenAI project keys stay with the default
+rules). `.githooks/pre-commit` (and `pre-merge-commit`) scan staged changes; `.githooks/pre-push`
+scans what a push publishes: new commits, merge-commit diffs, commit and tag messages, and
+file names. All refuse when gitleaks is missing. Rule boundaries are "not a letter or digit",
+never \b (\b misses GLM_<key>). The 2026-08-10 key stays in
+public history, so `.gitleaksignore` skips its two findings by fingerprint (it matches no
+current key). `test/gitleaks-rules.test.js` proves the rules on synthetic keys and the hooks;
+the Secret scan workflow runs it with gitleaks required.
+Consequences: a clone needs `git config core.hooksPath .githooks` and gitleaks installed, or
+it cannot commit. Branch: fix/secret-scan-glm-kimi.
+
 ## 2026-12-12 — GLM and Kimi session routes are not separate accounts
 
 Context: `cc all` can supply another key for a login already in the team pool.
