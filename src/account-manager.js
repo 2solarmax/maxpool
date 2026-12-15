@@ -4148,18 +4148,20 @@ export class AccountManager {
 
   /** A throttled linked pool (its ANTHROPIC egress is held): cool every Claude-egress
    *  mirror row of that link at once, so the request moves off the link in ONE hop.
-   *  Provider (GLM/Kimi) mirrors are NEVER cooled by a Claude throttle — the cloud
-   *  only refuses 'throttled' for account.type !== 'provider' (see _matchesRequest),
-   *  so those rows can still serve, and cooling them would black out GLM/'all'
-   *  routing for up to 30 s.
-   *  includeProviders: a LINK fault (dead tunnel) kills the cloud's z.ai/Kimi egress
-   *  path too, so that caller cools every mirror row of the link — and stamps the
-   *  bench (_linkFaultUntil) so the probe's UP can lift exactly it (liftLinkFaultCooldown). */
+   *  Only isClaudeAccount rows are cooled, the same test the cloud applies when it
+   *  refuses 'throttled' (see _matchesRequest). Provider (GLM/Kimi) and Codex mirrors
+   *  are NEVER cooled by a Claude throttle: their egress is not Anthropic's, the cloud
+   *  can still serve them, and cooling them would hold back requests that a ready
+   *  account could take.
+   *  includeProviders: a LINK fault (dead tunnel) kills every egress path behind the
+   *  link (z.ai, Kimi, Codex), so that caller cools every mirror row of the link — and
+   *  stamps the bench (_linkFaultUntil) so the probe's UP can lift exactly it
+   *  (liftLinkFaultCooldown). */
   markLinkMirrorsCooldown(fromAccount, ms, { includeProviders = false } = {}) {
     const linkName = fromAccount?.remote?.linkName;
     if (!linkName) return [];
     const until = Date.now() + Math.max(0, Number(ms) || 0);
-    const cooled = this.accounts.filter(a => a.remote && a.remote.linkName === linkName && (includeProviders || a.type !== 'provider'));
+    const cooled = this.accounts.filter(a => a.remote && a.remote.linkName === linkName && (includeProviders || isClaudeAccount(a)));
     for (const a of cooled) {
       a.cooldownUntil = Math.max(a.cooldownUntil || 0, until);
       if (includeProviders) a._linkFaultUntil = until;
