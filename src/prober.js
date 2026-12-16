@@ -469,6 +469,7 @@ export class Prober {
     try {
       const reactive = resetAtMs !== undefined;
       if (!this._currentProviderRow(account, credential) || (reactive && resetAtMs <= this._now())) return false;
+      const sentAt = this._now();
       const usage = await this._withTimeout(this.providerProbeFn(account));
       if (!usage || !this._currentProviderRow(account, credential) || (reactive && !this._canCheckZai(account, credential))) return false;
       this.am.applyProviderUsage(account.index, usage);
@@ -505,7 +506,7 @@ export class Prober {
       this._logCardListingTransition(account, cards);
       const now = this._now();
       if (fullSession && sesReset > now && !cards.error && !cards.fiveHour.some(c => zaiCardAvailable(c, now))) {
-        if (!account._noFiveHourCards) this.log(`[reset-card] ${account.name}: five-hour limit reached; no card available`);
+        if (!account._noFiveHourCards) this.log(`[reset-card] row ${account.index}: five-hour limit reached; no card available`);
         account._noFiveHourCards = true;
       } else if (!cards.error) account._noFiveHourCards = false;
       if (usage.error || usage.noPlan || cards.error || !this._canRedeemZai(account, credential)) return false;
@@ -521,8 +522,15 @@ export class Prober {
         { peersWithRoom: () => this.am.countPeersWithRoom?.(account, now) });
       if (!act || (reactive && act.resetType !== 'FIVE_HOUR')) return false;
       const refillAt = act.resetType === 'FIVE_HOUR' ? sesReset : wkReset;
-      // Without a five-hour deadline there is no way to identify an already paid window.
-      if (act.resetType === 'FIVE_HOUR' && !Number.isFinite(refillAt)) return false;
+      if (act.resetType === 'FIVE_HOUR') {
+        if (!Number.isFinite(refillAt) || (usage.wk && !Number.isFinite(wk))) return false;
+        // A reset spent by hand (or a weekly card) after this usage read makes the
+        // reading stale. The listing records whole seconds; the read is in ms.
+        if (cards.lastResetAt >= sentAt - 1000) return false;
+        if (account.status === 'error' || account.cooldownUntil > now) return false;
+        // A bench for something other than this full window (a short throttle) stays.
+        if (account.rateLimitedUntil > now && !reactive && Math.abs(account.rateLimitedUntil - refillAt) > 5000) return false;
+      }
       const resetField = act.resetType === 'FIVE_HOUR' ? 'providerSesReset' : 'providerWkReset';
       const canSend = () => this._canRedeemZai(account, credential) && account.quota?.[resetField] === refillAt
         && (!reactive || matchesRefusal(this._now()));
@@ -643,10 +651,8 @@ export class Prober {
       this.log(`[reset-card] ${account.name}: redeeming ${act.resetType} card ${act.card.recordId} (${act.reason}; ses=${q.providerSes ?? '?'} wk=${q.providerWk ?? '?'})`);
       let r = await send(act.card.grantType);
       if (!r) return false;
-      // grantType-less listing + "unavailable" is the exact 2026-10-22 outage shape; GLOBAL
-      // is the only grantType z.ai has ever issued and a wrong one answers 400 no-spend
-      // (measured, src/zai-reset-cards.js header) — so one fallback retry is safe.
-      if (!r?.ok && !act.card.grantType && /unavailable/i.test(r?.error || '')) {
+      // Legacy listings omitted GLOBAL. Never substitute it for an explicit grant type.
+      if (!r?.ok && r?.code !== 200 && !act.card.grantType && /unavailable/i.test(r?.error || '')) {
         r = await send('GLOBAL');
         if (!r) return false;
       }

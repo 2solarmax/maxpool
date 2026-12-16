@@ -150,10 +150,9 @@ test('5h card: never spent on an account blocked for ANOTHER reason (it would li
 });
 
 test('5h card: last resort only in its final 30 minutes, and expired/undated cards are handled', () => {
-  // Owner 2026-11-28: an expiring reset is spent as the final precaution; 2026-12-16 a
-  // 5h card expired unused. Two hours left is not the last resort yet.
+  // Two hours left is not the last resort yet.
   const dying = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: soon(2 * H), expired: false }] };
-  const window = (ses, refill = 2 * H) => { const a = acct({ wk: 0.2, ses }); a.quota.providerSesReset = soon(refill); return a; };
+  const window = (ses, refill = 2 * H) => { const a = acct({ weeklyAbsent: true, ses }); a.quota.providerSesReset = soon(refill); return a; };
   assert.equal(decideZai(window(0.9), dying), null, '2h left below the limit: kept');
   const last = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: soon(25 * 60_000), expired: false }] };
   assert.equal(decideZai(window(0.99), last)?.reason, LAST_RESORT_REASON, '25 minutes left at 99%: spent');

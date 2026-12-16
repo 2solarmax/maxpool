@@ -23,10 +23,9 @@ fresh check without delaying failover. Only a matching full session can use its
 own card in that check. Sweeps and reactive checks serialize per account, and the
 reset deadline identifies a window already redeemed while usage updates lag.
 
-The shared last-resort rule now covers five-hour cards: in the card's last 30
-minutes, with at least 30 percent of the five-hour window used and no free refill
-of that window before the card expires. A full weekly window still requires a
-weekly reset.
+On plans without a weekly limit, the scheduled check applies the shared last-resort
+rule to the five-hour window when its free refill comes after the card expires.
+Plans with weekly limits keep their existing expiry policy.
 
 ## 2026-12-16 — distinguish a known end date from missing billing data
 

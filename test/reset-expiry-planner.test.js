@@ -105,8 +105,12 @@ test('a five-hour card is spent at a full five-hour window or as a last resort, 
   const now = 1_800_000_000_000;
   const cards = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: now + 10 * M }] };
   const acct = (wk, ses) => ({ name: 'g', enabled: true, quota: { providerWk: wk, providerSes: ses, providerWkReset: now + 3 * DAY, providerSesReset: now + 2 * H } });
-  assert.equal(decideZai(acct(0.5, 0.9), cards, now)?.reason, LAST_RESORT_REASON, 'last 10 minutes of the card: spent');
-  assert.equal(decideZai(acct(0.5, 0.2), cards, now), null, 'under 30% of the window: kept');
+  assert.equal(decideZai(acct(0.5, 0.9), cards, now), null, 'weekly plan keeps its original rule');
+  const solo = acct(null, 0.9);
+  Object.assign(solo.quota, { weeklyAbsent: true, providerWkReset: null });
+  assert.equal(decideZai(solo, cards, now)?.reason, LAST_RESORT_REASON);
+  solo.quota.providerSes = 0.29;
+  assert.equal(decideZai(solo, cards, now), null);
   assert.equal(decideZai(acct(1, 1), cards, now), null, 'a full week: the five-hour card would lift nothing');
   assert.equal(decideZai(acct(0.5, 1), cards, now)?.resetType, 'FIVE_HOUR');
 });

@@ -284,14 +284,8 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
     }
   }
 
-  // --- five-hour card (owner, 2026-11-27: "it's okay to spend 5-hour cards too").
-  // A DEDICATED card refills the session window only, so it never stands in for a
-  // weekly one. Routine spend: the 5h window at its own limit (100%). Last resort
-  // (owner 2026-11-28, one shared planner for every reset; 2026-12-16 a card expired
-  // unused and another was spent by hand at 99%): inside its last POLICY.lastResortMs
-  // with at least POLICY.dyingMinUtilWeekly of the window used and no free refill of
-  // the window before it expires. The account must be blocked by nothing else, and a
-  // window a card already reset is never paid for twice while its reading lags.
+  // A five-hour card cannot lift a weekly block. Only a session-only plan
+  // can use the expiry exception, against its own measured refill deadline.
   const fiveHourCards = (cards.fiveHour || [])
     .filter(c => c && !c.expired && c.recordId != null && (c.expiresAt == null || c.expiresAt > now))
     .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
@@ -300,13 +294,13 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
     const sesReset = q.providerSesReset;
     const spentFor = account.resetOutcomes?.['5h']?.refillAt;
     const alreadyReset = Number.isFinite(spentFor) && Number.isFinite(sesReset) && Math.abs(spentFor - sesReset) <= 1000;
-    const sessionOnlyBlocker = account.poolBenchedBy == null && !account.subscriptionGone && !account.refreshDead;
-    if (sessionOnlyBlocker && !alreadyReset && !weeklyLimitReached(wkUtil) && (sesReset == null || sesReset > now) && Number.isFinite(sesUtil)) {
+    if (!alreadyReset && !weeklyLimitReached(wkUtil) && (sesReset == null || sesReset > now) && Number.isFinite(sesUtil)) {
       if (sesUtil >= POLICY.sessionLimitReached) {
         return { kind: 'card', card: fiveHourCards[0], resetType: 'FIVE_HOUR', reason: 'session at limit' };
       }
       // A last resort needs the window's own refill time: unknown means keep the card.
-      if (Number.isFinite(sesReset) && planExpiringReset({ expiresAt: fiveHourCards[0].expiresAt,
+      if (q.weeklyAbsent === true && q.providerWk == null && Number.isFinite(sesReset)
+        && sesReset > fiveHourCards[0].expiresAt && planExpiringReset({ expiresAt: fiveHourCards[0].expiresAt,
         util: sesUtil, refillAt: sesReset, now }) === EXPIRING_RESET.LAST_RESORT) {
         return { kind: 'card', card: fiveHourCards[0], resetType: 'FIVE_HOUR', reason: LAST_RESORT_REASON };
       }
