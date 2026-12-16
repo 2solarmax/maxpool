@@ -74,13 +74,15 @@ test('a past end survives expiry but never overrides a current plan', t => {
     assert.equal(row.nextRenewal, null);
   }
   const current = { next_renew: '2999-04-23', price: 17 };
+  const mixed = subscriptionTermsFor(source(fileFor([expired, current])), account);
+  assert.deepEqual(mixed.map(row => row.nextRenewal), [null, '2999-04-23']);
   const files = [fileFor([expired]), fileFor([current])];
   const unknown = fileFor([{ auto_renew: true }]);
   for (const pair of [[files[0], unknown], [unknown, files[0]]]) {
     const ui = { subscriptionRegistries: pair.map(file => ({ file })) };
     assert.deepEqual(subscriptionTermsFor({ ui }, account), []);
   }
-  for (const sources of [files, [fileFor([expired, current])]]) {
+  for (const sources of [files, [fileFor([sub]), files[1]], [fileFor([{ ...sub, status: 'VALID' }]), files[1]]]) {
     const ui = { subscriptionRegistries: sources.map(file => ({ file })) };
     assert.deepEqual(subscriptionTermsFor({ ui }, account).map(row => row.nextRenewal), ['2999-04-23']);
   }

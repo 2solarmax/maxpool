@@ -56,7 +56,7 @@ function terms(sub) {
   const endsOn = stopped ? endDate(sub.paid_through ?? sub.next_renew) : null;
   if (status !== 'VALID') {
     if (status !== 'EXPIRED' || !endsOn || endsOn >= new Date().toISOString().slice(0, 10)) return null;
-    return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn, expired: true };
+    return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn };
   }
   return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
 }
@@ -67,10 +67,10 @@ function hasDetails(row) {
   return row.price !== null || row.cadence || row.nextRenewal || row.endsOn;
 }
 
-// Only use past, explicitly stopped records when there is no current plan.
-function currentOrPast(rows) {
-  const active = rows.filter(row => !row.expired);
-  return active.length ? active : rows;
+// A stale status can outlive the paid day. Decide at read time, not when
+// caching a provider response. Keep mixed sources intact for analytics.
+function currentRows(rows, today) {
+  return rows.filter(row => !row.endsOn || row.endsOn >= today);
 }
 
 function readRegistry(file) {
@@ -141,6 +141,7 @@ export function subscriptionTermsFor(config, account) {
   const provider = vendor(account.provider || (account.type === 'oauth' ? 'anthropic' : null));
   const name = account.remote ? account.remote.remoteName : account.name;
   if (!provider || !name) return [];
+  const today = new Date().toISOString().slice(0, 10);
   let past = [];
   let unknownCurrent = false;
   const sources = config?.ui?.subscriptionRegistries;
@@ -150,11 +151,11 @@ export function subscriptionTermsFor(config, account) {
       if ((source?.pool ?? null) !== pool || typeof source?.file !== 'string' || !isAbsolute(source.file)) continue;
       const rows = registry(source.file).get(key);
       if (!rows?.length) continue;
-      const selected = currentOrPast(rows);
-      if (selected[0].expired) {
-        if (!past.length) past = selected;
+      const current = currentRows(rows, today);
+      if (!current.length) {
+        if (!past.length) past = rows;
       } else {
-        if (selected.some(hasDetails)) return selected;
+        if (rows.some(hasDetails)) return rows;
         unknownCurrent = true;
       }
     }
@@ -163,9 +164,9 @@ export function subscriptionTermsFor(config, account) {
   if (account.remote) return past;
   const live = observed.get(account);
   if (live && live.fingerprint === credentialFp(account.credential)) {
-    const selected = currentOrPast(live.rows);
-    if (selected.length && !selected[0].expired) return selected.some(hasDetails) ? selected : [];
-    if (!unknownCurrent && !past.length) past = selected;
+    const current = currentRows(live.rows, today);
+    if (current.length) return live.rows.some(hasDetails) ? live.rows : [];
+    if (!unknownCurrent && !past.length) past = live.rows;
   }
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
