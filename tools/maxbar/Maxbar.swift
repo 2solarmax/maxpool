@@ -145,8 +145,9 @@ func wifiPath() -> WiFiPath? {
     var path = WiFiPath.parse(summary: summary, route: route)
     if path.associated {
         path.channel = CWWiFiClient.shared().interface()?.wlanChannel()?.channelNumber
-        let (_, services) = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 5)
-        path.vpnServiceActive = WiFiPath.activeVPN(in: services)
+        let (status, services) = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 5)
+        guard let active = WiFiPath.activeVPN(in: services, status: status) else { return nil }
+        path.vpnServiceActive = active
     }
     return path
 }
@@ -750,9 +751,13 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             renderMenu()
             return
         }
-        automaticDial?.cancel()
+        let pending = automaticDial
+        pending?.cancel()
         manualJoining = true
         Task {
+            // An association already submitted to macOS cannot be recalled. Let it
+            // settle before issuing the manual request so the last choice wins.
+            _ = await pending?.value
             defer { manualJoining = false; statusItem.button?.title = ""; renderMenu() }
             // The phone often stops accepting joins when idle; a single networksetup
             // call fails the moment the user taps it. A join can succeed up to
@@ -1019,7 +1024,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         let outcome = await task.value
         automaticDial = nil
         guard !task.isCancelled else {
-            log("Automatic phone join cancelled by a newer selection")
+            if case .joined = outcome { log("Phone join was already submitted before cancellation") }
+            else { log("Automatic phone join cancelled by a newer selection") }
             outage = OutageGate()
             return
         }
@@ -1114,7 +1120,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
         // Just switched to a Wi-Fi network: it must show internet within ~45s.
         if let trial = trialWiFi {
-            if online && !path.associated {
+            if online && !onHotspot && !path.canVerifyTrial(wifiDevice: kWiFiDevice) {
                 log("Wi-Fi trial ended: online over another interface")
                 trialWiFi = nil
             } else if online && !onHotspot {
@@ -1216,6 +1222,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             wifiStatusItem.title = "Hotspot name not set — use Set hotspot name…"
         } else if online {
             wifiStatusItem.title = "Internet: connected"
+        } else if vpnOutageLogged {
+            wifiStatusItem.title = onHotspotNow ? "VPN active: staying on hotspot" : "VPN active: staying on Wi-Fi"
         } else if let trial = trialWiFi {
             wifiStatusItem.title = "Trying \(trial.ssid)…"
         } else if onHotspotNow {

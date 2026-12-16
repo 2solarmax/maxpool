@@ -180,7 +180,7 @@ do {
 do {
     let summary = "<dictionary> {\n  BSSID : <redacted>\n  InterfaceType : WiFi\n  Router : 192.0.2.1\n  SSID : <redacted>\n}"
     let p = WiFiPath.parse(summary: summary, route: "   route to: 1.1.1.1\n  gateway: 10.8.0.1\n  interface: utun6\n")
-    check(p == WiFiPath(associated: true, router: "192.0.2.1", route: "utun6"), "parses link, Wi-Fi router and VPN route")
+    check(p == WiFiPath(associated: true, router: "192.0.2.1", route: "utun6", nextHop: "10.8.0.1"), "parses link, Wi-Fi router and VPN route")
     check(p.viaTunnel && !p.isPhone, "VPN over home Wi-Fi is not the phone")
     let off = WiFiPath.parse(summary: "<dictionary> {\n  BSSID : <redacted>\n  InterfaceType : WiFi\n}", route: "")
     check(!off.associated && off.router == nil && off.route == nil, "BSSID alone is not associated")
@@ -219,11 +219,20 @@ do {
     check(tether.mayDial(on: tether, online: true, replacingPhone: true), "stable phone can be replaced")
     check(!tether.mayDial(on: vpn, online: true, replacingPhone: true), "phone replacement also checks the route after wake")
     var split = wifi
-    split.vpnServiceActive = WiFiPath.activeVPN(in: "* (Connected) id VPN (example)")
+    split.vpnServiceActive = WiFiPath.activeVPN(in: "* (Connected) id VPN (example)") == true
     check(split.protectedByTunnel && !split.viaTunnel, "connected split VPN protects physical Wi-Fi")
-    check(!WiFiPath.activeVPN(in: "* (Disconnected) id VPN (example)"), "an idle VPN profile does not block handoff")
-    check(WiFiPath.activeVPN(in: "* (Connecting) id VPN (example)"), "protect tunnel setup")
+    check(WiFiPath.activeVPN(in: "* (Disconnected) id VPN (example)") == false, "an idle VPN profile does not block handoff")
+    check(WiFiPath.activeVPN(in: "* (Connecting) id VPN (example)") == true, "protect tunnel setup")
     check(!wifi.mayDial(on: split, online: false), "cancel pending dial when a split VPN starts")
+    check(WiFiPath.activeVPN(in: "", status: 1) == nil, "failed VPN read is not an inactive VPN")
+    check(WiFiPath.activeVPN(in: "partial", status: 9) == nil, "discard partial VPN status on timeout")
+    check(WiFiPath.activeVPN(in: "") == nil, "empty service output is unknown")
+    var alternate = wifi
+    alternate.nextHop = "192.0.2.9"
+    check(!wifi.mayDial(on: alternate, online: false), "changed route on the same interface cancels a dial")
+    let ethernet = WiFiPath(associated: true, router: wifi.router, route: "en4")
+    check(!ethernet.canVerifyTrial(wifiDevice: "en0"), "Ethernet cannot certify an associated Wi-Fi trial")
+    check(wifi.canVerifyTrial(wifiDevice: "en0"), "ordinary Wi-Fi can verify its trial")
     let lostVPN = WiFiPath(associated: false, router: nil, route: "utun1")
     for _ in 0..<2 { g.observe(before: lostVPN, after: lostVPN, online: false) }
     check(g.due, "stale tunnel does not mask a lost physical link")

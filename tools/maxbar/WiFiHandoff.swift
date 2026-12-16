@@ -10,12 +10,14 @@ struct WiFiPath: Equatable, Sendable {
     let router: String?   // the Wi-Fi interface's own router, not the VPN's
     let route: String?    // interface the internet route uses (en0, utun6, …)
 
+    var nextHop: String? = nil
     var channel: Int? = nil
     var vpnServiceActive = false
 
     // An enabled split-tunnel service need not own the route to a given IP.
-    static func activeVPN(in listing: String) -> Bool {
-        listing.split(separator: "\n").contains { row in
+    static func activeVPN(in listing: String, status: Int32 = 0) -> Bool? {
+        guard status == 0, !listing.isEmpty else { return nil }
+        return listing.split(separator: "\n").contains { row in
             let line = row.trimmingCharacters(in: .whitespaces)
             return ["* (Connected)", "* (Connecting)", "* (Disconnecting)"].contains { line.hasPrefix($0) }
         }
@@ -28,6 +30,10 @@ struct WiFiPath: Equatable, Sendable {
     var viaTunnel: Bool {
         guard let route else { return false }
         return ["utun", "ipsec", "ppp", "tun", "tap"].contains { route.hasPrefix($0) }
+    }
+
+    func canVerifyTrial(wifiDevice: String) -> Bool {
+        associated && route == wifiDevice && !isPhone
     }
 
     var protectedByTunnel: Bool { associated && (viaTunnel || vpnServiceActive) }
@@ -51,7 +57,7 @@ struct WiFiPath: Equatable, Sendable {
         }
         return WiFiPath(associated: field(summary, "SSID") != nil,
                         router: field(summary, "Router"),
-                        route: field(route, "interface"))
+                        route: field(route, "interface"), nextHop: field(route, "gateway"))
     }
 }
 
