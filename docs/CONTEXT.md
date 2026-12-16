@@ -188,6 +188,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-16 · #13 — Separate Wi-Fi loss from tunnel failures
+
+A VPN can change the internet route without disconnecting Wi-Fi. Count failed probes only on a stable path, identify tethering from the physical router, and recheck before automatic joins. Match saved names against the full scan first: directed scans can return nothing even for a visible saved network. Keep preferences and network names local.
+
 ### 2026-12-12 · #12 — Keep Maxbar running after the notification permission reply
 
 The arm64 build from #38 crashed twice on macOS 27.2.1 when the notification callback ran on a background queue. Swift checked the main actor inherited from the controller initializer. Mark the logging closure `@Sendable` so it can run on the system queue. Verify launch with notifications denied as well as the build and routing checks.
