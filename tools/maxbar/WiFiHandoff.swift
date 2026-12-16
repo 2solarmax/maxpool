@@ -11,6 +11,15 @@ struct WiFiPath: Equatable, Sendable {
     let route: String?    // interface the internet route uses (en0, utun6, …)
 
     var channel: Int? = nil
+    var vpnServiceActive = false
+
+    // An enabled split-tunnel service need not own the route to a given IP.
+    static func activeVPN(in listing: String) -> Bool {
+        listing.split(separator: "\n").contains { row in
+            let line = row.trimmingCharacters(in: .whitespaces)
+            return ["* (Connected)", "* (Connecting)", "* (Disconnecting)"].contains { line.hasPrefix($0) }
+        }
+    }
 
     /// Recognize the usual iOS tethering subnet. Read from the Wi-Fi router, so a VPN
     /// running over the phone still counts as being on the phone.
@@ -21,10 +30,10 @@ struct WiFiPath: Equatable, Sendable {
         return ["utun", "ipsec", "ppp", "tun", "tap"].contains { route.hasPrefix($0) }
     }
 
-    var protectedByTunnel: Bool { associated && viaTunnel }
+    var protectedByTunnel: Bool { associated && (viaTunnel || vpnServiceActive) }
 
-    func stillOffline(on latest: WiFiPath?, online: Bool) -> Bool {
-        !online && !protectedByTunnel && self == latest
+    func mayDial(on latest: WiFiPath?, online: Bool, replacingPhone: Bool = false) -> Bool {
+        (!online || (replacingPhone && isPhone)) && !protectedByTunnel && self == latest
     }
 
     /// `summary`: `ipconfig getsummary <wifi>`. `route`: `route -n get <address>`.

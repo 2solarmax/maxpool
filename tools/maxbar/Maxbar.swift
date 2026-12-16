@@ -142,9 +142,11 @@ func wifiPath() -> WiFiPath? {
     }
     // 1.1.1.1, not "default": a VPN often adds 0/1 + 128/1 and leaves the default alone.
     let (_, route) = run("/sbin/route", ["-n", "get", "1.1.1.1"], timeout: 5)
-    let path = WiFiPath.parse(summary: summary, route: route)
-    if path.associated, let ch = CWWiFiClient.shared().interface()?.wlanChannel() {
-        return WiFiPath(associated: true, router: path.router, route: path.route, channel: ch.channelNumber)
+    var path = WiFiPath.parse(summary: summary, route: route)
+    if path.associated {
+        path.channel = CWWiFiClient.shared().interface()?.wlanChannel()?.channelNumber
+        let (_, services) = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 5)
+        path.vpnServiceActive = WiFiPath.activeVPN(in: services)
     }
     return path
 }
@@ -213,17 +215,15 @@ func surveyKnownWiFi(onPhone: Bool) -> WiFiSurvey {
         }
     }
     for hit in scan ?? [] { if let name = hit.ssid, !name.isEmpty { note(name, hit) } }
-    // Keep directed lookups for hidden names and scans without saved matches,
-    // best first and time-boxed: with the screen locked macOS scans far slower.
+    // A visible match may itself be excluded, cooling down or our current link.
+    // Look up the other saved names too; never discard a full-scan hit on timeout.
     var looked = 0, errors = 0, cutShort = false
-    if hidden > 0 || heard.isDisjoint(with: saved) {
-        let deadline = Date() + kSurveyBudgetSeconds
-        for name in saved where !heard.contains(name) {
-            if Date() > deadline { cutShort = true; break }
-            looked += 1
-            guard let hits = try? iface.scanForNetworks(withName: name) else { errors += 1; continue }
-            for hit in hits where hit.ssid == nil || hit.ssid == name { note(name, hit) }
-        }
+    let deadline = ProcessInfo.processInfo.systemUptime + kSurveyBudgetSeconds
+    for name in saved where !heard.contains(name) {
+        if ProcessInfo.processInfo.systemUptime > deadline { cutShort = true; break }
+        looked += 1
+        guard let hits = try? iface.scanForNetworks(withName: name) else { errors += 1; continue }
+        for hit in hits where hit.ssid == nil || hit.ssid == name { note(name, hit) }
     }
     let inRange = rememberedMatches(saved: saved, seen: heard)
     // Two remembered networks on our channel: the one whose signal matches ours is us.
@@ -452,8 +452,10 @@ enum DialResult: Sendable {
     case failed(String)
 }
 
-func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil) -> DialResult {
+func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil,
+                 replacingPhone: Bool = false) -> DialResult {
     let (_, power) = run("/usr/sbin/networksetup", ["-getairportpower", kWiFiDevice])
+    guard !Task.isCancelled else { return .cancelled }
     if power.contains("Off") {
         guard restoreRadio else { return .radioOff }
         _ = run("/usr/sbin/networksetup", ["-setairportpower", kWiFiDevice, "on"])
@@ -475,8 +477,9 @@ func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil) 
     for attempt in 1...3 {
         // Waking a phone can take seconds. Never spend the old outage on a new path.
         if let outagePath {
-            let online = internetReachable()
-            guard outagePath.stillOffline(on: wifiPath(), online: online) else { return .cancelled }
+            let online = replacingPhone || internetReachable()
+            guard outagePath.mayDial(on: wifiPath(), online: online, replacingPhone: replacingPhone),
+                  !Task.isCancelled else { return .cancelled }
         }
         let (code, text) = run("/usr/sbin/networksetup", args, timeout: 40)
         out = text.isEmpty && code != 0 ? "join timed out (exit \(code))" : text
@@ -698,6 +701,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         // behind whatever window is active.
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        automaticDial?.cancel()
         hotspot = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         // The hotspot is dialed by its own path and cannot be excluded: drop a stale entry.
         var droppedExclusion = false
@@ -729,10 +733,12 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleAutoJoin() {
         autoJoin.toggle()
+        if !autoJoin { automaticDial?.cancel() }
         log("Auto-join \(autoJoin ? "enabled" : "disabled")")
         renderMenu()
     }
 
+    private var automaticDial: Task<DialResult, Never>?
     private var manualJoining = false
     private var manualAttempt = 0
 
@@ -744,6 +750,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             renderMenu()
             return
         }
+        automaticDial?.cancel()
         manualJoining = true
         Task {
             defer { manualJoining = false; statusItem.button?.title = ""; renderMenu() }
@@ -1005,7 +1012,18 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             return
         }
         let restoreRadio = awake
-        switch await offMain({ dialHotspot(ssid: ssid, restoreRadio: restoreRadio, outagePath: onlyIfOffline ? path : nil) }) {
+        let task = Task.detached(priority: .utility) {
+            dialHotspot(ssid: ssid, restoreRadio: restoreRadio, outagePath: path, replacingPhone: !onlyIfOffline)
+        }
+        automaticDial = task
+        let outcome = await task.value
+        automaticDial = nil
+        guard !task.isCancelled else {
+            log("Automatic phone join cancelled by a newer selection")
+            outage = OutageGate()
+            return
+        }
+        switch outcome {
         case .cancelled:
             log("Automatic phone join cancelled after wake: path or connectivity changed")
             outage = OutageGate()
@@ -1026,7 +1044,9 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             lastError = why
             // Every 8 failed tries, cycle the radio: airportd's scan can go stale
             // exactly when an idle iPhone hotspot half-wakes.
-            if joinAttempts % 8 == 0, await offMain({ wifiRadioOn() && wifiPath() == path && !internetReachable() && wifiPath() == path }), autoJoin, !manualJoining {
+            if joinAttempts % 8 == 0, await offMain({
+                wifiRadioOn() && wifiPath() == path && !internetReachable() && wifiPath() == path
+            }), autoJoin, !manualJoining {
                 log("Still unreachable after \(joinAttempts) tries — cycling Wi-Fi radio for a fresh scan")
                 await offMain {
                     setWifiRadio(false)
@@ -1070,7 +1090,12 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         }
         let onHotspot = path.isPhone
         onHotspotNow = onHotspot
-        if path.protectedByTunnel && (!online || (trialWiFi != nil && onHotspot)) {
+        if path.protectedByTunnel && online && onHotspot && trialWiFi != nil {
+            // Do not redial through a live VPN or let a bounced trial block later scans.
+            if let trial = trialWiFi { bench(trial.ssid, now: Date(), why: "led to a phone hotspot") }
+            trialWiFi = nil
+        }
+        if path.protectedByTunnel && !online {
             if !vpnOutageLogged { log("Wi-Fi connected through tunnel; holding automatic failover") }
             vpnOutageLogged = true
             returningToPhone = false
@@ -1089,7 +1114,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
         // Just switched to a Wi-Fi network: it must show internet within ~45s.
         if let trial = trialWiFi {
-            if online && !onHotspot && path.associated {
+            if online && !path.associated {
+                log("Wi-Fi trial ended: online over another interface")
+                trialWiFi = nil
+            } else if online && !onHotspot {
                 log("\(trial.ssid): internet OK")
                 wifiFailures[trial.ssid] = nil
                 trialWiFi = nil
