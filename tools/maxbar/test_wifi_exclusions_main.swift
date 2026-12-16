@@ -230,9 +230,11 @@ do {
     var alternate = wifi
     alternate.nextHop = "192.0.2.9"
     check(!wifi.mayDial(on: alternate, online: false), "changed route on the same interface cancels a dial")
-    let ethernet = WiFiPath(associated: true, router: wifi.router, route: "en4")
-    check(!ethernet.canVerifyTrial(wifiDevice: "en0"), "Ethernet cannot certify an associated Wi-Fi trial")
-    check(wifi.canVerifyTrial(wifiDevice: "en0"), "ordinary Wi-Fi can verify its trial")
+    var trial = wifi
+    trial.wifiAddress = "192.0.2.42"
+    check(!trial.canVerifyTrial(source: "198.51.100.1"), "an Ethernet probe cannot certify Wi-Fi even with a Wi-Fi default")
+    check(!trial.canVerifyTrial(source: nil), "unknown source does not certify Wi-Fi")
+    check(trial.canVerifyTrial(source: "192.0.2.42"), "probe from Wi-Fi can verify its trial")
     let lostVPN = WiFiPath(associated: false, router: nil, route: "utun1")
     for _ in 0..<2 { g.observe(before: lostVPN, after: lostVPN, online: false) }
     check(g.due, "stale tunnel does not mask a lost physical link")

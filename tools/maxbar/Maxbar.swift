@@ -119,16 +119,20 @@ func simulatedOutageActive() -> Bool {
 /// sleep at screen lock), which used to make the app dial the phone over healthy
 /// Wi-Fi. Both are page fetches, not DNS lookups: a hotel login page answers DNS
 /// but serves its own page, and must still read as offline.
-func internetReachable() -> Bool {
-    if simulatedOutageActive() { return false }
+func internetProbe() -> (online: Bool, localAddress: String?) {
+    if simulatedOutageActive() { return (false, nil) }
+    // Record the successful socket's source address, never force a route outside a VPN.
     let (code, out) = run("/usr/bin/curl",
-                          ["-s", "-m", "5", "http://captive.apple.com/hotspot-detect.html"], timeout: 8)
-    if code == 0 && out.contains("Success") { return true }
+                          ["-s", "-m", "5", "-w", "\n%{local_ip}", "http://captive.apple.com/hotspot-detect.html"], timeout: 8)
+    if code == 0 && out.contains("Success") { return (true, out.components(separatedBy: "\n").last) }
     let (gCode, gOut) = run("/usr/bin/curl",
-                            ["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}",
+                            ["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}\n%{local_ip}",
                              "http://connectivitycheck.gstatic.com/generate_204"], timeout: 8)
-    return gCode == 0 && gOut == "204"
+    let fields = gOut.components(separatedBy: "\n")
+    return (gCode == 0 && fields.first == "204", fields.last)
 }
+
+func internetReachable() -> Bool { internetProbe().online }
 
 /// The Wi-Fi link and the internet route, read without sending any traffic.
 /// nil when the Wi-Fi interface cannot be read.
@@ -145,6 +149,9 @@ func wifiPath() -> WiFiPath? {
     var path = WiFiPath.parse(summary: summary, route: route)
     if path.associated {
         path.channel = CWWiFiClient.shared().interface()?.wlanChannel()?.channelNumber
+        let (addressStatus, address) = run("/usr/sbin/ipconfig", ["getifaddr", kWiFiDevice], timeout: 5)
+        if addressStatus == 0 { path.wifiAddress = address }
+        if path.viaTunnel { return path }
         let (status, services) = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 5)
         guard let active = WiFiPath.activeVPN(in: services, status: status) else { return nil }
         path.vpnServiceActive = active
@@ -734,11 +741,12 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleAutoJoin() {
         autoJoin.toggle()
-        if !autoJoin { automaticDial?.cancel() }
+        if !autoJoin { automaticDial?.cancel(); automaticWiFi?.cancel() }
         log("Auto-join \(autoJoin ? "enabled" : "disabled")")
         renderMenu()
     }
 
+    private var automaticWiFi: Task<String?, Never>?
     private var automaticDial: Task<DialResult, Never>?
     private var manualJoining = false
     private var manualAttempt = 0
@@ -751,12 +759,15 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             renderMenu()
             return
         }
+        let pendingWiFi = automaticWiFi
+        pendingWiFi?.cancel()
         let pending = automaticDial
         pending?.cancel()
         manualJoining = true
         Task {
             // An association already submitted to macOS cannot be recalled. Let it
             // settle before issuing the manual request so the last choice wins.
+            _ = await pendingWiFi?.value
             _ = await pending?.value
             defer { manualJoining = false; statusItem.button?.title = ""; renderMenu() }
             // The phone often stops accepting joins when idle; a single networksetup
@@ -984,7 +995,19 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             }
             // The list can change during the ~25s search: look again right before joining.
             if WiFiExclusionStore().contains(ssid) { continue }
-            if let err = await offMain({ joinWiFi(ssid) }) {
+            let join = Task.detached(priority: .utility) { () -> String? in
+                guard !Task.isCancelled else { return nil }
+                return joinWiFi(ssid)
+            }
+            automaticWiFi = join
+            let result = await join.value
+            automaticWiFi = nil
+            guard !join.isCancelled, !manualJoining, autoJoin else {
+                log("Automatic Wi-Fi join superseded by a newer selection")
+                outage = OutageGate()
+                return false
+            }
+            if let err = result {
                 log("Known Wi-Fi \(ssid) in range (\(reason)) but join failed: \(err.prefix(120))")
                 bench(ssid, now: Date(), why: "didn't join")
                 // A failed join can knock the Mac off the phone: make sure it gets back.
@@ -1074,9 +1097,9 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         // The path is read on both sides of the internet check: a check that spans a
         // VPN connecting or dropping says nothing about the path we end up on.
         let before = await offMain { wifiPath() }
-        let (nowAwake, nowOnline) = await offMain { (sleepDisabled(), internetReachable()) }
+        let (nowAwake, probe) = await offMain { (sleepDisabled(), internetProbe()) }
         awake = nowAwake ?? awake
-        online = nowOnline
+        online = probe.online
 
         if prevAwake != awake { log("pmset state changed: \(awake ? "awake (sleepoff)" : "normal (sleepon)")") }
         if prevOnline != online { log(online ? "Internet back" : "Internet lost") }
@@ -1120,8 +1143,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
         // Just switched to a Wi-Fi network: it must show internet within ~45s.
         if let trial = trialWiFi {
-            if online && !onHotspot && !path.canVerifyTrial(wifiDevice: kWiFiDevice) {
-                log("Wi-Fi trial ended: online over another interface")
+            if online && !onHotspot && !path.canVerifyTrial(source: probe.localAddress) {
+                log("Wi-Fi trial ended: online, probe not verified on Wi-Fi")
                 trialWiFi = nil
             } else if online && !onHotspot {
                 log("\(trial.ssid): internet OK")
