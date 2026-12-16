@@ -734,7 +734,7 @@ export class Prober {
     const failing = Boolean(cards.error);
     if (failing && !account._cardListFailing) {
       account._cardListFailing = true;
-      this.log(`[reset-card] ${account.name}: listing FAILED — keeping last known cards, marked stale`);
+      this.log(`[reset-card] ${account.name}: listing FAILED (${cards.error}) — keeping last known cards, marked stale`);
     } else if (!failing && account._cardListFailing) {
       account._cardListFailing = false;
       this.log(`[reset-card] ${account.name}: listing recovered`);
