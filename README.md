@@ -358,8 +358,10 @@ Codex credits and GLM cards), through one shared planner:
   too, without waiting for the next quota check.
 - **GLM 5-hour cards** are spent only when the 5-hour window is at 100 percent and
   the week is not. A full week is not something a 5-hour card can clear, so the
-  card waits for the weekly refill or a weekly card. A 5-hour card is never spent
-  early because it is about to expire.
+  card waits for the weekly refill or a weekly card. In its last 30 minutes a
+  5-hour card is spent if at least 30 percent of the 5-hour window is used and
+  the window does not refill before the card expires. A 5-hour refusal from
+  z.ai checks the account at once instead of waiting for the next quota check.
 - **What happened to each reset** shows on the accounts screen, on a `Resets` line
   under the accounts (and on the web screen): spent at 100 percent, spent as last
   resort with the share of the week used, or expired unused. The share is rounded

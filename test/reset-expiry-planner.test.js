@@ -101,11 +101,12 @@ test('at 100% the free-refill hold still keeps a reset, unless the reset would e
   assert.equal(decideZai(full, { weekly: [{ recordId: 1, expiresAt: now + 5 * DAY }], fiveHour: [] }, now, { peersWithRoom: () => 1 })?.reason, 'weekly at wall', 'one spare account is not enough');
 });
 
-test('a five-hour card is spent only at a full five-hour window, never in place of a weekly reset, never as a last resort', () => {
+test('a five-hour card is spent at a full five-hour window or as a last resort, never in place of a weekly reset', () => {
   const now = 1_800_000_000_000;
   const cards = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: now + 10 * M }] };
   const acct = (wk, ses) => ({ name: 'g', enabled: true, quota: { providerWk: wk, providerSes: ses, providerWkReset: now + 3 * DAY, providerSesReset: now + 2 * H } });
-  assert.equal(decideZai(acct(0.5, 0.9), cards, now), null, 'dying, but the session is not full');
+  assert.equal(decideZai(acct(0.5, 0.9), cards, now)?.reason, LAST_RESORT_REASON, 'last 10 minutes of the card: spent');
+  assert.equal(decideZai(acct(0.5, 0.2), cards, now), null, 'under 30% of the window: kept');
   assert.equal(decideZai(acct(1, 1), cards, now), null, 'a full week: the five-hour card would lift nothing');
   assert.equal(decideZai(acct(0.5, 1), cards, now)?.resetType, 'FIVE_HOUR');
 });

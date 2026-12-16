@@ -25,12 +25,14 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
     }
     if (path.endsWith('/usage/quota/limit')) {
       state.reads++;
+      if (state.beforeRead) await state.beforeRead();
       const limits = [{ type: 'TOKENS_LIMIT', unit: 3, percentage: state.used, nextResetTime: state.reset ?? reset }];
       if (weekly != null) limits.push({ type: 'CREDIT_LIMIT', unit: 6, percentage: weekly, nextResetTime: reset + 86400_000 });
       return json({ code: 200, data: { limits } });
     }
     if (path.endsWith('/customer-package-reset/list')) {
       state.lists++;
+      if (state.beforeList) await state.beforeList();
       const fiveHourResets = Array.from({ length: state.cards }, (_, i) => ({ recordId: i + 1, grantType: 'DIRECT',
         expireTime: expiresIn ? new Date(Date.now() + expiresIn + 8 * 3600_000).toISOString().slice(0, 19) : `2099-12-2${5 - i} 12:00:00`, available: true }));
       fiveHourResets.push({ recordId: 7, grantType: 'DIRECT', expireTime: '2020-01-01 11:30:00', available: false });
@@ -40,8 +42,10 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
       const post = JSON.parse(init.body);
       state.posts.push(post);
       state.cards--;
-      state.used = 0;
-      state.reset = reset + 3 * 3600_000;
+      if (!state.lag) {
+        state.used = 0;
+        state.reset = reset + 3 * 3600_000;
+      }
       return json({ code: 200, success: true, data: post.recordId });
     }
     state.unexpected.push(path);
@@ -49,7 +53,8 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
   };
   a._subsCheckedAt = Date.now();
   a._outsideCheckedAt = Date.now();
-  const prober = new Prober(am, { log() {} });
+  const logs = [];
+  const prober = new Prober(am, { log: line => logs.push(line) });
   const pending = [];
   am.providerReactiveReset = (account, now, window) => {
     const work = window === '5h' ? prober.checkFiveHourNow(account, now) : prober.redeemWeeklyCardNow(account, now);
@@ -72,7 +77,7 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
     await Promise.all(pending);
     return res.status;
   }
-  return { a, state, prober, send };
+  return { a, state, prober, send, am, logs, reset };
 }
 
 test('GLM: five-hour refusal checks the actual window immediately, redeems once and restores service', async t => {
@@ -122,3 +127,39 @@ test('GLM: recover the value of a nearly full five-hour window in the final 25 m
   assert.equal(a.resetOutcomes['5h'].util, 0.99);
   assert.equal(a.resetOutcomes['5h'].kind, 'spent as last resort');
 });
+
+
+test('GLM: lagging usage cannot spend a second card for the same five-hour window', async t => {
+  const { a, state, prober } = await rig(t, { cards: 2 });
+  state.lag = true;
+  await prober.probeProvider(a);
+  assert.equal(state.posts.length, 1);
+  assert.equal(a.quota.providerSes, 1);
+  assert.equal(a.resetCards.fiveHour.length, 1);
+  await prober.probeProvider(a);
+  assert.equal(state.posts.length, 1);
+});
+
+test('GLM: short of a full session with an ordinary card, the cached high reading is not authority', async t => {
+  const { a, state, prober, reset } = await rig(t, { used: 40 });
+  Object.assign(a.quota, { providerSes: 1, providerSesReset: reset, weeklyAbsent: true });
+  await prober.probeProvider(a);
+  assert.equal(a.quota.providerSes, 0.4);
+  assert.equal(state.posts.length, 0);
+});
+
+for (const [label, change] of [
+  ['disabled', a => { a.enabled = false; }],
+  ['owned elsewhere', a => { a.poolBenchedBy = 'other'; }],
+  ['outside use', a => { a.outsideUsage = { outside: true }; }],
+  ['changed credential', a => { a.credential = 'replacement'; }],
+  ['writer replaced', (_a, am) => { am.setWriterLease(false); }],
+]) {
+  test(`GLM: no redemption if ${label} during listing`, async t => {
+    const { state, a, am, prober } = await rig(t);
+    state.beforeList = () => change(a, am);
+    await prober.probeProvider(a);
+    assert.equal(state.lists, 1);
+    assert.equal(state.posts.length, 0);
+  });
+}

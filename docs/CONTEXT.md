@@ -16,6 +16,26 @@
 
 ---
 
+## 2026-12-16 — a GLM five-hour card is spent when z.ai refuses the account, and before it expires
+
+Context: a subscription with no weekly window reached its five-hour limit ten times
+in a week and no card was spent. A z.ai 1308 refusal started no reset check, so the
+account waited for the next quota check; and the last-resort rule covered weekly
+resets only, so a card with 25 minutes left on a 99% window was spent by hand.
+
+Decision: a 1308 refusal with a future reset time now starts a fresh quota check at
+once, off the request path. The check spends a five-hour card only when the fresh
+reading shows that same window full, never a weekly card. The shared last-resort rule
+now also covers five-hour cards: inside the last 30 minutes, with at least 30 percent
+of the five-hour window used, when the window does not refill before the card expires.
+
+Consequences: the refused request still fails over as before; the account serves
+again once the card is spent. Checks for one account run one at a time, a window a
+card already reset is not paid for twice while the quota reading lags, and a full
+window with no card is logged once instead of silently.
+
+---
+
 ## 2026-12-12 — secret scan knows z.ai and Kimi keys, and runs before commit and push
 
 Context: a real z.ai key sat in a public test fixture from 2026-08-10 (7b40cde) to
