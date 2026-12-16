@@ -55,6 +55,37 @@ test('a plan with auto-renew off keeps its last paid day as endsOn, never as a r
   assert.deepEqual(subscriptionTermsFor(renewing, account), [{ price: 20, currency: null, cadence: 'quarterly', nextRenewal: '2027-03-01' }]);
 });
 
+test('a stopped plan with an invalid date or time never implies no charge', t => {
+  for (const invalid of ['2999-04-23T99:99invalid', '2999-04-23 23:70:00', '2999-02-31']) {
+    for (const input of [{ paid_through: invalid, next_renew: '2999-05-04' }, { next_renew: invalid }]) {
+      const file = snapshot(t, [{ vendor: 'glm', account: 'example', subscriptions: [{ auto_renew: false, ...input }] }]);
+      assert.deepEqual(subscriptionTermsFor(source(file), account), []);
+    }
+  }
+});
+
+test('a past end survives expiry but never overrides a current plan', t => {
+  const sub = { auto_renew: false, next_renew: '2020-03-04T22:17:09.123Z' };
+  const fileFor = subscriptions => snapshot(t, [{ vendor: 'glm', account: 'example', subscriptions }]);
+  const expired = { ...sub, status: 'EXPIRED' };
+  for (const status of ['VALID', 'EXPIRED']) {
+    const [row] = subscriptionTermsFor(source(fileFor([{ ...sub, status }])), account);
+    assert.equal(row.endsOn, '2020-03-04');
+    assert.equal(row.nextRenewal, null);
+  }
+  const current = { next_renew: '2999-04-23', price: 17 };
+  const files = [fileFor([expired]), fileFor([current])];
+  const unknown = fileFor([{ auto_renew: true }]);
+  for (const pair of [[files[0], unknown], [unknown, files[0]]]) {
+    const ui = { subscriptionRegistries: pair.map(file => ({ file })) };
+    assert.deepEqual(subscriptionTermsFor({ ui }, account), []);
+  }
+  for (const sources of [files, [fileFor([expired, current])]]) {
+    const ui = { subscriptionRegistries: sources.map(file => ({ file })) };
+    assert.deepEqual(subscriptionTermsFor({ ui }, account).map(row => row.nextRenewal), ['2999-04-23']);
+  }
+});
+
 test('a source with no displayable terms does not mask another source', t => {
   const fileFor = subscriptions => snapshot(t, [{ vendor: 'glm', account: 'example', subscriptions }]);
   const first = fileFor([{ auto_renew: true }]);
@@ -128,7 +159,7 @@ test('existing z.ai probe supplies private terms without changing legacy price o
 test('the live list distinguishes auto-renew on, off and unknown', async () => {
   for (const [flag, expected] of [[1, true], ['1', true], [true, true], [0, false], ['0', false], [false, false],
     [undefined, null], [null, null], ['', null], ['unknown', null]]) {
-    const row = { status: 'VALID', actualPrice: 12, nextRenewTime: '2999-02-01' };
+    const row = { status: 'VALID', actualPrice: 12, renewPrice: 19, nextRenewTime: '2999-02-01' };
     if (flag !== undefined) row.autoRenew = flag;
     const { subscriptions } = await listSubscriptions('fixture', { fetchImpl: async () => ({
       ok: true, json: async () => ({ data: [row] }),
@@ -137,6 +168,7 @@ test('the live list distinguishes auto-renew on, off and unknown', async () => {
     const local = { ...account };
     rememberZaiTerms(local, subscriptions);
     const [term] = subscriptionTermsFor({}, local);
+    assert.equal(term.price, expected === true ? 19 : 12);
     assert.equal(term.nextRenewal, expected ? '2999-02-01' : null);
     assert.equal(term.endsOn, expected === false ? '2999-02-01' : undefined);
   }

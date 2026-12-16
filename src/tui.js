@@ -4681,14 +4681,17 @@ export class TUI {
       }
       out.push('', bold(heading));
       if (!terms.length) out.push(dim(' No subscription terms configured.'));
-      for (const term of terms) {
+      for (const [index, term] of terms.entries()) {
+        const prefix = terms.length > 1 ? ` Plan ${index + 1} · ` : ' ';
         const amount = term.price != null ? [term.currency, term.price].filter(x => x != null).join(' ') : '';
-        if (amount || term.cadence) out.push(' ' + [amount, term.cadence].filter(Boolean).join(' · '));
-        if (term.nextRenewal) out.push(' Next renewal  ' + term.nextRenewal);
+        const details = [amount, term.cadence].filter(Boolean).join(' · ');
+        if (details) out.push(prefix + details);
+        const indent = details ? ' ' : prefix;
+        if (term.nextRenewal) out.push(indent + 'Next renewal  ' + term.nextRenewal);
         else if (term.endsOn) {
           const label = term.endsOn < new Date().toISOString().slice(0, 10) ? 'Ended' : 'Ends';
-          out.push(` ${label.padEnd(14)}${term.endsOn} · auto-renew off, no charge`);
-        }
+          out.push(`${indent}${label.padEnd(14)}${term.endsOn} · auto-renew off, no charge`);
+        } else if (!details) out.push(prefix + 'Billing details unknown');
       }
     }
     return out;
