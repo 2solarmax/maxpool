@@ -520,16 +520,24 @@ export class Prober {
       // Filter the inventory, not the measured weekly limit: it can still veto 5h.
       const act = decideZai(measured, reactive ? { ...cards, weekly: [] } : cards, now,
         { peersWithRoom: () => this.am.countPeersWithRoom?.(account, now) });
-      if (!act || (reactive && act.resetType !== 'FIVE_HOUR')) return false;
+      // A full window with a card that is not spent says why, once per window.
+      const held = reason => {
+        const key = `${reason}:${sesReset}`;
+        if (account._fullWindowHeld !== key) this.log(`[reset-card] row ${account.index}: five-hour limit reached; card kept (${reason})`);
+        account._fullWindowHeld = key;
+        return false;
+      };
+      const cardHeld = fullSession && sesReset > now && cards.fiveHour.some(c => zaiCardAvailable(c, now));
+      if (!act || (reactive && act.resetType !== 'FIVE_HOUR')) return cardHeld ? held('weekly limit or this window already reset') : false;
       const refillAt = act.resetType === 'FIVE_HOUR' ? sesReset : wkReset;
       if (act.resetType === 'FIVE_HOUR') {
-        if (!Number.isFinite(refillAt) || (usage.wk && !Number.isFinite(wk))) return false;
+        if (!Number.isFinite(refillAt) || (usage.wk && !Number.isFinite(wk))) return held('quota reading incomplete');
         // A reset spent by hand (or a weekly card) after this usage read makes the
         // reading stale. The listing records whole seconds; the read is in ms.
-        if (cards.lastResetAt >= sentAt - 1000) return false;
-        if (account.status === 'error' || account.cooldownUntil > now) return false;
+        if (cards.lastResetAt >= sentAt - 1000) return held('reset spent elsewhere since the quota read');
+        if (account.status === 'error' || account.cooldownUntil > now) return held('account in error or cooldown');
         // A bench for something other than this full window (a short throttle) stays.
-        if (account.rateLimitedUntil > now && !reactive && Math.abs(account.rateLimitedUntil - refillAt) > 5000) return false;
+        if (account.rateLimitedUntil > now && !reactive && Math.abs(account.rateLimitedUntil - refillAt) > 5000) return held('short throttle in force');
       }
       const resetField = act.resetType === 'FIVE_HOUR' ? 'providerSesReset' : 'providerWkReset';
       const canSend = () => this._canRedeemZai(account, credential) && account.quota?.[resetField] === refillAt

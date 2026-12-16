@@ -206,11 +206,13 @@ test('GLM: a manual reset reported during listing blocks a second spend on old u
 });
 
 test('GLM: an unrelated short throttle is not lifted by a scheduled session check', async t => {
-  const { a, state, prober, am } = await rig(t);
+  const { a, state, prober, am, logs } = await rig(t);
   am.markRateLimited(a.index, 60, { status: 429 });
   await prober.probeProvider(a);
   assert.equal(state.posts.length, 0);
   assert.equal(a.status, 'throttled');
+  await prober.probeProvider(a);
+  assert.equal(logs.filter(line => line.includes('card kept (short throttle in force)')).length, 1, 'reason logged once per window');
 });
 
 test('GLM: the no-card reason appears once, not on every full reading', async t => {
