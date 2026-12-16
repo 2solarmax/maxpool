@@ -5,6 +5,19 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.143] - 2026-12-16
+
+### Added
+
+- Show the last paid day and No charge for non-renewing plans
+
+### Fixed
+
+- Keep unknown charges distinct and use the next source when details are missing
+- Distinguish plans in analytics and validate end dates before showing no charge
+- Prefer current terms to past end dates across subscription sources
+- Skip incomplete billing sources when a current charge is available
+
 ## [1.24.142] - 2026-12-16
 
 ### Changed
