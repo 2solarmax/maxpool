@@ -31,11 +31,35 @@ const tracker = [{
   ],
 }];
 
+test('a plan with auto-renew off keeps its last paid day as endsOn, never as a renewal', t => {
+  const file = snapshot(t, [
+    { vendor: 'z.ai', account: 'named', subscriptions: [{ status: 'VALID', auto_renew: false, cycle: 'quarterly', price: 31.5, currency: 'USD', next_renew: '2999-04-23', paid_through: '2999-04-23' }] },
+    { vendor: 'z.ai', account: 'listed', subscriptions: [{ status: 'VALID', auto_renew: false, cycle: 'annually', price: 96.5, next_renew: '2999-07-23 00:00:00' }] },
+    { vendor: 'z.ai', account: 'none', subscriptions: [{ status: 'VALID', auto_renew: false, cycle: 'monthly', price: 100 }] },
+    { vendor: 'z.ai', account: 'odd', subscriptions: [{ status: 'VALID', auto_renew: false, cycle: 'monthly', price: 100, paid_through: '2999-02-31', next_renew: 'not a date' }] },
+    { vendor: 'z.ai', account: 'live', subscriptions: [{ status: 'VALID', auto_renew: false, cycle: 'monthly', price: 100, paid_through: '2999-05-04', next_renew: '2999-04-23' }] },
+  ]);
+  const config = source(file);
+  const term = name => subscriptionTermsFor(config, { ...account, name });
+  assert.deepEqual(term('named'), [{ price: 31.5, currency: 'USD', cadence: 'quarterly', nextRenewal: null, endsOn: '2999-04-23' }]);
+  assert.deepEqual(term('listed'), [{ price: 96.5, currency: null, cadence: 'annual', nextRenewal: null, endsOn: '2999-07-23' }],
+    'the z.ai list names the same day as next renew time');
+  assert.deepEqual(term('none'), [{ price: 100, currency: null, cadence: 'monthly', nextRenewal: null }],
+    'no day known: the term is unchanged and stays unknown');
+  assert.deepEqual(term('odd'), [{ price: 100, currency: null, cadence: 'monthly', nextRenewal: null }], 'an impossible day is not shown');
+  assert.deepEqual(term('live'), [{ price: 100, currency: null, cadence: 'monthly', nextRenewal: null, endsOn: '2999-05-04' }],
+    'an explicit paid_through wins over the listed next renew time');
+  // A renewing plan never gains endsOn, whatever else the row carries.
+  const renewing = source(snapshot(t, [{ vendor: 'z.ai', account: 'example', subscriptions: [
+    { status: 'VALID', auto_renew: true, cycle: 'quarterly', price: 20, next_renew: '2027-03-01', paid_through: '2027-03-01' }] }]));
+  assert.deepEqual(subscriptionTermsFor(renewing, account), [{ price: 20, currency: null, cadence: 'quarterly', nextRenewal: '2027-03-01' }]);
+});
+
 test('owner snapshot reads active per-charge terms and hides unrelated tracker fields', t => {
   const config = source(snapshot(t, tracker));
   assert.deepEqual(subscriptionTermsFor(config, account), [
     { price: 18, currency: null, cadence: 'quarterly', nextRenewal: '2027-03-01' },
-    { price: 80, currency: null, cadence: 'annual', nextRenewal: null },
+    { price: 80, currency: null, cadence: 'annual', nextRenewal: null, endsOn: '2027-10-01' },
   ]);
   const mirror = { ...account, remote: { linkName: 'team', remoteName: account.name } };
   assert.deepEqual(subscriptionTermsFor(config, mirror), []);
@@ -88,6 +112,23 @@ test('existing z.ai probe supplies private terms without changing legacy price o
   assert.deepEqual(subscriptionTermsFor({}, local), []);
   rememberZaiTerms(local, []);
   assert.deepEqual(subscriptionTermsFor({}, local), []);
+});
+
+test('the live list distinguishes auto-renew on, off and unknown', async () => {
+  for (const [flag, expected] of [[1, true], ['1', true], [true, true], [0, false], ['0', false], [false, false],
+    [undefined, null], [null, null], ['', null], ['unknown', null]]) {
+    const row = { status: 'VALID', actualPrice: 12, nextRenewTime: '2999-02-01' };
+    if (flag !== undefined) row.autoRenew = flag;
+    const { subscriptions } = await listSubscriptions('fixture', { fetchImpl: async () => ({
+      ok: true, json: async () => ({ data: [row] }),
+    }) });
+    assert.equal(subscriptions[0].autoRenew, expected);
+    const local = { ...account };
+    rememberZaiTerms(local, subscriptions);
+    const [term] = subscriptionTermsFor({}, local);
+    assert.equal(term.nextRenewal, expected ? '2999-02-01' : null);
+    assert.equal(term.endsOn, expected === false ? '2999-02-01' : undefined);
+  }
 });
 
 test('explicit local plan keeps zero distinct from unknown and has no inferred renewal date', () => {

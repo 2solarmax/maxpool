@@ -25,7 +25,7 @@ export async function listSubscriptions(token, { signal, fetchImpl = fetch } = {
       renewPrice: s.renewPrice ?? null,
       nextRenewal: typeof s.nextRenewTime === 'string' ? s.nextRenewTime : null,
       currency: typeof s.currency === 'string' ? s.currency : null,
-      autoRenew: Number(s.autoRenew ?? 0) === 1,
+      autoRenew: [1, '1', true].includes(s.autoRenew) ? true : [0, '0', false].includes(s.autoRenew) ? false : null,
       status: s.status || null,
     })) };
   } catch (err) {

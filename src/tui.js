@@ -269,7 +269,7 @@ const fiveHourColSpan = W => (show5hColumn(W) ? FIVE_HOUR_RST_W + 1 : 0);
 const PERSON_COLS = [
   { key: 'assigned', label: 'Assigned to', w: 13 },   // name, then ' only' when exclusive
   { key: 'usedBy', label: 'Used by', w: 22 },         // 'alice, bob (borrowed)'
-  { key: 'renewal', label: 'Next renewal', w: 16 },   // '2027-01-14', or '2026-11-02 stale'
+  { key: 'renewal', label: 'Next renewal', w: 16 },   // date, 'date stale', 'Ends date' or 'Ended date'
   { key: 'charge', label: 'Next charge', w: 11 },     // 'USD 200'
 ];
 
@@ -648,20 +648,32 @@ function nextTerm(terms, now) {
   return past.length ? { term: past[0], stale: true } : null;
 }
 
-/** 'Next renewal' cell: the date, or 'date stale' when it has already passed (the source was not
- *  updated; an upcoming date it is not). Same word as the probe note ("stale") on the same row. */
-function renewalCell(terms, now, w) {
-  const next = nextTerm(terms, now);
-  if (!next) return noData(w);
-  return rpad(next.stale ? gray(`${next.term.nextRenewal} stale`) : next.term.nextRenewal, w);
+/** An account-wide “No charge” needs a known end date for every plan. */
+function endingTerm(terms, now) {
+  if (!Array.isArray(terms) || !terms.length || terms.some(t => t?.nextRenewal || typeof t?.endsOn !== 'string')) return null;
+  const term = terms.reduce((a, b) => a.endsOn < b.endsOn ? b : a);
+  return { term, ended: term.endsOn < new Date(now).toISOString().slice(0, 10) };
 }
 
-/** 'Next charge' cell: the price of that subscription with its currency ('USD 200'), the renew price
- *  when the source has one. Empty when the price is unknown: a default plan price is never shown. */
+/** A dated renewal, even stale, takes precedence over an end date. */
+function renewalCell(terms, now, w) {
+  const next = nextTerm(terms, now);
+  if (next) return rpad(next.stale ? gray(`${next.term.nextRenewal} stale`) : next.term.nextRenewal, w);
+  const end = endingTerm(terms, now);
+  if (!end) return noData(w);
+  return rpad(end.ended ? gray(`Ended ${end.term.endsOn}`) : `Ends ${end.term.endsOn}`, w);
+}
+
+/** Show a renewal amount, “No charge” for confirmed end dates, or a dash for unknowns. */
 function chargeCell(terms, now, w) {
   const next = nextTerm(terms, now);
-  const price = next?.term.price;
-  if (!next || !Number.isFinite(price)) return noData(w);
+  if (!next) {
+    const end = endingTerm(terms, now);
+    if (!end) return noData(w);
+    return rpad(end.ended ? gray('No charge') : 'No charge', w);
+  }
+  const price = next.term.price;
+  if (!Number.isFinite(price)) return noData(w);
   const text = clipText([next.term.currency, price].filter(x => x != null).join(' '), w);
   return rpad(next.stale ? gray(text) : text, w);
 }
@@ -1134,7 +1146,7 @@ export function applyProviderEnabledToConfig(config, name, enabled) {
   return { changed: true, previous };
 }
 
-export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm, cellWidth, sliceCells, protectedNoteWidth, joinTails, barLayoutWithoutPerson, fixedStart };
+export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm, endingTerm, cellWidth, sliceCells, protectedNoteWidth, joinTails, barLayoutWithoutPerson, fixedStart };
 
 function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -4673,6 +4685,10 @@ export class TUI {
         const amount = term.price != null ? [term.currency, term.price].filter(x => x != null).join(' ') : '';
         if (amount || term.cadence) out.push(' ' + [amount, term.cadence].filter(Boolean).join(' · '));
         if (term.nextRenewal) out.push(' Next renewal  ' + term.nextRenewal);
+        else if (term.endsOn) {
+          const label = term.endsOn < new Date().toISOString().slice(0, 10) ? 'Ended' : 'Ends';
+          out.push(` ${label.padEnd(14)}${term.endsOn} · auto-renew off, no charge`);
+        }
       }
     }
     return out;

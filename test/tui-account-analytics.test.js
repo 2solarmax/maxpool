@@ -68,6 +68,8 @@ test('Capacity opens the same analytics view; private terms stay with their sele
   const path = join(dir, 'terms.json');
   writeFileSync(path, JSON.stringify([{ vendor: 'codex', account: 'codex-fixture', subscriptions: [
     { price: 11, currency: 'EUR', cycle: 'quarterly', next_renew: '2030-02-04' },
+    { price: 31.5, currency: 'USD', cycle: 'quarterly', auto_renew: false, paid_through: '2999-06-30', next_renew: '2999-06-30' },
+    { auto_renew: false, paid_through: '2020-06-30' },
     { price: 23, cycle: 'annual' },
   ] }]), { mode: 0o600 });
   const tui = setup({ ui: { subscriptionRegistries: [{ file: path }] } });
@@ -80,6 +82,10 @@ test('Capacity opens the same analytics view; private terms stay with their sele
   tui._key('enter');
   assert.match(page(tui), /EUR 11 · quarterly/);
   assert.match(page(tui), /Next renewal +2030-02-04/);
+  assert.match(page(tui), /USD 31.5 · quarterly/);
+  assert.match(page(tui), /Ends +2999-06-30 · auto-renew off, no charge/);
+  assert.doesNotMatch(page(tui), /Next renewal +2999-06-30/);
+  assert.match(page(tui), /Ended +2020-06-30 · auto-renew off, no charge/);
   assert.match(page(tui), /23 · annual/);
   for (let i = 0; i < 30; i++) tui._key('down');
   assert.match(page(tui, 40, 8), /23 · annual/);

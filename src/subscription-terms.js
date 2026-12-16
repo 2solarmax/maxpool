@@ -42,7 +42,13 @@ function terms(sub) {
     ? sub.currency.toUpperCase() : null;
   const cadence = cadences.get(String(sub.cycle ?? '').toLowerCase()) ?? null;
   const nextRenewal = stopped ? null : renewalDate(sub.next_renew);
-  return price !== null || cadence || nextRenewal ? { price, currency, cadence, nextRenewal } : null;
+  // A plan with auto-renew off still has a last paid day. A registry may name it paid_through;
+  // the z.ai list reports the same day as its next renew time. It is when access ends, never
+  // a charge, so it travels as endsOn and never as nextRenewal.
+  const endsOn = stopped ? (renewalDate(sub.paid_through) ?? renewalDate(sub.next_renew)) : null;
+  // An undated companion plan must still prevent an account-wide “No charge”.
+  if (price === null && !cadence && !nextRenewal && !endsOn && !('auto_renew' in sub) && !sub.status) return null;
+  return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
 }
 
 function readRegistry(file) {
@@ -97,7 +103,9 @@ export function rememberZaiTerms(account, subscriptions) {
   if (!account?.credential || account.remote || account.provider !== 'zai' || !Array.isArray(subscriptions)) return;
   const rows = subscriptions.map(s => terms({
     status: s.status, price: s.actualPrice, renew_price: s.renewPrice, currency: s.currency,
-    cycle: s.billingCycle, auto_renew: s.autoRenew, next_renew: s.nextRenewal,
+    cycle: s.billingCycle, auto_renew: s.autoRenew,
+    // Without a known flag the provider date cannot distinguish renewal from expiry.
+    next_renew: typeof s.autoRenew === 'boolean' ? s.nextRenewal : null,
   })).filter(Boolean);
   observed.set(account, { fingerprint: credentialFp(account.credential), rows });
 }
