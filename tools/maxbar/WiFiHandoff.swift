@@ -10,7 +10,7 @@ struct WiFiPath: Equatable, Sendable {
     let router: String?   // the Wi-Fi interface's own router, not the VPN's
     let route: String?    // interface the internet route uses (en0, utun6, …)
 
-    var wifiAddress: String? = nil
+    var wifiAddresses: Set<String> = []
     var nextHop: String? = nil
     var channel: Int? = nil
     var vpnServiceActive = false
@@ -34,7 +34,8 @@ struct WiFiPath: Equatable, Sendable {
     }
 
     func canVerifyTrial(source: String?) -> Bool {
-        associated && !isPhone && source?.isEmpty == false && source == wifiAddress
+        guard associated, !isPhone, let source, !source.isEmpty else { return false }
+        return wifiAddresses.contains(source)
     }
 
     var protectedByTunnel: Bool { associated && (viaTunnel || vpnServiceActive) }

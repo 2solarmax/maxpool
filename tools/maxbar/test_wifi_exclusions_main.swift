@@ -231,7 +231,9 @@ do {
     alternate.nextHop = "192.0.2.9"
     check(!wifi.mayDial(on: alternate, online: false), "changed route on the same interface cancels a dial")
     var trial = wifi
-    trial.wifiAddress = "192.0.2.42"
+    trial.wifiAddresses = ["192.0.2.42", "2001:db8::42"]
+    check(trial.canVerifyTrial(source: "2001:db8::42"), "an IPv6 Wi-Fi probe verifies the trial")
+    check(!trial.canVerifyTrial(source: "2001:db8::10"), "reject unrelated IPv6 sources")
     check(!trial.canVerifyTrial(source: "198.51.100.1"), "an Ethernet probe cannot certify Wi-Fi even with a Wi-Fi default")
     check(!trial.canVerifyTrial(source: nil), "unknown source does not certify Wi-Fi")
     check(trial.canVerifyTrial(source: "192.0.2.42"), "probe from Wi-Fi can verify its trial")

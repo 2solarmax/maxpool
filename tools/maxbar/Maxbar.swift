@@ -134,6 +134,27 @@ func internetProbe() -> (online: Bool, localAddress: String?) {
 
 func internetReachable() -> Bool { internetProbe().online }
 
+/// Numeric IPv4 and IPv6 addresses owned by the physical Wi-Fi interface.
+/// No DNS requests, and an unavailable address cannot certify a trial.
+func wifiAddresses() -> Set<String> {
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0, let first = list else { return [] }
+    defer { freeifaddrs(first) }
+    var result = Set<String>()
+    var cursor = list
+    while let item = cursor {
+        let entry = item.pointee
+        cursor = entry.ifa_next
+        guard String(cString: entry.ifa_name) == kWiFiDevice, let address = entry.ifa_addr,
+              [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { continue }
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        if getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(NI_MAXHOST), nil, 0, NI_NUMERICHOST) == 0 {
+            result.insert(host.withUnsafeBufferPointer { String(cString: $0.baseAddress!) })
+        }
+    }
+    return result
+}
+
 /// The Wi-Fi link and the internet route, read without sending any traffic.
 /// nil when the Wi-Fi interface cannot be read.
 func wifiPath() -> WiFiPath? {
@@ -149,8 +170,7 @@ func wifiPath() -> WiFiPath? {
     var path = WiFiPath.parse(summary: summary, route: route)
     if path.associated {
         path.channel = CWWiFiClient.shared().interface()?.wlanChannel()?.channelNumber
-        let (addressStatus, address) = run("/usr/sbin/ipconfig", ["getifaddr", kWiFiDevice], timeout: 5)
-        if addressStatus == 0 { path.wifiAddress = address }
+        path.wifiAddresses = wifiAddresses()
         if path.viaTunnel { return path }
         let (status, services) = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 5)
         guard let active = WiFiPath.activeVPN(in: services, status: status) else { return nil }
