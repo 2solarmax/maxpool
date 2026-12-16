@@ -5,8 +5,8 @@ import { Prober } from '../src/prober.js';
 import { createProxyServer } from '../src/server.js';
 
 // Exercise the real proxy and the provider parsers. Only the test client can open a socket.
-async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0 } = {}) {
-  const am = new AccountManager([], 0.9);
+async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0, expiresIn } = {}) {
+  const am = new AccountManager([], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } });
   am.loadConfigProviders([{ name: 'fixture', provider: 'zai', token: 'fixture' }]);
   const [a] = am.accounts;
   const state = { used, cards, posts: [], turns: 0, reads: 0, lists: 0, unexpected: [] };
@@ -32,7 +32,7 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
     if (path.endsWith('/customer-package-reset/list')) {
       state.lists++;
       const fiveHourResets = Array.from({ length: state.cards }, (_, i) => ({ recordId: i + 1, grantType: 'DIRECT',
-        expireTime: `2099-12-2${5 - i} 12:00:00`, available: true }));
+        expireTime: expiresIn ? new Date(Date.now() + expiresIn + 8 * 3600_000).toISOString().slice(0, 19) : `2099-12-2${5 - i} 12:00:00`, available: true }));
       fiveHourResets.push({ recordId: 7, grantType: 'DIRECT', expireTime: '2020-01-01 11:30:00', available: false });
       return json({ code: 200, data: { fiveHourResets, weekResets: [] } });
     }
@@ -110,3 +110,15 @@ for (const [label, opts] of [['short throttle', { code: '1302' }], ['monthly or 
     if (opts.code) assert.equal(state.reads, 0);
   });
 }
+
+// Regression: a session-only plan, card ending before the next free refill.
+test('GLM: recover the value of a nearly full five-hour window in the final 25 minutes', async t => {
+  const { a, state, prober } = await rig(t, { used: 99, expiresIn: 25 * 60_000 });
+  await prober.probeProvider(a);
+  assert.equal(state.lists > 0, true);
+  assert.equal(a.quota.weeklyAbsent, true);
+  assert.equal(state.posts.length, 1, 'one expiring five-hour card');
+  assert.equal(state.posts[0].resetType, 'FIVE_HOUR');
+  assert.equal(a.resetOutcomes['5h'].util, 0.99);
+  assert.equal(a.resetOutcomes['5h'].kind, 'spent as last resort');
+});
