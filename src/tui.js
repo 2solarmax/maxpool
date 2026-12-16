@@ -202,7 +202,7 @@ function cellsPad(text, w) {
 // the header labels stay aligned with the columns they name. The Account/Provider/
 // Status/MRst/ARst/Quota start offsets are pure functions of these widths +
 // the 4-col row prefix, independent of the quota-bar width.
-const NAME_W = 20;         // a.name.slice(0, NAME_W).padEnd(NAME_W) — fits a full email like 2solarmax@gmail.com (19)
+const NAME_W = 20;         // a.name.slice(0, NAME_W).padEnd(NAME_W) — fits a full email like example@example.org (19)
 const CACHE_W = 8;
 // On an 80-column display retain the reset and quota readings by shortening the name.
 // The analytics detail always displays the full name. Wider terminals show all 20 characters.
@@ -820,7 +820,7 @@ function loadText(load) {
 /** The usage CAP is an account PROPERTY, not a state — so it renders whenever one
  *  is set, on every account type, whatever the account is doing. It previously
  *  lived inline in the provider branch only, so the OAuth account the feature was
- *  built for (max@gomokka.com) showed no cap anywhere: reported 2026-08-27, "I need
+ *  built for showed no cap anywhere: reported 2026-08-27, "I need
  *  to be able to see whether an account has a cap or not." Yellow while the cap is
  *  actively holding traffic back, dim otherwise. */
 function capText(a, benched, am) {
@@ -4119,7 +4119,7 @@ export class TUI {
       if (showBoth) {
         // "no weekly cap on this plan" is a DIFFERENT state from "not read yet", and
         // both render as an empty bar. Say which, so a healthy uncapped account
-        // (privacy@gomokka.com, measured 2026-08-06) doesn't read as broken.
+        // (measured 2026-08-06) doesn't read as broken.
         bars.push((r2 == null && q.weeklyAbsent)
           ? `${l2} ${emptyBar('none', bw)}`
           : `${l2} ${bar(r2, bw, t2)}`);
@@ -4803,7 +4803,7 @@ export class TUI {
       // estimate — its slope median when it has segments, else the whole-window
       // absolute (tokens÷util) when the ledger provably watched from the window
       // start. The closed median is what Med-all shows; repeating it in Current hid
-      // the running week (kira showed 1.1B while its live week held 3.5B).
+      // the running week (one row showed 1.1B while its live week held 3.5B).
       // RED-TEAM F1 (2026-11-18): the same floors the ledger applies — a low-fullness
       // window (tokens÷1% = 100x rounding noise) and a late-joined window (an
       // understating lower bound) must NOT render; history shows instead. Mirrors
@@ -4850,8 +4850,8 @@ export class TUI {
       // month of subscription actually buys. '--' until a tank reading AND a price exist.
       const sesTankObj = this.am.capacityTank?.(i, 'ses');
       // Weekly-plan accounts: a measured weekly tank, or the derived form ses × 5.5 —
-      // MEASURED weekly tanks run 5-7× the 5h tank (2026-10-31: glm1 1.27M→8.58M,
-      // glm2 1.26M→6.85M, max+4 1.53M→7.21M): the weekly window holds ~5 full 5h
+      // MEASURED weekly tanks run 5-7× the 5h tank (2026-10-31: 1.27M→8.58M,
+      // 1.26M→6.85M, 1.53M→7.21M): the weekly window holds ~5 full 5h
       // refills, not 33.6. The owner caught the ×33.6 error here ("your math seems
       // completely off"). weeklyAbsent plans (no weekly limit at all) keep ×33.6.
       const WK_PER_SES = 5.5;

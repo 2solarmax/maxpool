@@ -46,9 +46,13 @@ function terms(sub) {
   // the z.ai list reports the same day as its next renew time. It is when access ends, never
   // a charge, so it travels as endsOn and never as nextRenewal.
   const endsOn = stopped ? (renewalDate(sub.paid_through) ?? renewalDate(sub.next_renew)) : null;
-  // An undated companion plan must still prevent an account-wide “No charge”.
-  if (price === null && !cadence && !nextRenewal && !endsOn && !('auto_renew' in sub) && !sub.status) return null;
   return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
+}
+
+// Preserve undated companions so that one stopped plan cannot hide an unknown
+// charge. An entirely blank source must still yield to the next source.
+function hasDetails(row) {
+  return row.price !== null || row.cadence || row.nextRenewal || row.endsOn;
 }
 
 function readRegistry(file) {
@@ -125,16 +129,16 @@ export function subscriptionTermsFor(config, account) {
     for (const source of sources) {
       if ((source?.pool ?? null) !== pool || typeof source?.file !== 'string' || !isAbsolute(source.file)) continue;
       const rows = registry(source.file).get(key);
-      if (rows?.length) return rows;
+      if (rows?.some(hasDetails)) return rows;
     }
   }
   if (account.remote) return [];
   const live = observed.get(account);
-  if (live && live.fingerprint === credentialFp(account.credential)) return live.rows;
+  if (live && live.fingerprint === credentialFp(account.credential)) return live.rows.some(hasDetails) ? live.rows : [];
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
   const plan = account.plan;
   if (!plan) return [];
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
-  return row ? [row] : [];
+  return row && hasDetails(row) ? [row] : [];
 }

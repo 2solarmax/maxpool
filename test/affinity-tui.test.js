@@ -554,6 +554,16 @@ test('a linked account with another undated subscription never promises No charg
   assert.equal(strip(chargeCell(terms, NOW, 11)).trim(), '–');
 });
 
+test('a blank companion plan in the same source prevents a no-charge claim', t => {
+  const file = registryFile(t, [
+    { vendor: 'glm', account: 'g1', subscriptions: [{ auto_renew: false, paid_through: FUTURE }] },
+    { vendor: 'glm', account: 'g1', subscriptions: [{ price: null, cycle: null, next_renew: null }] },
+  ]);
+  const tui = tuiFor(people(), { ui: { subscriptionRegistries: [{ file }] } });
+  const row = cells(tui, 'g1');
+  assert.deepEqual([row.renewal, row.charge], ['–', '–']);
+});
+
 test('with auto-renew off and no other date, the longest remaining access is the one shown', () => {
   const stopped = (name, endsOn, price = 1) => ({ name, endsOn, nextRenewal: null, price, currency: 'USD' });
   assert.deepEqual(endingTerm([stopped('a', '2020-01-01'), stopped('b', '2996-01-01'), stopped('c', '2999-02-01')], NOW),

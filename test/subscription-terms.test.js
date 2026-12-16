@@ -55,6 +55,17 @@ test('a plan with auto-renew off keeps its last paid day as endsOn, never as a r
   assert.deepEqual(subscriptionTermsFor(renewing, account), [{ price: 20, currency: null, cadence: 'quarterly', nextRenewal: '2027-03-01' }]);
 });
 
+test('a source with no displayable terms does not mask another source', t => {
+  const fileFor = subscriptions => snapshot(t, [{ vendor: 'glm', account: 'example', subscriptions }]);
+  const first = fileFor([{ auto_renew: true }]);
+  const second = fileFor([{ next_renew: '2999-04-23', price: 17 }]);
+  assert.deepEqual(subscriptionTermsFor(source(first), account), []);
+  const ui = { subscriptionRegistries: [{ file: first }, { file: second }] };
+  assert.deepEqual(subscriptionTermsFor({ ui }, account), [
+    { price: 17, currency: null, cadence: null, nextRenewal: '2999-04-23' },
+  ]);
+});
+
 test('owner snapshot reads active per-charge terms and hides unrelated tracker fields', t => {
   const config = source(snapshot(t, tracker));
   assert.deepEqual(subscriptionTermsFor(config, account), [
