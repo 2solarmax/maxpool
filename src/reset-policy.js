@@ -261,7 +261,7 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
 
   const weeklyCard = weeklyCards[0] || null;
 
-  // --- weekly card: clears BOTH windows (z.ai docs; measured: glm1 100%->0% both)
+  // --- weekly card: clears BOTH windows (z.ai docs; measured 100%->0% both)
   if (weeklyCard) {
     const atWall = weeklyLimitReached(wkUtil);
     // The shared expiry planner (planExpiringReset): inside its last POLICY.lastResortMs

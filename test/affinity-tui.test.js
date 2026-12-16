@@ -9,11 +9,11 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TUI, __tuiTest } from '../src/tui.js';
-import { rememberZaiTerms } from '../src/subscription-terms.js';
+import { rememberZaiTerms, subscriptionTermsFor } from '../src/subscription-terms.js';
 import { AccountManager, DEFAULT_CLAUDE_PLAN } from '../src/account-manager.js';
 import { claude, codex, glm, pool, byName } from './affinity-fixture.js';
 
-const { strip, acctHeader, barLayout, personCols, personCells, nextTerm, fitLine, show5hColumn } = __tuiTest;
+const { strip, acctHeader, barLayout, personCols, personCells, nextTerm, endingTerm, renewalCell, chargeCell, fitLine, show5hColumn } = __tuiTest;
 const WIDE = 230;                       // every column fits
 const NOW = Date.now();
 const FUTURE = '2999-01-14';
@@ -526,6 +526,99 @@ test('row 35: a mirror row reads the registry scoped to its own link, never a pl
   assert.deepEqual([unscoped.renewal, unscoped.charge], ['–', '–'], 'a local registry entry is not a cloud account\'s');
   const scoped = cells(tuiFor(m, { ui: { subscriptionRegistries: [{ file, pool: 'team' }] } }), 'cloud-a');
   assert.deepEqual([scoped.renewal, scoped.charge], [FUTURE, 'USD 90']);
+});
+
+// ── A plan with auto-renew off: its last paid day and "No charge" ────────────────────────
+
+test('a plan with auto-renew off shows the day it ends and "No charge"; unknown stays an en dash', t => {
+  const file = registryFile(t, [
+    { vendor: 'glm', account: 'g1', subscriptions: [{ cycle: 'quarterly', price: 31.5, currency: 'USD', next_renew: '2999-04-23', auto_renew: false, paid_through: '2999-04-23' }] },
+    { vendor: 'claude', account: 'c1', subscriptions: [{ cycle: 'monthly', auto_renew: false, paid_through: '2999-01-02' }] },
+    { vendor: 'claude', account: 'c2', subscriptions: [{ cycle: 'monthly', price: 17, auto_renew: false }] },
+  ]);
+  const tui = tuiFor(people(), { ui: { subscriptionRegistries: [{ file }] } });
+  assert.deepEqual([cells(tui, 'g1').renewal, cells(tui, 'g1').charge], ['Ends 2999-04-23', 'No charge'], 'registry row with a paid-through day');
+  assert.deepEqual([cells(tui, 'c1').renewal, cells(tui, 'c1').charge], ['Ends 2999-01-02', 'No charge'], 'the day alone is enough, with no price');
+  assert.deepEqual([cells(tui, 'c2').renewal, cells(tui, 'c2').charge], ['–', '–'], 'stopped, but no day known: nothing is invented');
+  assert.deepEqual([cells(tui, 'x1').renewal, cells(tui, 'x1').charge], ['–', '–'], 'no record at all');
+});
+
+test('a linked account with another undated subscription never promises No charge', t => {
+  const file = registryFile(t, [{ vendor: 'glm', account: 'linked', subscriptions: [
+    { auto_renew: false, paid_through: FUTURE }, { auto_renew: true },
+  ] }]);
+  const config = { ui: { subscriptionRegistries: [{ file, pool: 'team' }] } };
+  const terms = subscriptionTermsFor(config, { provider: 'zai', remote: { linkName: 'team', remoteName: 'linked' } });
+  assert.equal(terms.length, 2);
+  assert.equal(strip(renewalCell(terms, NOW, 16)).trim(), '–');
+  assert.equal(strip(chargeCell(terms, NOW, 11)).trim(), '–');
+});
+
+test('a blank companion plan in the same source prevents a no-charge claim', t => {
+  const file = registryFile(t, [
+    { vendor: 'glm', account: 'g1', subscriptions: [{ auto_renew: false, paid_through: FUTURE }] },
+    { vendor: 'glm', account: 'g1', subscriptions: [{ price: null, cycle: null, next_renew: null }] },
+  ]);
+  const tui = tuiFor(people(), { ui: { subscriptionRegistries: [{ file }] } });
+  const row = cells(tui, 'g1');
+  assert.deepEqual([row.renewal, row.charge], ['–', '–']);
+});
+
+test('with auto-renew off and no other date, the longest remaining access is the one shown', () => {
+  const stopped = (name, endsOn, price = 1) => ({ name, endsOn, nextRenewal: null, price, currency: 'USD' });
+  assert.deepEqual(endingTerm([stopped('a', '2020-01-01'), stopped('b', '2996-01-01'), stopped('c', '2999-02-01')], NOW),
+    { term: stopped('c', '2999-02-01'), ended: false });
+  assert.deepEqual(endingTerm([stopped('a', '2020-01-01')], NOW), { term: stopped('a', '2020-01-01'), ended: true });
+  assert.equal(endingTerm([stopped('a', '2020-01-01'), { price: 5, nextRenewal: PAST }], NOW), null, 'a renewal date, even past, wins');
+  assert.equal(endingTerm([stopped('b', '2999-06-01'), { price: 5, nextRenewal: FUTURE }], NOW), null);
+  assert.equal(endingTerm([], NOW), null);
+  assert.equal(endingTerm(undefined, NOW), null);
+  assert.equal(endingTerm([{ nextRenewal: FUTURE }], NOW), null);
+  assert.equal(endingTerm([{ price: 9, cadence: 'monthly' }, null, 7], NOW), null, 'a term with no day of any kind');
+});
+
+test('a renewal still wins over an end date: nextTerm is unchanged and a live z.ai reading keeps its shape', () => {
+  const renewing = { price: 10, currency: 'USD', nextRenewal: FUTURE };
+  assert.deepEqual(nextTerm([renewing, { endsOn: '2999-01-01', nextRenewal: null }], NOW), { term: renewing, stale: false });
+  assert.equal(renewalCell([renewing, { endsOn: '2999-01-01', nextRenewal: null }], NOW, 16).trim(), FUTURE);
+  assert.equal(chargeCell([renewing, { endsOn: '2999-01-01', nextRenewal: null }], NOW, 11).trim(), 'USD 10');
+  // The z.ai list path: rememberZaiTerms reads autoRenew and nextRenewal, as a local GLM account.
+  const local = byName(pool([glm('g-local')]).m, 'g-local');
+  rememberZaiTerms(local, [{ status: 'VALID', autoRenew: false, billingCycle: 'quarterly', currency: 'USD',
+    actualPrice: 31.5, renewPrice: 31.5, nextRenewal: '2999-04-23 00:00:00' }]);
+  const terms = subscriptionTermsFor({}, local);
+  assert.deepEqual(terms, [{ price: 31.5, currency: 'USD', cadence: 'quarterly', nextRenewal: null, endsOn: '2999-04-23' }]);
+  assert.equal(renewalCell(terms, NOW, 16).trim(), 'Ends 2999-04-23');
+  assert.equal(chargeCell(terms, NOW, 11).trim(), 'No charge');
+});
+
+test('a second undated plan prevents a no-charge claim, and the last day is inclusive', () => {
+  const now = Date.UTC(2031, 0, 1);
+  const end = { endsOn: '2031-01-01' };
+  const pair = (terms, day) => [strip(renewalCell(terms, day, 16)).trim(), strip(chargeCell(terms, day, 11)).trim()];
+  assert.deepEqual(pair([end, { price: 20, nextRenewal: null }], now), ['–', '–']);
+  assert.deepEqual(pair([end], now), ['Ends 2031-01-01', 'No charge']);
+  assert.deepEqual(pair([end], now + 86400000), ['Ended 2031-01-01', 'No charge']);
+});
+
+test('a stopped row renders where the columns fit, and changes nothing below that', t => {
+  const file = registryFile(t, [
+    { vendor: 'glm', account: 'g1', subscriptions: [{ cycle: 'quarterly', price: 31.5, currency: 'USD', next_renew: '2999-04-23', auto_renew: false, paid_through: '2999-04-23' }] },
+  ]);
+  const tui = tuiFor(people(), { ui: { subscriptionRegistries: [{ file }] } });
+  // The layout decides where the Next renewal column exists; the header is its witness.
+  const widths = [80, 118, 160, 187, 200, 230];
+  assert.ok(!strip(acctHeader(80)).includes('Next renewal') && strip(acctHeader(230)).includes('Next charge'));
+  for (const W of widths) {
+    const { bw, showBoth, showFable, showSession } = barLayout(W);
+    const row = strip(tui._renderAcct(tui.am.accounts.findIndex(a => a.name === 'g1'), bw, showBoth, showFable, showSession, W));
+    const header = strip(acctHeader(W));
+    for (const [label, value, width] of [['Next renewal', 'Ends 2999-04-23', 16], ['Next charge', 'No charge', 11]]) {
+      const at = header.indexOf(label);
+      if (at < 0) assert.ok(!row.includes(value), `${label} hidden at ${W}`);
+      else assert.equal(row.slice(at, at + width).trim(), value, `${label} at ${W}`);
+    }
+  }
 });
 
 // ── The switch: header line and the routing-screen key ────────────────────────────────────

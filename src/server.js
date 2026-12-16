@@ -2970,7 +2970,7 @@ async function forwardRequest(
       // account's/provider's thinking, the Claude account itself is healthy, and the
       // strip-and-retry below recovers the request. Charging it a failure cooled healthy
       // accounts and filled the screen with red counts (2026-10-31: 26 such 400s across
-      // 14 sessions, every one recovered, while kira + max@gomokka.com showed 39/40 failed).
+      // 14 sessions, every one recovered, while two accounts showed 39/40 failed).
       const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature';
       accountManager.releaseAccount(lease, neutral
         ? { status: upstreamRes.status, error: errorType, neutral: true }
@@ -2995,7 +2995,7 @@ async function forwardRequest(
         // transcript keeps its provider-authored thinking blocks, so the very next turn
         // that routes back to Claude 400s on the SAME block. Measured 2026-08-09: the
         // same coordinate (messages.5.content.23) failed 4 times in 2 minutes, each one
-        // "reverting to issuer glm max@gomokka.com" and never repairing anything.
+        // reverting to the issuer and never repairing anything.
         // The correct repair for a provider-authored block is the strip below.
         const issuer = lease.migratedFromName
           ? accountManager.accounts?.find(a => a.name === lease.migratedFromName)
@@ -3058,8 +3058,8 @@ async function forwardRequest(
       // THE REPAIR'S OWN REJECTION (2026-09-25): some accounts' validators 400 the
       // output_config FIELD ITSELF ("Extra inputs are not permitted") even though the
       // ordering rule's own error text names it as the accepted form — a gradual
-      // rollout on Anthropic's side (max@dubner.io and mk@gomokka rejected it same-day
-      // while max@gomokka.com accepted the identical repaired body). When that happens,
+      // rollout on Anthropic's side (two accounts rejected it the same day
+      // while a third accepted the identical repaired body). When that happens,
       // fall back to position-preserving re-anchoring instead of surfacing the 400.
       const isDirectiveFormRejection = account.type !== 'provider'
         && upstreamRes.status === 400

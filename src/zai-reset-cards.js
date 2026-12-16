@@ -101,8 +101,8 @@ export async function listResetCards(token, { signal, fetchImpl = fetch } = {}) 
 
 /** Deterministic requestId for a card: retries of the SAME redeem are idempotent
  *  server-side, so a network blip mid-redeem can never double-spend. The account
- *  key scopes it too — recordIds collide across z.ai accounts (card 9 on max+1 AND
- *  glm4, 2026-10-23); z.ai idempotency measured per-account, but scoping keeps the
+ *  key scopes it too — recordIds collide across z.ai accounts (card 9 on two
+ *  accounts, 2026-10-23); z.ai idempotency measured per-account, but scoping keeps the
  *  two accounts' keys distinct even if that assumption ever changes (red-team).
  *  accountKey never changes semantics for a given account, so retries stay stable. */
 function requestIdFor(recordId, accountKey = '') {

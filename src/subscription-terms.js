@@ -34,15 +34,43 @@ function renewalDate(value) {
   return date && Number.isFinite(ms) && new Date(ms).toISOString().startsWith(date + 'T') ? date : null;
 }
 
+// An end date implies no future charge. Validate the entire provider timestamp,
+// not just a plausible date at the front. Keep the provider's calendar day.
+function endDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d(?:[ T](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/.test(value)) return null;
+  return renewalDate(value);
+}
+
 function terms(sub) {
-  if (!sub || typeof sub !== 'object' || (sub.status && String(sub.status).toUpperCase() !== 'VALID')) return null;
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) return null;
+  const status = String(sub.status || 'VALID').toUpperCase();
   const stopped = [false, 0, '0', 'false'].includes(sub.auto_renew);
   const price = (!stopped ? amount(sub.renew_price) : null) ?? amount(sub.price);
   const currency = typeof sub.currency === 'string' && /^[a-z]{3}$/i.test(sub.currency)
     ? sub.currency.toUpperCase() : null;
   const cadence = cadences.get(String(sub.cycle ?? '').toLowerCase()) ?? null;
   const nextRenewal = stopped ? null : renewalDate(sub.next_renew);
-  return price !== null || cadence || nextRenewal ? { price, currency, cadence, nextRenewal } : null;
+  // A plan with auto-renew off still has a last paid day. A registry may name it paid_through;
+  // the z.ai list reports the same day as its next renew time. It is when access ends, never
+  // a charge, so it travels as endsOn and never as nextRenewal.
+  const endsOn = stopped ? endDate(sub.paid_through ?? sub.next_renew) : null;
+  if (status !== 'VALID') {
+    if (status !== 'EXPIRED' || !endsOn || endsOn >= new Date().toISOString().slice(0, 10)) return null;
+    return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn };
+  }
+  return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
+}
+
+// Preserve undated companions so that one stopped plan cannot hide an unknown
+// charge. An entirely blank source must still yield to the next source.
+function hasDetails(row) {
+  return row.price !== null || row.cadence || row.nextRenewal || row.endsOn;
+}
+
+// A stale status can outlive the paid day. Decide at read time, not when
+// caching a provider response. Keep mixed sources intact for analytics.
+function currentRows(rows, today) {
+  return rows.filter(row => !row.endsOn || row.endsOn >= today);
 }
 
 function readRegistry(file) {
@@ -96,13 +124,15 @@ function registry(file) {
 export function rememberZaiTerms(account, subscriptions) {
   if (!account?.credential || account.remote || account.provider !== 'zai' || !Array.isArray(subscriptions)) return;
   const rows = subscriptions.map(s => terms({
-    status: s.status, price: s.actualPrice, renew_price: s.renewPrice, currency: s.currency,
-    cycle: s.billingCycle, auto_renew: s.autoRenew, next_renew: s.nextRenewal,
+    status: s.status, price: s.actualPrice, renew_price: s.autoRenew === true ? s.renewPrice : null, currency: s.currency,
+    cycle: s.billingCycle, auto_renew: s.autoRenew,
+    // Without a known flag the provider date cannot distinguish renewal from expiry.
+    next_renew: typeof s.autoRenew === 'boolean' ? s.nextRenewal : null,
   })).filter(Boolean);
   observed.set(account, { fingerprint: credentialFp(account.credential), rows });
 }
 
-/** One row per active subscription. Link-scoped registry entries are explicitly
+/** One row per current subscription, or known past ends if none remain. Link-scoped registry entries are explicitly
  * configured on the viewing machine. A remote's self-reported plan is never read. */
 export function subscriptionTermsFor(config, account) {
   if (!account) return [];
@@ -111,22 +141,38 @@ export function subscriptionTermsFor(config, account) {
   const provider = vendor(account.provider || (account.type === 'oauth' ? 'anthropic' : null));
   const name = account.remote ? account.remote.remoteName : account.name;
   if (!provider || !name) return [];
+  const today = new Date().toISOString().slice(0, 10);
+  let past = [];
+  let uncertain = null;
+  // Only current details can win outright. Remember incomplete sources for
+  // analytics, but keep looking for a definite charge before returning them.
+  function select(rows) {
+    if (!rows?.length) return null;
+    const current = currentRows(rows, today);
+    if (current.some(hasDetails)) return rows;
+    if (current.length) uncertain ??= rows.some(hasDetails) ? rows : [];
+    else if (!past.length) past = rows;
+    return null;
+  }
   const sources = config?.ui?.subscriptionRegistries;
   if (Array.isArray(sources)) {
     const key = JSON.stringify([provider, name]);
     for (const source of sources) {
       if ((source?.pool ?? null) !== pool || typeof source?.file !== 'string' || !isAbsolute(source.file)) continue;
-      const rows = registry(source.file).get(key);
-      if (rows?.length) return rows;
+      const selected = select(registry(source.file).get(key));
+      if (selected) return selected;
     }
   }
-  if (account.remote) return [];
+  if (account.remote) return uncertain ?? past;
   const live = observed.get(account);
-  if (live && live.fingerprint === credentialFp(account.credential)) return live.rows;
+  if (live && live.fingerprint === credentialFp(account.credential)) {
+    const selected = select(live.rows);
+    if (selected) return selected;
+  }
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
   const plan = account.plan;
-  if (!plan) return [];
+  if (!plan) return uncertain ?? past;
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
-  return row ? [row] : [];
+  return row && hasDetails(row) ? [row] : uncertain ?? past;
 }

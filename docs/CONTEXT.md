@@ -16,25 +16,24 @@
 
 ---
 
-## 2026-12-16 — a GLM five-hour card is spent when z.ai refuses the account, and before it expires
+## 2026-12-16 — GLM five-hour reset checks
 
-Context: a subscription with no weekly window reached its five-hour limit ten times
-in a week and no card was spent. A z.ai 1308 refusal started no reset check, so the
-account waited for the next quota check; and the last-resort rule covered weekly
-resets only, so a card with 25 minutes left on a 99% window was spent by hand.
+A five-hour refusal used to wait for the next sweep. A dated 1308 now triggers a
+fresh check without delaying failover. Only a matching full session can use its
+own card in that check. Sweeps and reactive checks serialize per account, and the
+reset deadline identifies a window already redeemed while usage updates lag.
 
-Decision: a 1308 refusal with a future reset time now starts a fresh quota check at
-once, off the request path. The check spends a five-hour card only when the fresh
-reading shows that same window full, never a weekly card. The shared last-resort rule
-now also covers five-hour cards: inside the last 30 minutes, with at least 30 percent
-of the five-hour window used, when the window does not refill before the card expires.
+For plans with only a five-hour window, the sweep can apply the shared last-resort
+rule to that window when the card expires before the free refill. A full weekly
+window still requires a weekly reset.
 
-Consequences: the refused request still fails over as before; the account serves
-again once the card is spent. Checks for one account run one at a time, a window a
-card already reset is not paid for twice while the quota reading lags, and a full
-window with no card is logged once instead of silently.
+## 2026-12-16 — distinguish a known end date from missing billing data
 
----
+The accounts table used the same dashes for a stopped plan and an unknown one.
+Keep `endsOn` separate from `nextRenewal` in local display data. Show the latest
+paid-through day and `No charge` only when every plan has a known end and no
+renewal. A dated renewal still wins. The z.ai probe needs an explicit auto-renew
+flag to interpret its date. Activity analytics shows each plan separately.
 
 ## 2026-12-12 — secret scan knows z.ai and Kimi keys, and runs before commit and push
 

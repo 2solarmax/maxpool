@@ -156,7 +156,7 @@ export function segmentSlopes(samples) {
 export function cycleEstimate(c) {
   // EXPORTED EST FIRST (red team F3, 2026-11-18): an export carries BOTH its own est
   // (computed from up to 64 samples) and the 16-sample thinned list; recomputing
-  // slopes from the thinned list drifted every cloud row (reports −16%, mk +12%).
+  // slopes from the thinned list drifted every cloud row (e.g. −16% and +12%).
   // `est` is attached ONLY by exportCycles — a local cycle never carries it.
   if (Number.isFinite(c.est) && c.est > 0 && !c.merged) return { tokens: c.est, method: 'exported', segments: 0 };
   const slopes = segmentSlopes(c.samples);
@@ -195,9 +195,9 @@ export function tankStatsFromCycles(cycles, window, { readFloor = null, ignoreCe
     const short = span < floor - 1_000;
     // A short cycle is a real observation when the estimate is refill-safe AND the
     // observation is STRONG: >=3 slope segments, or a util span >=0.20 (audit D6 —
-    // kira's admitted cycle was ONE 5-point slice reading 3x low). Exported cycles
+    // one admitted cycle was ONE 5-point slice reading 3x low). Exported cycles
     // carry no samples; their est is trusted as exported (audit D7 — without this,
-    // short cloud exports like mk@gomokka 1.01d / security 2.24d blank the row).
+    // short cloud exports of 1.01d and 2.24d blank the row).
     // F4: SAMPLES ONLY — finalUtilization can be the throttled wall (1.0) that no
     // sample ever recorded; folding it into the span admitted one-slice cycles.
     const sampleUtils = (c.samples || []).map(x => x?.util).filter(Number.isFinite);
@@ -246,7 +246,7 @@ const cycleKey = (c) => c.resetAt ?? c.endedAt;
 /** Union two pools' closed-cycle histories for ONE account. A window both pools saw
  *  (resetAt within ±10 min) is ONE vendor window that each pool measured from its OWN
  *  traffic only: tokens SUM, utilization is the vendor's global reading (MAX, never
- *  summed). Measured: mk@gomokka wk reset 11-04 — Mac 9.04M + cloud 1.34M at util 1.0
+ *  summed). Measured at a weekly reset: Mac 9.04M + cloud 1.34M at util 1.0
  *  is a 10.38M cycle; deduping would drop the cloud's 1.3M.
  *  Sample alignment across pools is impractical (different clocks, polling cadence,
  *  each series counts only its own pool's tokens), so a merged cycle drops its samples
@@ -560,7 +560,7 @@ export class CapacityLedger {
     // The closing window's fullness is the HIGHEST reading the cycle saw, never
     // merely the latest: fullness only rises inside a window, so a caller's reading
     // BELOW the peak is the next window's, arrived before this close ran (measured
-    // live 2026-10-13: kira closed a 3.1M-token week at "3% full" ⇒ a 105M tank —
+    // live 2026-10-13: one account closed a 3.1M-token week at "3% full" ⇒ a 105M tank —
     // the reading was the freshly-reset NEXT week's).
     if (Number.isFinite(open.peakUtilization)
         && !(Number.isFinite(finalUtilization) && finalUtilization >= open.peakUtilization)) {
@@ -638,7 +638,7 @@ export class CapacityLedger {
     // assumes we watched the WHOLE window — false whenever the ledger joined late (a
     // restart, a migration, a new account). Measured 2026-08-24: all four weekly
     // estimates joined 8.9-95h into their window, so every one understated the tank,
-    // max@dubner.io by ~2x.
+    // one by ~2x.
     //
     // Between two readings the tank is invariant, so pre-join usage cancels:
     //     tank = (tokens observed between them) / (u2 - u1)
