@@ -143,35 +143,36 @@ export function subscriptionTermsFor(config, account) {
   if (!provider || !name) return [];
   const today = new Date().toISOString().slice(0, 10);
   let past = [];
-  let unknownCurrent = false;
+  let uncertain = null;
+  // Only current details can win outright. Remember incomplete sources for
+  // analytics, but keep looking for a definite charge before returning them.
+  function select(rows) {
+    if (!rows?.length) return null;
+    const current = currentRows(rows, today);
+    if (current.some(hasDetails)) return rows;
+    if (current.length) uncertain ??= rows.some(hasDetails) ? rows : [];
+    else if (!past.length) past = rows;
+    return null;
+  }
   const sources = config?.ui?.subscriptionRegistries;
   if (Array.isArray(sources)) {
     const key = JSON.stringify([provider, name]);
     for (const source of sources) {
       if ((source?.pool ?? null) !== pool || typeof source?.file !== 'string' || !isAbsolute(source.file)) continue;
-      const rows = registry(source.file).get(key);
-      if (!rows?.length) continue;
-      const current = currentRows(rows, today);
-      if (!current.length) {
-        if (!past.length) past = rows;
-      } else {
-        if (rows.some(hasDetails)) return rows;
-        unknownCurrent = true;
-      }
+      const selected = select(registry(source.file).get(key));
+      if (selected) return selected;
     }
   }
-  if (unknownCurrent) past = [];
-  if (account.remote) return past;
+  if (account.remote) return uncertain ?? past;
   const live = observed.get(account);
   if (live && live.fingerprint === credentialFp(account.credential)) {
-    const current = currentRows(live.rows, today);
-    if (current.length) return live.rows.some(hasDetails) ? live.rows : [];
-    if (!unknownCurrent && !past.length) past = live.rows;
+    const selected = select(live.rows);
+    if (selected) return selected;
   }
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
   const plan = account.plan;
-  if (!plan) return past;
+  if (!plan) return uncertain ?? past;
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
-  return row && hasDetails(row) ? [row] : past;
+  return row && hasDetails(row) ? [row] : uncertain ?? past;
 }

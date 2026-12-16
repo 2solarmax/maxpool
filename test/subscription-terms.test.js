@@ -82,7 +82,13 @@ test('a past end survives expiry but never overrides a current plan', t => {
     const ui = { subscriptionRegistries: pair.map(file => ({ file })) };
     assert.deepEqual(subscriptionTermsFor({ ui }, account), []);
   }
-  for (const sources of [files, [fileFor([sub]), files[1]], [fileFor([{ ...sub, status: 'VALID' }]), files[1]]]) {
+  const incomplete = fileFor([sub, { auto_renew: true }]);
+  assert.equal(subscriptionTermsFor(source(incomplete), account).length, 2);
+  const probed = { ...account };
+  rememberZaiTerms(probed, [{ autoRenew: true, nextRenewal: '2999-04-23', actualPrice: 17 }]);
+  assert.equal(subscriptionTermsFor(source(incomplete), probed)[0].nextRenewal, '2999-04-23');
+  for (const sources of [files, [fileFor([sub]), files[1]], [fileFor([{ ...sub, status: 'VALID' }]), files[1]],
+    [incomplete, files[1]]]) {
     const ui = { subscriptionRegistries: sources.map(file => ({ file })) };
     assert.deepEqual(subscriptionTermsFor({ ui }, account).map(row => row.nextRenewal), ['2999-04-23']);
   }
