@@ -467,7 +467,7 @@ export class Prober {
   /** OUTSIDE-USAGE DETECTOR (2026-10-27), hourly per account: fetch z.ai's own
    *  hourly model-call counts for the account and compare with what the pool sent
    *  in the same complete hours. A divergent account (key used by someone else —
-   *  measured 2026-08-10→10-26: 45,155 outside calls on max+1) is recorded on the
+   *  measured 2026-08-10→10-26: 45,155 outside calls on one account) is recorded on the
    *  account (reset-card policy R7 refuses to feed it) and logged ONCE per
    *  transition, never per sweep. Disabled accounts are never checked: someone
    *  else legitimately using the key is WHY the account is benched. */
@@ -732,7 +732,7 @@ export class Prober {
     // Subscription latched org-disabled (account-manager recordProbeError): the quota
     // endpoint 403s before answering anything, so probing is pure waste until the org
     // accepts OAuth again. Skipping also stops the every-60s hammer that ran 700+ times
-    // on 2solarmax@ between 2026-09-18 and 09-20.
+    // on one account between 2026-09-18 and 09-20.
     // SELF-CLEAR RECHECK (2026-10-08): the latch used to be terminal — the account was
     // skipped here AND by ensureTokenFresh, so a single transient org-403 benched a live
     // subscription until manual re-auth. Recheck it at a low cadence: a 200 clears the

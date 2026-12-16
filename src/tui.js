@@ -202,7 +202,7 @@ function cellsPad(text, w) {
 // the header labels stay aligned with the columns they name. The Account/Provider/
 // Status/MRst/ARst/Quota start offsets are pure functions of these widths +
 // the 4-col row prefix, independent of the quota-bar width.
-const NAME_W = 20;         // a.name.slice(0, NAME_W).padEnd(NAME_W) — fits a full email like 2solarmax@gmail.com (19)
+const NAME_W = 20;         // a.name.slice(0, NAME_W).padEnd(NAME_W) — fits a full email like example@example.org (19)
 const CACHE_W = 8;
 // On an 80-column display retain the reset and quota readings by shortening the name.
 // The analytics detail always displays the full name. Wider terminals show all 20 characters.
@@ -269,7 +269,7 @@ const fiveHourColSpan = W => (show5hColumn(W) ? FIVE_HOUR_RST_W + 1 : 0);
 const PERSON_COLS = [
   { key: 'assigned', label: 'Assigned to', w: 13 },   // name, then ' only' when exclusive
   { key: 'usedBy', label: 'Used by', w: 22 },         // 'alice, bob (borrowed)'
-  { key: 'renewal', label: 'Next renewal', w: 16 },   // '2027-01-14', or '2026-11-02 stale'
+  { key: 'renewal', label: 'Next renewal', w: 16 },   // date, 'date stale', 'Ends date' or 'Ended date'
   { key: 'charge', label: 'Next charge', w: 11 },     // 'USD 200'
 ];
 
@@ -648,20 +648,32 @@ function nextTerm(terms, now) {
   return past.length ? { term: past[0], stale: true } : null;
 }
 
-/** 'Next renewal' cell: the date, or 'date stale' when it has already passed (the source was not
- *  updated; an upcoming date it is not). Same word as the probe note ("stale") on the same row. */
-function renewalCell(terms, now, w) {
-  const next = nextTerm(terms, now);
-  if (!next) return noData(w);
-  return rpad(next.stale ? gray(`${next.term.nextRenewal} stale`) : next.term.nextRenewal, w);
+/** An account-wide “No charge” needs a known end date for every plan. */
+function endingTerm(terms, now) {
+  if (!Array.isArray(terms) || !terms.length || terms.some(t => t?.nextRenewal || typeof t?.endsOn !== 'string')) return null;
+  const term = terms.reduce((a, b) => a.endsOn < b.endsOn ? b : a);
+  return { term, ended: term.endsOn < new Date(now).toISOString().slice(0, 10) };
 }
 
-/** 'Next charge' cell: the price of that subscription with its currency ('USD 200'), the renew price
- *  when the source has one. Empty when the price is unknown: a default plan price is never shown. */
+/** A dated renewal, even stale, takes precedence over an end date. */
+function renewalCell(terms, now, w) {
+  const next = nextTerm(terms, now);
+  if (next) return rpad(next.stale ? gray(`${next.term.nextRenewal} stale`) : next.term.nextRenewal, w);
+  const end = endingTerm(terms, now);
+  if (!end) return noData(w);
+  return rpad(end.ended ? gray(`Ended ${end.term.endsOn}`) : `Ends ${end.term.endsOn}`, w);
+}
+
+/** Show a renewal amount, “No charge” for confirmed end dates, or a dash for unknowns. */
 function chargeCell(terms, now, w) {
   const next = nextTerm(terms, now);
-  const price = next?.term.price;
-  if (!next || !Number.isFinite(price)) return noData(w);
+  if (!next) {
+    const end = endingTerm(terms, now);
+    if (!end) return noData(w);
+    return rpad(end.ended ? gray('No charge') : 'No charge', w);
+  }
+  const price = next.term.price;
+  if (!Number.isFinite(price)) return noData(w);
   const text = clipText([next.term.currency, price].filter(x => x != null).join(' '), w);
   return rpad(next.stale ? gray(text) : text, w);
 }
@@ -808,7 +820,7 @@ function loadText(load) {
 /** The usage CAP is an account PROPERTY, not a state — so it renders whenever one
  *  is set, on every account type, whatever the account is doing. It previously
  *  lived inline in the provider branch only, so the OAuth account the feature was
- *  built for (max@gomokka.com) showed no cap anywhere: reported 2026-08-27, "I need
+ *  built for showed no cap anywhere: reported 2026-08-27, "I need
  *  to be able to see whether an account has a cap or not." Yellow while the cap is
  *  actively holding traffic back, dim otherwise. */
 function capText(a, benched, am) {
@@ -1134,7 +1146,7 @@ export function applyProviderEnabledToConfig(config, name, enabled) {
   return { changed: true, previous };
 }
 
-export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm, cellWidth, sliceCells, protectedNoteWidth, joinTails, barLayoutWithoutPerson, fixedStart };
+export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart, personCols, personColSpan, personCells, assignedCell, usedByCell, renewalCell, chargeCell, nextTerm, endingTerm, cellWidth, sliceCells, protectedNoteWidth, joinTails, barLayoutWithoutPerson, fixedStart };
 
 function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -4107,7 +4119,7 @@ export class TUI {
       if (showBoth) {
         // "no weekly cap on this plan" is a DIFFERENT state from "not read yet", and
         // both render as an empty bar. Say which, so a healthy uncapped account
-        // (privacy@gomokka.com, measured 2026-08-06) doesn't read as broken.
+        // (measured 2026-08-06) doesn't read as broken.
         bars.push((r2 == null && q.weeklyAbsent)
           ? `${l2} ${emptyBar('none', bw)}`
           : `${l2} ${bar(r2, bw, t2)}`);
@@ -4669,10 +4681,17 @@ export class TUI {
       }
       out.push('', bold(heading));
       if (!terms.length) out.push(dim(' No subscription terms configured.'));
-      for (const term of terms) {
+      for (const [index, term] of terms.entries()) {
+        const prefix = terms.length > 1 ? ` Plan ${index + 1} · ` : ' ';
         const amount = term.price != null ? [term.currency, term.price].filter(x => x != null).join(' ') : '';
-        if (amount || term.cadence) out.push(' ' + [amount, term.cadence].filter(Boolean).join(' · '));
-        if (term.nextRenewal) out.push(' Next renewal  ' + term.nextRenewal);
+        const details = [amount, term.cadence].filter(Boolean).join(' · ');
+        if (details) out.push(prefix + details);
+        const indent = details ? ' ' : prefix;
+        if (term.nextRenewal) out.push(indent + 'Next renewal  ' + term.nextRenewal);
+        else if (term.endsOn) {
+          const label = term.endsOn < new Date().toISOString().slice(0, 10) ? 'Ended' : 'Ends';
+          out.push(`${indent}${label.padEnd(14)}${term.endsOn} · auto-renew off, no charge`);
+        } else if (!details) out.push(prefix + 'Billing details unknown');
       }
     }
     return out;
@@ -4787,7 +4806,7 @@ export class TUI {
       // estimate — its slope median when it has segments, else the whole-window
       // absolute (tokens÷util) when the ledger provably watched from the window
       // start. The closed median is what Med-all shows; repeating it in Current hid
-      // the running week (kira showed 1.1B while its live week held 3.5B).
+      // the running week (one row showed 1.1B while its live week held 3.5B).
       // RED-TEAM F1 (2026-11-18): the same floors the ledger applies — a low-fullness
       // window (tokens÷1% = 100x rounding noise) and a late-joined window (an
       // understating lower bound) must NOT render; history shows instead. Mirrors
@@ -4834,8 +4853,8 @@ export class TUI {
       // month of subscription actually buys. '--' until a tank reading AND a price exist.
       const sesTankObj = this.am.capacityTank?.(i, 'ses');
       // Weekly-plan accounts: a measured weekly tank, or the derived form ses × 5.5 —
-      // MEASURED weekly tanks run 5-7× the 5h tank (2026-10-31: glm1 1.27M→8.58M,
-      // glm2 1.26M→6.85M, max+4 1.53M→7.21M): the weekly window holds ~5 full 5h
+      // MEASURED weekly tanks run 5-7× the 5h tank (2026-10-31: 1.27M→8.58M,
+      // 1.26M→6.85M, 1.53M→7.21M): the weekly window holds ~5 full 5h
       // refills, not 33.6. The owner caught the ×33.6 error here ("your math seems
       // completely off"). weeklyAbsent plans (no weekly limit at all) keep ×33.6.
       const WK_PER_SES = 5.5;

@@ -2,7 +2,7 @@
 //
 // The pool knows every request IT sends per account; z.ai counts EVERY request
 // against the account, including ones sent by anyone else holding the same API
-// key. From 2026-08-10 to 2026-10-26 an outside holder of max+1's key burned its
+// key. From 2026-08-10 to 2026-10-26 an outside holder of one key burned its
 // weekly quota and all three reset cards (final week: 45,155 z.ai calls vs 1,682
 // pool sends) and nothing in the pool could see it — the owner spotted it by
 // accident. This module compares, per account, z.ai's hourly call counts (monitor
@@ -11,8 +11,8 @@
 //
 // Why REQUESTS per HOUR, not tokens per day: the pool's token ledger excludes
 // cached input that z.ai bills, so even a clean account reads ~200x apart on
-// tokens (measured: glm1 3.43B z.ai vs 15.6M ledger). Request counts on a clean
-// account agree to ~1.1x (glm1, 2026-10-23..27). Counting only hours the pool was
+// tokens (measured: 3.43B z.ai vs 15.6M ledger). Request counts on a clean
+// account agree to ~1.1x (2026-10-23..27). Counting only hours the pool was
 // up means a restart or an update cutover can never manufacture a false alarm.
 //
 // z.ai's monitor labels hours in UTC+8 ("2026-10-24 12:00" = 04:00Z).

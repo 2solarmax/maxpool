@@ -25,7 +25,7 @@ const DEFAULT_PROJECT = process.env.MAXPOOL_GCP_PROJECT || 'mokka-business-autom
 // interpreter start + an ADC round-trip), and running them CONCURRENTLY makes it
 // worse, not better: measured 2026-08-10, 5 secrets in parallel → 3 of 5 hit the
 // 45s timeout; the same 5 sequentially → 4 of 5. Either way providers boot as
-// "secret-unresolved", which is what stranded `kimi max@gomokka.com` and let the
+// "secret-unresolved", which stranded a Kimi account and let the
 // header path create a duplicate `kimi-fallback` row beside it.
 //
 // The workspace already maintains a local plaintext cache of these same secrets

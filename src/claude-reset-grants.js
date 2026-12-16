@@ -110,7 +110,7 @@ export function normalizeGrant(raw, now = Date.now()) {
   const resetsLeft = Number(g.resets_left ?? g.resetsLeft);
   if (!Number.isFinite(resetsTotal) || resetsTotal < 1) return null;
   // resets_left:0 = SPENT (live 2026-09-30: the opus55-launch grant on
-  // max@gomokka.com shows resets_total:1, resets_left:0, usable_now:false — already
+  // one account shows resets_total:1, resets_left:0, usable_now:false — already
   // consumed at the Opus 5.5 launch). Keep it OUT of the claimable list; the LIST
   // still surfaces it so the TUI can show the spent history if wanted.
   if (!Number.isFinite(resetsLeft) || resetsLeft < 1) return null;
@@ -230,7 +230,7 @@ export async function claimResetGrant(accessToken, grantId, { signal, requestId,
       if (!prof.ok) return { ok: false, error: `profile HTTP ${prof.status}`, status: prof.status };
       const body = await prof.json();
       // The profile returns `organization` (SINGULAR object) — measured live on
-      // maxim.krasnykh@gmail.com 2026-10-09: {account, organization, application}.
+      // a personal account 2026-10-09: {account, organization, application}.
       // v1.24.0-12 read only the plural `organizations` array (null for personal
       // accounts), so EVERY cedar_ember claim on a personal account failed with
       // 'no oauth organization' while the account sat exhausted with a usable reset
