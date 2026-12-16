@@ -1,0 +1,112 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AccountManager } from '../src/account-manager.js';
+import { Prober } from '../src/prober.js';
+import { createProxyServer } from '../src/server.js';
+
+// Exercise the real proxy and the provider parsers. Only the test client can open a socket.
+async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0 } = {}) {
+  const am = new AccountManager([], 0.9);
+  am.loadConfigProviders([{ name: 'fixture', provider: 'zai', token: 'fixture' }]);
+  const [a] = am.accounts;
+  const state = { used, cards, posts: [], turns: 0, reads: 0, lists: 0, unexpected: [] };
+  const reset = Date.now() + 2 * 3600_000;
+  const stamp = new Date(reset + offset + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ');
+  const client = globalThis.fetch;
+  const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/v1/messages')) {
+      state.turns++;
+      if (!state.posts.length) return json({ error: { type: 'rate_limit_error', code,
+        message: `[${code}][Usage limit reached. Your limit will reset at ${stamp}][fixture]` } }, 429);
+      return json({ id: 'msg_1', type: 'message', role: 'assistant', model: 'glm-5.3', content: [{ type: 'text', text: 'ok' }],
+        stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } });
+    }
+    if (path.endsWith('/usage/quota/limit')) {
+      state.reads++;
+      const limits = [{ type: 'TOKENS_LIMIT', unit: 3, percentage: state.used, nextResetTime: state.reset ?? reset }];
+      if (weekly != null) limits.push({ type: 'CREDIT_LIMIT', unit: 6, percentage: weekly, nextResetTime: reset + 86400_000 });
+      return json({ code: 200, data: { limits } });
+    }
+    if (path.endsWith('/customer-package-reset/list')) {
+      state.lists++;
+      const fiveHourResets = Array.from({ length: state.cards }, (_, i) => ({ recordId: i + 1, grantType: 'DIRECT',
+        expireTime: `2099-12-2${5 - i} 12:00:00`, available: true }));
+      fiveHourResets.push({ recordId: 7, grantType: 'DIRECT', expireTime: '2020-01-01 11:30:00', available: false });
+      return json({ code: 200, data: { fiveHourResets, weekResets: [] } });
+    }
+    if (path.endsWith('/customer-package-reset/use') && init.method === 'POST') {
+      const post = JSON.parse(init.body);
+      state.posts.push(post);
+      state.cards--;
+      state.used = 0;
+      state.reset = reset + 3 * 3600_000;
+      return json({ code: 200, success: true, data: post.recordId });
+    }
+    state.unexpected.push(path);
+    throw Error('unexpected network call');
+  };
+  a._subsCheckedAt = Date.now();
+  a._outsideCheckedAt = Date.now();
+  const prober = new Prober(am, { log() {} });
+  const pending = [];
+  am.providerReactiveReset = (account, now, window) => {
+    const work = window === '5h' ? prober.checkFiveHourNow(account, now) : prober.redeemWeeklyCardNow(account, now);
+    pending.push(work);
+    return work;
+  };
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'fixture' }, queue: { enabled: false } });
+  t.after(() => {
+    globalThis.fetch = client;
+    proxy.close();
+    proxy.closeAllConnections();
+    assert.deepEqual(state.unexpected, []);
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  async function send() {
+    const res = await client(`http://127.0.0.1:${proxy.address().port}/v1/messages`, { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-maxpool-api-key': 'fixture', 'x-maxpool-profile': 'all', 'x-maxpool-provider': 'zai' },
+      body: JSON.stringify({ model: 'claude-sonnet-5-5', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }) });
+    await res.text();
+    await Promise.all(pending);
+    return res.status;
+  }
+  return { a, state, prober, send };
+}
+
+test('GLM: five-hour refusal checks the actual window immediately, redeems once and restores service', async t => {
+  const { a, state, send } = await rig(t, { cards: 2 });
+  assert.equal(await send(), 429);
+  assert.equal(state.turns, 1, 'provider actually refused');
+  assert.equal(state.posts.length, 1, 'one card before the scheduled sweep');
+  assert.deepEqual(state.posts.map(p => [p.resetType, p.recordId, p.grantType]), [['FIVE_HOUR', 2, 'DIRECT']]);
+  assert.equal(a.quota.weeklyAbsent, true);
+  assert.equal(a.quota.providerSes, 0);
+  assert.equal(a.resetCards.fiveHour.length, 1);
+  assert.equal(a.rateLimitedUntil, null);
+  assert.equal(await send(), 200);
+  assert.equal(state.turns, 2);
+});
+
+test('GLM: a card arriving after refusal is picked up by the normal sweep', async t => {
+  const { a, state, prober, send } = await rig(t, { cards: 0 });
+  assert.equal(await send(), 429);
+  assert.equal(state.turns, 1);
+  assert.equal(state.posts.length, 0);
+  state.cards = 1;
+  await prober.probeProvider(a);
+  assert.equal(state.posts.length, 1);
+  assert.equal(await send(), 200);
+});
+
+for (const [label, opts] of [['short throttle', { code: '1302' }], ['monthly or unspecified', { code: '1310' }],
+  ['not full', { used: 55 }], ['week also full', { weekly: 100 }], ['different window', { offset: -3600_000 }]]) {
+  test(`GLM refuses without spending a session card: ${label}`, async t => {
+    const { state, send } = await rig(t, opts);
+    assert.equal(await send(), 429);
+    assert.equal(state.turns, 1);
+    assert.equal(state.posts.length, 0);
+    if (opts.code) assert.equal(state.reads, 0);
+  });
+}
