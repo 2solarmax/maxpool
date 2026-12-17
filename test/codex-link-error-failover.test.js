@@ -16,6 +16,7 @@ const { listen, close, bigBody, captureLog, mirror } = await import('./link-fixt
 // turn to the other Codex account instead of showing the first account's error. Loopback fixtures only: two
 // real MaxPool proxies (a Mac and a cloud) and one fake Codex upstream.
 const REPLAY_HEADER = 'x-maxpool-codex-replay';
+const REPLAY_PATH = '/maxpool/codex/link/v1/replay/v1/messages';
 const TIMEOUT = { timeout: 30_000 };
 const ALL = { 'x-maxpool-profile': 'all' };
 const BODY = bigBody(260_000, true);
@@ -103,13 +104,16 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
   });
   // Record what the cloud receives; `gate` may refuse a request before the pool sees it.
   const seen = [];
+  const paths = [];
   const wire = [];
   const optIns = [];
   const offers = [];
   const handler = cloudServer.listeners('request')[0];
   cloudServer.removeAllListeners('request');
   cloudServer.on('request', (req, res) => {
-    if (req.url.startsWith('/v1/messages')) {
+    const path = req.url.split('?', 1)[0];
+    if (path === '/v1/messages' || path === REPLAY_PATH) {
+      paths.push(path);
       seen.push(req.headers['x-maxpool-pin-account']);
       wire.push(req.headers['content-encoding'] || null);
       optIns.push(req.headers[REPLAY_HEADER] ?? null);
@@ -132,7 +136,7 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
     ...(macRetry ? { retry: macRetry } : {}) });
   const port = await listen(macServer);
   t.after(() => close(macServer));
-  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, searches, seen, wire, optIns, offers };
+  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, searches, seen, paths, wire, optIns, offers };
 }
 
 async function turn(port, { session = 'sess-codex', body = BODY, signal } = {}) {
@@ -475,6 +479,68 @@ test('a timeout on the alternate cannot cause a second send to that account', TI
   assert.equal(out.headers.get(REPLAY_HEADER), null);
   await released(h);
 });
+
+for (const legacy of [true, false]) {
+  test(`a Codex replay across links ${legacy ? 'never executes on a legacy worker' : 'answers once on an upgraded worker'}`, TIMEOUT, async t => {
+    const queue = { streamForwardGraceMs: 20_000 };
+    const [original, alternate] = ROWS;
+    const h = await pools(t, { accounts: [original], script: ['ok', '502'], macQueue: queue, cloudQueue: queue });
+    const before = await warmUp(h);
+    const slowMs = 12_000;
+    if (legacy) {
+      const { UPSTREAM_TTFB_MS, BIG_PROMPT_BYTES } = __serverTest.ttfbKnobs();
+      assert.ok(Buffer.byteLength(BODY) >= BIG_PROMPT_BYTES && UPSTREAM_TTFB_MS < slowMs,
+        'the legacy script makes an ordinary Messages request eligible for a real first-byte retry');
+    }
+    const peer = await pools(t, { accounts: [alternate], cloudQueue: queue,
+      script: legacy ? [{ after: slowMs, mode: 'ok' }, 'ok'] : ['ok'],
+      gate: legacy ? (req, res) => {
+        if (req.method === 'POST' && req.url.split('?', 1)[0] === REPLAY_PATH) {
+          // v1.24.144's native peer router rejects unknown operations before dispatch.
+          req.resume();
+          res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ error: { message: 'Unknown native Codex operation.', type: 'not_found', code: 'not_found' } }));
+          return true;
+        }
+        // Ordinary Messages ignores spent on the old worker. Let its real handler
+        // hit a first-byte timeout and retry the same account if the edge uses this path.
+        if (req.headers[REPLAY_HEADER] === 'spent') delete req.headers[REPLAY_HEADER];
+        return false;
+      } : undefined,
+    });
+    const originalLink = h.mac.poolLinks[0];
+    const peerLink = new PoolLink({ name: 'alternate', url: `http://127.0.0.1:${peer.cloudPort}`, key: 'mp-edge' });
+    await peerLink.poll();
+    h.mac.setPoolLinks([originalLink, peerLink]);
+    assert.equal(mirror(h.mac, original)?.remote.link, originalLink);
+    assert.equal(mirror(h.mac, alternate)?.remote.link, peerLink);
+
+    let out;
+    const lines = await captureLog(async () => { out = await turn(h.port); });
+    // Check upstream hits first: an ordinary Messages replay to the old worker can
+    // send twice, even though the edge issued only one HTTP request to that worker.
+    assert.deepEqual(peer.hits, legacy ? [] : [alternate], 'the alternate must not exceed its replay budget');
+    assert.deepEqual(h.hits.slice(before), [original], 'only the original account hits Codex on the first link');
+    assert.deepEqual(h.paths, ['/v1/messages', '/v1/messages'], 'warm-up and original attempt use ordinary Messages');
+    assert.deepEqual(h.seen, [original, original], 'the 502 came from the warm pin');
+    assert.equal(moves(lines, 'remote-502'), 1, 'the real upstream 502 moved the turn once');
+    assert.deepEqual(h.optIns, ['1', '1']);
+    assert.deepEqual(peer.paths, [REPLAY_PATH], 'exactly one alternate send, only on the reserved path');
+    assert.deepEqual(peer.seen, [alternate]);
+    assert.deepEqual(peer.optIns, ['spent']);
+    assert.deepEqual(peer.offers, [[]], 'the replay remains a single pin');
+    if (legacy) {
+      if (out.status >= 400) assert.ok(JSON.parse(out.text).error, 'the client sees one JSON error response');
+      else assert.equal(count(out.text, 'event: error\n'), 1, 'the client sees one SSE error');
+      assert.doesNotMatch(out.text, /event: message_start|event: message_stop|codex-fixture-answer/);
+    } else {
+      answeredOnce({ ...h, hits: [...h.hits.slice(before), ...peer.hits],
+        upstreamHeaders: [...h.upstreamHeaders, ...peer.upstreamHeaders] }, out);
+    }
+    assert.equal(out.headers.get(REPLAY_HEADER), null);
+    await Promise.all([released(h), released(peer)]);
+  });
+}
 
 for (const [label, first] of [['after a cloud ping', { after: 500, mode: '502' }], ['after a 503', 'unavailable']]) {
   test(`cloud retains its negotiated recovery budget ${label}`, TIMEOUT, async t => {
