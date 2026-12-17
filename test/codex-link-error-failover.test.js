@@ -41,6 +41,7 @@ const FAILURES = {
 };
 const MODES = {
   ok: { sse: OK },
+  unavailable: { status: 503, json: { error: { type: 'server_error', message: ORIGINAL } } },
   bad: { status: 400, json: { type: 'error', error: { type: 'invalid_request_error', message: ORIGINAL } } },
   started: { sse: SSE('response.created', { response: { id: 'resp_started' } })
     + SSE('response.output_text.delta', { item_id: 'item', delta: 'partial-output' })
@@ -473,16 +474,20 @@ test('a timeout on the alternate cannot cause a second send to that account', TI
   await released(h);
 });
 
-test('a cloud that committed a ping retains its own negotiated recovery budget', TIMEOUT, async t => {
-  const h = await pools(t, { accounts: [...ROWS, 'codex c'],
-    script: ['ok', { after: 500, mode: '502' }, '502', 'ok'], cloudQueue: { streamForwardGraceMs: 30 } });
-  await warmUp(h);
-  const out = await turn(h.port, { body: bigBody(275_000, true), session: 'fresh-committed' });
-  assert.equal(h.offers[1].length, 3);
-  assert.equal(h.seen.length, 2, 'one warm-up, one edge request with no edge replay');
-  assert.equal(new Set(h.hits.slice(1)).size, 3, 'ordinary cloud retries use distinct offered accounts');
-  assert.match(out.text, /event: ping[\s\S]*codex-fixture-answer/);
-  assert.equal(count(out.text, 'event: message_stop'), 1);
-  assert.doesNotMatch(out.text, /event: error/);
-  await released(h);
-});
+for (const [label, first] of [['after a cloud ping', { after: 500, mode: '502' }], ['after a 503', 'unavailable']]) {
+  test(`cloud retains its negotiated recovery budget ${label}`, TIMEOUT, async t => {
+    const committed = first !== 'unavailable';
+    const h = await pools(t, { accounts: [...ROWS, 'codex c'],
+      script: ['ok', first, '502', 'ok'], cloudQueue: { streamForwardGraceMs: committed ? 30 : 10_000 } });
+    await warmUp(h);
+    const out = await turn(h.port, { body: bigBody(275_000, true), session: 'fresh-committed' });
+    assert.equal(h.offers[1].length, 3);
+    assert.equal(h.seen.length, 2, 'one warm-up, one edge request with no edge replay');
+    assert.equal(new Set(h.hits.slice(1)).size, 3, 'ordinary cloud retries use distinct offered accounts');
+    assert.equal(out.text.includes('event: ping'), committed);
+    assert.equal(count(out.text, ANSWER), 1);
+    assert.equal(count(out.text, 'event: message_stop'), 1);
+    assert.doesNotMatch(out.text, /event: error/);
+    await released(h);
+  });
+}
