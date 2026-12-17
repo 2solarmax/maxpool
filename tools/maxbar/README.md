@@ -14,7 +14,8 @@ Ported from Max's personal SleepMenu; the hotspot name is now per-user configura
 | Excluded Wi-Fi networks | Menu → "Excluded Wi-Fi networks" → "Add network…": type a name (it need not be in range or remembered) or pick one macOS remembers. Maxbar never picks an excluded network when it looks for a backup or leaves the phone. If only excluded networks are in range, it falls through to the phone hotspot, but only when Auto-join is on, the outage persists, Stay awake mode is on and a hotspot name is set (otherwise it just keeps looking). Matching ignores case (accents count: "Café" and "Cafe" are different networks). At most 256 networks; a damaged entry in the saved list is skipped and logged without dropping the others. The list lives in Maxbar's own preferences (`excludedWiFiNetworks`). An exclusion never disconnects you by itself, but Maxbar's outage handling can still move you off a network that has lost internet. It does **not** change macOS's own auto-join or the Wi-Fi menu, so macOS can still join an excluded network on its own, including when Maxbar switches Wi-Fi off and on (lid closed on the phone hotspot, reconnecting the hotspot). To keep macOS off a network, turn off "Auto-Join" for it in System Settings → Wi-Fi → Details |
 | Toggle sleep | Click menu icon → "Stay awake (sleepoff)" / "Allow sleep (sleepon)". Runs the exact two passwordless-sudo commands granted by `/etc/sudoers.d/sleep-control` (template: `sudoers-example` in this folder) |
 | Icon | coffee cup = staying awake, z's = normal sleep |
-| Auto-join hotspot | Every 15s the app checks real internet access (Apple's captive-portal test, not just "has a Wi-Fi address"). Only in stay-awake mode, and only after you set your hotspot name; after ~30s with no internet it dials the phone, retrying every 15s. If the Wi-Fi radio was switched off, it switches it back on first |
+| Auto-join hotspot | In stay-awake mode, Maxbar tries saved Wi-Fi before the phone. It waits for two failed internet checks with no Wi-Fi link or four on the same connected network. When a VPN carries traffic and Wi-Fi stays connected, failed checks alone do not trigger a switch. If the route changes, Maxbar checks again before acting. |
+| Return to Wi-Fi | After an automatic hotspot join, Maxbar checks for saved Wi-Fi about once a minute. It matches the full scan first and uses directed lookups for hidden names or missing matches. Set `preferredWiFiSSID` in the app’s local defaults to prioritize a saved network. Exclusions and retry delays still apply. A manual “Join hotspot now” stays in effect until the Mac leaves the phone. |
 | "Join hotspot now" | Manual join from the menu. Up to 4 tries 8s apart; ⏳ shows in the menu bar while it works; a notification on success/give-up (if notifications are allowed in System Settings) |
 | Wake the phone | Every join first wakes the iPhone hotspot over Bluetooth — the same private Sharing.framework call (`SFRemoteHotspotSession enableHotspotForDevice:`) the Wi-Fi menu's Personal Hotspot entry makes — and joins with the password the phone hands back (never logged). This is what fixes "Could not find network" / `-3900 tmpErr` on an idle phone |
 | Radio refresh | After ~2 min of failed dials, Wi-Fi is switched off/on for a fresh scan |
@@ -100,7 +101,7 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
 
 ## Log
 
-`~/Library/Logs/Maxbar.log` — Wi-Fi-loss events, join attempts, toggles.
+`~/Library/Logs/Maxbar.log` — Wi-Fi-loss events, tunnel holds, scan counts, eligible networks, cancelled switches, join attempts and toggles.
 
 ## Revert
 

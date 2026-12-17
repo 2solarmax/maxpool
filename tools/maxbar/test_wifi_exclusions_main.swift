@@ -166,6 +166,86 @@ do {
     for n in excl { _ = s.add(n) }
     check(inRange.allSatisfy { s.contains($0) == held.contains($0) }, "store.contains agrees with the filter")
 }
+// Return to Wi-Fi: names heard in the full scan, in saved order (seen 2026-12-16: the
+// scan heard a saved network while every by-name lookup came back empty).
+do {
+    let found = rememberedMatches(saved: [car, home, "Missing"], seen: [home, "Unknown", car])
+    check(found == [car, home], "saved networks heard in the scan, in saved order")
+    check(rememberedMatches(saved: [home], seen: ["Unknown"]).isEmpty, "never picks a network that is not saved")
+    check(rememberedMatches(saved: [home], seen: []).isEmpty, "nothing heard, nothing found")
+    check(eligibleWiFiCandidates(inRange: found, current: nil, cooldown: [], excluded: [car]) == [home],
+          "exclusions still apply to scan matches")
+}
+// Reading the Wi-Fi link and the internet route apart (real ipconfig/route shapes).
+do {
+    let summary = "<dictionary> {\n  BSSID : <redacted>\n  InterfaceType : WiFi\n  Router : 192.0.2.1\n  SSID : <redacted>\n}"
+    let p = WiFiPath.parse(summary: summary, route: "   route to: 1.1.1.1\n  gateway: 10.8.0.1\n  interface: utun6\n")
+    check(p == WiFiPath(associated: true, router: "192.0.2.1", route: "utun6", nextHop: "10.8.0.1"), "parses link, Wi-Fi router and VPN route")
+    check(p.viaTunnel && !p.isPhone, "VPN over home Wi-Fi is not the phone")
+    let off = WiFiPath.parse(summary: "<dictionary> {\n  BSSID : <redacted>\n  InterfaceType : WiFi\n}", route: "")
+    check(!off.associated && off.router == nil && off.route == nil, "BSSID alone is not associated")
+    let phoneVPN = WiFiPath(associated: true, router: "172.20.10.1", route: "utun2")
+    check(phoneVPN.isPhone, "VPN over the phone is still the phone")
+    check(!WiFiPath(associated: true, router: "172.20.100.1", route: "en0").isPhone, "a similar address is not tethering")
+    check(!WiFiPath(associated: false, router: "172.20.10.1", route: "en0").isPhone, "a stale router without a link is not the phone")
+}
+// A connected link, a tunnel taking the route, then a teardown mid-check.
+do {
+    let wifi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
+    let vpn = WiFiPath(associated: true, router: "192.0.2.1", route: "utun6")
+    let lost = WiFiPath(associated: false, router: nil, route: nil)
+    var g = OutageGate()
+    for _ in 0..<8 { g.observe(before: vpn, after: vpn, online: false) }
+    check(!g.due && g.failures == 0, "tunnel failure is not Wi-Fi loss")
+    g.observe(before: vpn, after: wifi, online: false)
+    check(g.failures == 0, "discard check spanning tunnel teardown")
+    for _ in 0..<3 { g.observe(before: wifi, after: wifi, online: false) }
+    check(!g.due, "three failures on the new route are not enough while associated")
+    g.observe(before: wifi, after: wifi, online: false)
+    check(g.due, "lasting ordinary Wi-Fi outage still reaches the phone")
+    g.observe(before: wifi, after: wifi, online: true)
+    check(!g.due && g.failures == 0, "recovery clears the clock")
+    g.observe(before: lost, after: lost, online: false)
+    check(!g.due, "one disconnected poll is insufficient")
+    g.observe(before: lost, after: lost, online: false)
+    check(g.due, "physical link loss: due after two checks")
+    g.observe(before: nil, after: nil, online: false)
+    check(!g.due && g.failures == 0, "unreadable path is not a disconnection")
+    check(!wifi.mayDial(on: vpn, online: false), "cancel if VPN starts during scan or wake")
+    check(!vpn.mayDial(on: wifi, online: false), "cancel if VPN ends during scan or wake")
+    check(!wifi.mayDial(on: wifi, online: true), "cancel after recovery")
+    check(wifi.mayDial(on: wifi, online: false), "unchanged outage can proceed")
+    let tether = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    check(tether.mayDial(on: tether, online: true, replacingPhone: true), "stable phone can be replaced")
+    check(!tether.mayDial(on: vpn, online: true, replacingPhone: true), "phone replacement also checks the route after wake")
+    var split = wifi
+    split.vpnServiceActive = WiFiPath.activeVPN(in: "* (Connected) id VPN (example)") == true
+    check(split.protectedByTunnel && !split.viaTunnel, "connected split VPN protects physical Wi-Fi")
+    check(WiFiPath.activeVPN(in: "* (Disconnected) id VPN (example)") == false, "an idle VPN profile does not block handoff")
+    check(WiFiPath.activeVPN(in: "* (Connecting) id VPN (example)") == true, "protect tunnel setup")
+    check(!wifi.mayDial(on: split, online: false), "cancel pending dial when a split VPN starts")
+    check(WiFiPath.activeVPN(in: "", status: 1) == nil, "failed VPN read is not an inactive VPN")
+    check(WiFiPath.activeVPN(in: "partial", status: 9) == nil, "discard partial VPN status on timeout")
+    check(WiFiPath.activeVPN(in: "") == nil, "empty service output is unknown")
+    var alternate = wifi
+    alternate.nextHop = "192.0.2.9"
+    check(!wifi.mayDial(on: alternate, online: false), "changed route on the same interface cancels a dial")
+    var trial = wifi
+    trial.wifiAddresses = ["192.0.2.42", "2001:db8::42"]
+    check(trial.canVerifyTrial(source: "2001:db8::42"), "an IPv6 Wi-Fi probe verifies the trial")
+    check(!trial.canVerifyTrial(source: "2001:db8::10"), "reject unrelated IPv6 sources")
+    check(!trial.canVerifyTrial(source: "198.51.100.1"), "an Ethernet probe cannot certify Wi-Fi even with a Wi-Fi default")
+    check(!trial.canVerifyTrial(source: nil), "unknown source does not certify Wi-Fi")
+    check(trial.canVerifyTrial(source: "192.0.2.42"), "probe from Wi-Fi can verify its trial")
+    let lostVPN = WiFiPath(associated: false, router: nil, route: "utun1")
+    for _ in 0..<2 { g.observe(before: lostVPN, after: lostVPN, online: false) }
+    check(g.due, "stale tunnel does not mask a lost physical link")
+    let moved = WiFiPath(associated: true, router: wifi.router, route: wifi.route, channel: 44)
+    g.observe(before: moved, after: moved, online: false)
+    check(g.failures == 1, "new link gets its own outage clock")
+    check(rememberedMatches(saved: [car, home], seen: [home, car], preferred: home) == [home, car], "local preference wins")
+    check(rememberedMatches(saved: [car], seen: [home, car], preferred: home) == [car], "priority cannot add unsaved networks")
+}
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)
