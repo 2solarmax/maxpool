@@ -72,6 +72,8 @@ test('private cadence and currency determine cost, including first-week accounts
       assert.match(row, /\$0\.023/);
     }
   }
+  const quote = registry(t, [{ cycle: 'monthly', renew_price: 100, currency: 'USD' }]);
+  assert.match(codex(page(am, quote)), /quote \$100\/mo/);
   const euro = { cycle: 'annual', currency: 'EUR', price: 1200 };
   assert.match(codex(page(am, registry(t, [euro]))), /€1200\/yr.*€0\.023/);
   assert.doesNotMatch(codex(page(am, registry(t, [euro], 'another'))), /€|\$/);
@@ -88,7 +90,7 @@ test('private cadence and currency determine cost, including first-week accounts
 });
 
 test('5h-only row scales live, last, recent and all independently, leaving the sample count alone', () => {
-  const am = new AccountManager([{ type: 'provider', name: 'short', provider: 'zai', profiles: ['all'] }], 0.9);
+  const am = new AccountManager([{ type: 'provider', name: 'short', provider: 'zai', authToken: 'fixture', profiles: ['all'] }], 0.9);
   const a = am.accounts[0]; a.quota.weeklyAbsent = true; a.quota.providerSes = 0.5;
   const session = 5 * 3600e3;
   for (let i = 1; i <= 4; i++) {

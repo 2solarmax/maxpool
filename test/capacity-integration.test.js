@@ -283,14 +283,12 @@ test('G2: a fresh install says WHY the page is empty instead of showing zeros', 
   assert.match(page,/--\s+--\s+--\s+--/, 'a fresh install shows dashes, never zeros');
 });
 
-test('G3: the no-weekly account shows a 7d VOLUME, never an invented weekly capacity', () => {
-  // The legacy z.ai plan has no weekly tank. A "weekly capacity" number for it would
-  // be a fiction; what it actually moved in 7 days is the honest, useful figure.
+test('G3: the no-weekly account distinguishes estimates from provider limits', () => {
   const am = new AM([{ name: 'glm-legacy', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'] }], 0.90);
   am.accounts[0].quota.weeklyAbsent = true;
   am.accrueCapacity(0, { input: 900_000, output: 100_000 });
   const page = renderCapacity(am, { window: 'wk' });
-  assert.match(page, /no weekly limit · avg 5h × 33\.6/, 'the derivation is named');
+  assert.match(page, /5h only: weekly = 5h × 33\.6/, 'the derivation is named');
   assert.doesNotMatch(page, /7d volume/, 'no longer a volume-only row (2026-08-26 owner spec)');
 });
 
@@ -891,7 +889,7 @@ test('W3: the weekly row approximates from avg session capacity × 33.6 (owner s
   tui.capacityWindow = 'wk';
   const page = tui._renderCapacityPage(170).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = page.split('\n').find(l => l.includes('glm-legacy'));
-  assert.match(row, /no weekly limit · avg 5h × 33\.6/, 'the derivation is stated');
+  assert.match(row, /5h only · no weekly limit/, 'the projection is distinguished from a weekly quota');
   // Without utilization readings there is no measured session tank, so the value is '--'
   // until a session closes WITH a reading — never a fabricated number.
   assert.match(row, /--/, 'no measured tank yet → dash, never a fabricated weekly capacity');

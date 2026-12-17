@@ -2,7 +2,7 @@ import { applySettingsChange } from './config.js';
 import { createInterface } from 'node:readline';
 import { routingSources } from './routing-report.js';
 import { CAPACITY_BANDS } from './routing-service-analytics.js';
-import { TANK_MIN_UTIL } from './capacity-ledger.js';
+import { capacityBilling, capacityReport } from './capacity-report.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -713,8 +713,7 @@ function quotaLabel(ratio, resetTs, width) {
   return (rst || pct).slice(0, width);
 }
 
-/** Compact token count for the capacity page. Tokens are the apples-to-apples unit
- *  across Claude / GLM / Kimi, so the column must stay narrow and scannable. */
+/** Compact provider-native token count for the capacity page. */
 function formatTokens(n) {
   if (n == null) return '--';
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
@@ -925,42 +924,21 @@ function protectedNoteWidth(am, accounts) {
  *  the Claude 5h reading and the API-key limits when their reset passes, but NEVER
  *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
  *  provider past its reset stamp is still refused and must not read "active". */
-/** $ per 1M processed tokens, monthly-normalized (audit D8, 2026-11-18): a monthly
- *  price buys 30.44/7 = 4.3486 weekly tanks per month, so the per-token price is
- *  price ÷ (weeklyTank × 4.3486) — the old code divided by ONE week's tank, making
- *  every price on the screen 4.35x too high (\$0.07 shown where the truth is \$0.0155).
- *  3 significant digits so small true prices never round to \$0.00 (D10). */
-function pricePerMTokens(monthlyPrice, weeklyTankTokens) {
-  if (!(monthlyPrice > 0) || !(weeklyTankTokens > 0)) return null;
-  const perM = monthlyPrice / (weeklyTankTokens * (30.44 / 7) / 1e6);
-  if (!(perM > 0)) return null;
-  // Significant digits (red team F5): toFixed(3) still printed $0.000 for a $30/mo
-  // plan over a 21.8B tank. Show 2 significant figures below 10 cents.
-  if (perM >= 0.1) return '$' + perM.toFixed(2);
-  // 2 significant digits below 10 cents: $0.015 (not $0.02), $0.0029 (not $0.003).
-  return '$' + Number(perM.toPrecision(2)).toString();
+/** Capacity cost in the plan currency, not a usage charge or currency conversion. */
+function pricePerMTokens({ monthly, mark }, { weeklyTokens, livePrice }) {
+  if (!Number.isFinite(monthly) || monthly < 0 || !(weeklyTokens > 0)) return '--';
+  const perM = monthly / (weeklyTokens * (30.44 / 7) / 1e6);
+  if (!Number.isFinite(perM)) return '--';
+  const amount = perM >= 0.1 ? perM.toFixed(2) : Number(perM.toPrecision(2)).toString();
+  return mark + amount + (livePrice ? ' live' : '');
 }
 
-/** Why a row has no finished, admitted cycle (audit D16, 2026-11-18): a plain '--'
- *  collapsed several distinct causes. Returns a short word for the Prev cell:
- *   '1st wk MM-DD' — no finished cycle yet; the first one closes on that date
- *   'old count'    — finished cycles exist but all predate the 2026-11-06 token count
- *   'too short'    — finished cycles exist but none was long/strong enough to measure
- *  null when the row HAS admitted history (the numbers render instead). */
-function historyReason(am, a, win, nowOpen) {
-  const hist = am?.capacityHistory ? am.capacityHistory(a, win) : (am?.capacity?.closedCycles?.(a.name, win) || []);
-  if (!hist.length) {
-    const ws = nowOpen?.windowStartedAt ?? a?.remoteOpen?.[win]?.windowStartedAt ?? null;
-    const span = win === 'wk' ? 7 * 86400_000 : 5 * 3600_000;
-    if (Number.isFinite(ws)) {
-      const end = new Date(ws + span);
-      const mm = String(end.getUTCMonth() + 1).padStart(2, '0'), dd = String(end.getUTCDate()).padStart(2, '0');
-      return win === 'wk' ? `1st wk ${mm}-${dd}` : 'first 5h';
-    }
-    return 'no week yet';
-  }
-  if (hist.every(c => (c.axis ?? 'io') !== 'all')) return 'old count';
-  return 'too short';
+function historyReason({ history, open }, win) {
+  if (history.length) return history.every(c => c.axis !== 'all') ? 'old count' : 'no sample';
+  if (win === 'ses') return 'first 5h';
+  const start = open?.windowStartedAt;
+  if (!Number.isFinite(start) || Math.abs(start) > 8.63e15) return 'no week yet';
+  return `1st wk ${new Date(start + 7 * 86400_000).toISOString().slice(5, 10)}`;
 }
 
 function sessionFull(am, a) {
@@ -1154,21 +1132,25 @@ function timestamp() {
 
 // ── TUI class ────────────────────────────────────────────────
 
-/** Compact plan cell: "Max Q $134/mo". '--' when no plan is configured (no guessing).
- *  D13 (audit 2026-11-18): when no plan OBJECT exists but the pool knows a live
- *  monthly price (the z.ai prober's subscription reading), show the price so the
- *  Plan cell and the row's $/1M agree — a '--' Plan next to a priced $/1M was a
- *  contradiction on all 13 GLM rows. */
-function planLabel(plan, priceAccount = null, am = null) {
-  if (!plan) {
-    const p = am?.monthlyPriceFor?.(priceAccount);
-    if (p != null) return `--  $${Math.round(p)}/mo`;
-    return '--';
+// Keep the exception on its row even at 80 columns. Drop whole columns, not digits.
+function capacityTable(rows, W) {
+  const projected = rows.some(r => r.note);
+  const cost = rows.some(r => r.foreign) ? 'Cost/1M' : '$/1M';
+  let cols = ['Account', 'Provider', 'Where', 'Plan', 'Current', 'Prev', 'Med-3', 'Med-all', 'N', cost];
+  const widths = new Map(cols.map(c => [c, Math.max(cellWidth(c), ...rows.map(r => vw(r[c])))]));
+  const width = () => cols.reduce((n, c) => n + widths.get(c) + 2, 0);
+  for (const drop of ['Where', 'Plan', cost, 'Med-3', 'N', 'Med-all', 'Provider', 'Prev']) {
+    if (width() + (projected ? 9 : 0) <= W) break;
+    cols = cols.filter(c => c !== drop);
   }
-  const cad = { monthly: 'M', quarterly: 'Q', annual: 'A', annually: 'A', yearly: 'A' }[plan.cadence] || '';
-  const tier = (plan.tier || '').replace(/^(claude|glm coding)\s+/i, '');
-  const monthly = plan.priceUsd != null && plan.billingMonths ? plan.priceUsd / plan.billingMonths : null;
-  return [tier, cad, monthly != null ? `$${Math.round(monthly)}/mo` : ''].filter(Boolean).join(' ') || '--';
+  const line = row => cols.map(c => {
+    const pad = ['Account', 'Provider', 'Where', 'Plan'].includes(c) ? rpad : lpadVis;
+    return '  ' + pad(row ? row[c] : c, widths.get(c));
+  }).join('');
+  return [dimUnderline(fitLine(line(null), W)), ...rows.map(row => {
+    const note = W - width() >= 27 ? '  5h only · no weekly limit' : '  5h only';
+    return line(row) + (row.note ? dim(note) : '');
+  })];
 }
 
 /** Where a finished browser login goes. mirror → that team pool; a brand-new
@@ -4707,184 +4689,48 @@ export class TUI {
     if (k === 'esc' || k === 'q') { this.mode = 'normal'; }
   }
 
-  /**
-   * Capacity page — how much an account ACTUALLY delivers before it runs out.
-   *
-   * Each completed 5h/weekly cycle's token total IS that account's measured capacity
-   * for the window, so the columns compare a Claude account and a GLM account on the
-   * same axis. Only COMPLETE, never-disabled cycles count (a cycle maxpool sat out
-   * part of is an observation, not a capacity).
-   *
-   * The no-weekly account (legacy z.ai plan) has no weekly TANK to fill, so its weekly
-   * row is a rolling-7d THROUGHPUT — a volume, labelled as such, never a limit.
-   */
   _renderCapacityPage(W) {
-    const out = [];
     const win = this.capacityWindow === 'wk' ? 'wk' : 'ses';
-    const ledger = this.am.capacity;
     const title = win === 'wk' ? 'Weekly (7d) capacity' : 'Session (5h) capacity';
-    const windowLabel = win === 'wk' ? '7d windows' : '5h windows';
-    out.push('');
-    out.push(` ${bold(title)}  ${dim(`— tokens per ${windowLabel}, from completed cycles`)}`);
-    out.push('');
-
-    if (!ledger) { out.push(yellow('  Capacity ledger unavailable on this worker.')); return out; }
-
-    // Owner-specified table (2026-08-26): the same shape for BOTH views —
-    //   Current cycle (tokens + % used) · Prev cycle · Med (median) across all cycles · N cycles.
-    // Current is the live window (estimate while it runs; frozen into the columns at
-    // close). Prev/Avg/N are the completed-cycle history. The no-weekly account's
-    // weekly view approximates capacity as avg session tank × 33.6 (7×24/5h windows).
-    // Plan/Where are the leftmost extras and drop first when the terminal is narrow
-    // (the numeric columns are the point of the page). Where = which pool's ledger holds
-    // this account's cycles (cloud / laptop / both) — ONE row per account identity.
-    const ALL_COLS = ['Current', 'Prev', 'Med-3', 'Med-all', 'N', '$/1M'];
-    // Narrow terminals drop from the right, but Med-3 goes before Med-all.
-    const DROP_ORDER = ['$/1M', 'N', 'Med-3', 'Med-all', 'Prev', 'Current'];
-    const CW = 11;
-    const nameW = 12;
-    const WHERE_W = 7, PLAN_W = 16;
-    let COLS = ALL_COLS;
-    while (COLS.length > 1 && (nameW + PROVIDER_W + 2 + COLS.length * CW + 22) > W) {
-      const drop = DROP_ORDER.find(c => COLS.includes(c));
-      COLS = COLS.filter(c => c !== drop);
-    }
-    const showWhere = (nameW + PROVIDER_W + 2 + COLS.length * CW + WHERE_W + 1 + 22) <= W;
-    const showPlan = showWhere && (nameW + PROVIDER_W + 2 + COLS.length * CW + WHERE_W + PLAN_W + 2 + 22) <= W;
-    const header = '  ' + 'Account'.padEnd(nameW) + ' ' + 'Provider'.padEnd(PROVIDER_W) + ' '
-      + (showWhere ? 'Where'.padEnd(WHERE_W) : '')
-      + (showPlan ? 'Plan'.padEnd(PLAN_W) + ' ' : '')
-      + COLS.map(c => c.padStart(CW)).join('');
-    out.push(dimUnderline(fitLine(header, W)));
-
-    const capRows = this.am.capacityRows
-      ? this.am.capacityRows(this._displayOrder(), { hideDisabled: this.hideDisabled })
-      : this._displayOrder().map(i => ({ index: i, group: [i], unresolved: false, displayName: this.am.accounts[i]?.name, where: null, priceAccount: this.am.accounts[i], plan: null, cache: null }));
-    for (const cr of capRows) {
-      const i = cr.index;
-      const a = this.am.accounts[i];
-      if (!a) continue;
-      const name = truncate(cr.displayName + (cr.unresolved ? '?' : ''), nameW).padEnd(nameW);
-      const prov = gray(providerLabel(a).padEnd(PROVIDER_W));
-      const whereCell = showWhere ? gray((cr.where || '--').padEnd(WHERE_W)) : '';
-      const planCell = showPlan ? gray(planLabel(cr.plan, cr.priceAccount, this.am).padEnd(PLAN_W) + ' ') : '';
-      const lead = name + ' ' + prov + ' ' + whereCell + planCell;
-
-      // The no-weekly plan has NO weekly window to complete — its weekly "capacity" is
-      // derived: avg session tank × 33.6 (the number of 5h windows in 7 days). Shown
-      // without a marker (owner 2026-08-26: the row's text states the derivation);
-      // N is the count of session cycles it rests on.
-      if (win === 'wk' && a.type === 'provider' && a.quota?.weeklyAbsent) {
-        const sesTank = this.am.capacityTank?.(i, 'ses');
-        // D11/D12 (audit 2026-11-18): the ×33.6 ceiling assumes every 5h window holds
-        // the off-peak median, but z.ai peak windows (Mon-Fri 06:00-10:00 UTC, 20h of
-        // 168h) hold ~1/3 of that (measured 218.6M vs 648.2M). Label the figure as a
-        // ceiling ("max") so it reads as an upper bound, and mark N as 5h cycles —
-        // the footer's "N = cycles in Med-all" is false on this row by construction.
-        const approx = sesTank && sesTank.n > 0
-          ? formatTokens(Math.round(sesTank.avg * (7 * 24) / 5)) : '--';
-        const cellsByName = { Current: cyan((approx === '--' ? '--' : approx + ' max')), Prev: '--', 'Med-3': '--', 'Med-all': '--', N: sesTank?.n ? `${sesTank.n} (5h)` : '--' };
-        // Same price cell as the main path: this account's weekly capacity IS the
-        // derived tank (avg 5h × 33.6) — the price column must not go blank here.
-        const p2 = this.am.monthlyPriceFor?.(cr.priceAccount);
-        const weeklyDerived = sesTank?.avg ? Math.round(sesTank.avg * (7 * 24) / 5) : null;
-        cellsByName['$/1M'] = gray((pricePerMTokens(p2, weeklyDerived) ?? '--').padStart(CW));
-        out.push('  ' + lead
-          + COLS.map(c => cellsByName[c].padStart(CW)).join('')
-          + dim('  no weekly limit · avg 5h × 33.6 · peak hours hold less'));
-        continue;
-      }
-
-      const tank = this.am.capacityTank?.(i, win);
-      // A reading we cannot prove is from THIS window may describe the previous one —
-      // keep the number but never mark it live; it becomes a proper column at close.
-      const unprovenLive = tank?.source === 'live' && tank.fresh === false;
-      const util = this.am._windowUtilization?.(a, win);
-      const nowOpen = ledger.openCycle(a.name, win);
-
-      // Current = the LIVE window (audit D2, 2026-11-18): the open cycle's own
-      // estimate — its slope median when it has segments, else the whole-window
-      // absolute (tokens÷util) when the ledger provably watched from the window
-      // start. The closed median is what Med-all shows; repeating it in Current hid
-      // the running week (one row showed 1.1B while its live week held 3.5B).
-      // RED-TEAM F1 (2026-11-18): the same floors the ledger applies — a low-fullness
-      // window (tokens÷1% = 100x rounding noise) and a late-joined window (an
-      // understating lower bound) must NOT render; history shows instead. Mirrors
-      // (no local ledger entry) read the exported OPEN cycle from the cloud (F2).
-      let cur = '--';
-      const localOpen = nowOpen;
-      const remoteOpenCycle = a.remote ? (a.remoteOpen?.[win] || null) : null;
-      const openSrc = localOpen
-        ? { ...this.am.capacity?.exportOpenCycle?.(a.name, win), tokensSoFar: localOpen.tokensSoFar }
-        : remoteOpenCycle;
-      if (openSrc && openSrc.est) {
-        cur = formatTokens(openSrc.est);
-      } else if (openSrc
-        && Number.isFinite(openSrc.peakUtilization) && openSrc.peakUtilization >= TANK_MIN_UTIL && openSrc.peakUtilization < 1
-        && openSrc.tokensSoFar > 0
-        && (openSrc.windowStartedAt == null || openSrc.startedAt == null
-          || openSrc.startedAt <= openSrc.windowStartedAt + 60_000)) {
-        // Whole-window absolute only (a late join divides a partial numerator by a
-        // full-window denominator — a lower bound, and usually a bad one).
-        cur = formatTokens(Math.round(openSrc.tokensSoFar / openSrc.peakUtilization));
-      }
-      if (cur === '--' && tank && !(tank.source === 'live' && unprovenLive)) {
-        cur = formatTokens(tank.avg);   // no proven live reading — history as the fallback
-      }
-      const curPct = util != null && cur !== '--' ? dim(`@${Math.round(util * 100)}%`) : '';
-      // Every history column is a TANK number (tokens ÷ closing %). Prev/N used to
-      // come from windowStats — delivered tokens and a different cycle set — so one
-      // row mixed units (2026-10-13 owner report; see tankStats' reading-set note).
-      const cellsByName = {
-        Current: cur.padStart(CW - (curPct ? curPct.length + 1 : 0)),
-        // Prev = the newest FINISHED cycle (audit D4) — once Current is live, the
-        // reader wants "what did last week hold", which is `last`, not the
-        // second-newest (that comparison is Med-3's job).
-        Prev: (tank?.source === 'cycles' && tank.last != null ? formatTokens(tank.last) : (historyReason(this.am, a, win, nowOpen) || '--')),
-        'Med-3': (tank?.source === 'cycles' && tank.recent != null ? formatTokens(tank.recent) : '--'),
-        'Med-all': (tank?.source === 'cycles' ? formatTokens(tank.avg) : '--'),
-        // `n*` = at least one contributing cycle is a two-pool merge (no per-reading
-        // samples survive a merge, so it is estimated from close-time tokens only).
-        N: (tank?.source === 'cycles' ? String(tank.n) + (tank.mergedCount > 0 ? '*' : '') : '--'),
+    const out = ['', ` ${bold(title)}  ${dim('Estimated processed tokens per full window')}`, ''];
+    if (!this.am.capacity) return [...out, yellow('  Capacity ledger unavailable on this worker.')];
+    const accounts = this.am.capacityRows(this._displayOrder(), { hideDisabled: this.hideDisabled });
+    const rows = accounts.map(row => {
+      const report = capacityReport(this.am, row, win);
+      const { current, used, stats, scale, only5h } = report;
+      const billing = capacityBilling(this.config, this.am, row);
+      const tokens = n => n == null ? '--' : formatTokens(n * scale);
+      const pct = used != null && used <= 1 ? dim(` @${Math.round(used * 100)}%`) : '';
+      const cost = gray(pricePerMTokens(billing, report));
+      const note = only5h && win === 'wk';
+      const forecast = note && current == null && stats;
+      const value = forecast ? tokens(stats.recent) + ' est' : tokens(current);
+      return {
+        Account: truncate(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
+        Provider: gray(providerLabel(this.am.accounts[row.index])), Where: gray(row.where || '--'),
+        Plan: gray(billing.plan), Current: cyan(value) + pct,
+        Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),
+        'Med-3': tokens(stats?.recent), 'Med-all': tokens(stats?.avg),
+        N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') : '--',
+        '$/1M': cost, 'Cost/1M': cost, foreign: billing.mark && billing.mark !== '$', note,
       };
-      // $/1M (owner 2026-10-31 "price per token, not per subscription"): the measured
-      // weekly tank divided by the plan's monthly-normalized price. Weekly in BOTH
-      // views — a 5h tank refills ~33.6x per week, so the weekly figure is what a
-      // month of subscription actually buys. '--' until a tank reading AND a price exist.
-      const sesTankObj = this.am.capacityTank?.(i, 'ses');
-      // Weekly-plan accounts: a measured weekly tank, or the derived form ses × 5.5 —
-      // MEASURED weekly tanks run 5-7× the 5h tank (2026-10-31: 1.27M→8.58M,
-      // 1.26M→6.85M, 1.53M→7.21M): the weekly window holds ~5 full 5h
-      // refills, not 33.6. The owner caught the ×33.6 error here ("your math seems
-      // completely off"). weeklyAbsent plans (no weekly limit at all) keep ×33.6.
-      const WK_PER_SES = 5.5;
-      const wkTank = (a.quota?.weeklyAbsent && a.type === 'provider')
-        ? (sesTankObj?.avg ? Math.round(sesTankObj.avg * (7 * 24) / 5) : null)
-        : (this.am.capacityTank?.(i, 'wk')?.avg
-          ?? (a.type === 'provider' && sesTankObj?.avg ? Math.round(sesTankObj.avg * WK_PER_SES) : null));
-      const price = this.am.monthlyPriceFor?.(cr.priceAccount);
-      const priceCell = pricePerMTokens(price, wkTank) ?? '--';
-      cellsByName['$/1M'] = gray(priceCell.padStart(CW));
-      const row = '  ' + lead
-        + COLS.map(c => cellsByName[c].padStart(CW)).join('');
-      out.push(row + (curPct ? ' ' + curPct : ''));
-    }
-
-    out.push('');
-    // Legend rewritten for truthfulness (audit D14/D15/D16, 2026-11-18): every line
-    // states what the code ACTUALLY does — the old "median of tokens ÷ % full across
-    // readings" described a formula the code never ran, and no line explained a dash.
-    out.push(' ' + dim('Capacity = tokens a FULL window holds. Per cycle: median of (tokens used ÷ rise in % full) over steps of ≥5 points. Med-3 = newest 3 cycles, Med-all = all admitted cycles.'));
-    out.push(' ' + dim('One row per account. Where = which side holds its history: cloud, laptop or both. ? = identity unknown.'));
-    // Axis honesty (audit 2026-11-17, finding 5): the figure counts processed tokens in
-    // EACH provider's own tokenizer (GLM ≈ 0.6x Anthropic for the same prompt), and a
-    // cache read (0.1x) weighs the same as a cache write (1.25x). So $/1M across a
-    // Claude and a GLM row is not a like-for-like price per Claude-equivalent token.
-    out.push(' ' + dim('Tokens = processed tokens (provider-native): input + cached + output, counted in each provider\'s own tokenizer.'));
-    out.push(' ' + dim('N = cycles in Med-all (Med-3 uses the newest 3). N* = includes a cycle both pools saw (merged) — estimated from close-time tokens, less precise. Cycles before 2026-11-06 used a different token count and are never admitted (old count).'));
-    out.push(' ' + dim('Current @% = the LIVE window, % full now. Prev = the newest finished cycle.'));
-    out.push(' ' + dim('No finished week yet? Prev says why: "1st wk MM-DD" = first week ends then · "old count" = only weeks counted before 2026-11-06 · "too short" = finished weeks too short to measure.'));
-    out.push(' ' + dim('$/1M = monthly plan price ÷ (weekly tank × 4.35), so it is the price a month of subscription actually buys per 1M tokens.'));
+    });
+    out.push(...capacityTable(rows, W), '');
+    const legend = [
+      'Capacity = tokens a FULL window holds at the observed mix of requests',
+      'Current @% = quota used now. Prev = last measured window. Dates are UTC',
+      'Tokens ÷ quota used, or changes between readings after a reset or late start',
+      'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
+      'N counts measured windows, not polls. * combines laptop and cloud usage',
+      'Old count excludes pre-2026-11-06 data. No sample = insufficient evidence',
+      'Tokens = processed tokens (provider-native), including cache reads and writes',
+      'Different tokenizers and workloads make provider comparisons approximate',
+      'Cost/1M = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)',
+      'Live = first estimate. Quote = renewal price only. No currency conversion',
+      'Plan = renewal price if known, else recorded price. ? = missing details',
+    ];
+    if (rows.some(r => r.note)) legend.push('5h only: weekly = 5h × 33.6. N and % are 5h. Est uses Med-3. Peaks vary');
+    for (const text of legend) out.push(' ' + dim(text));
     return out;
   }
 

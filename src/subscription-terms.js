@@ -5,6 +5,9 @@ import { isAbsolute } from 'node:path';
 import { credentialFp } from './pool-link.js';
 
 const observed = new WeakMap();
+// A renewal quote alone is not evidence of the amount paid for this period.
+const quoteOnly = new WeakSet();
+export const isRenewalQuote = term => quoteOnly.has(term);
 const files = new Map();
 const MAX_BYTES = 2 * 1024 * 1024;
 const REFRESH_MS = 30_000;
@@ -58,7 +61,9 @@ function terms(sub) {
     if (status !== 'EXPIRED' || !endsOn || endsOn >= new Date().toISOString().slice(0, 10)) return null;
     return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn };
   }
-  return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
+  const row = { price, currency, cadence, nextRenewal, ...(endsOn ? { endsOn } : {}) };
+  if (price != null && amount(sub.price) == null) quoteOnly.add(row);
+  return row;
 }
 
 // Preserve undated companions so that one stopped plan cannot hide an unknown

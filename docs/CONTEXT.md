@@ -16,6 +16,14 @@
 
 ---
 
+## 2026-12-17 — terminal capacity estimates and subscription periods
+
+Use the full observed token/quota change rather than the median of unequal steps.
+Keep the recent median for cost, show first-window pricing as live, and project
+5h-only plans at 168/5 in every weekly column. Use the operator's own terms in
+their currency. Never attach a namesake's history across identities. Reporting
+is separate from placement; no ledger migration or commercial data on the link.
+
 ## 2026-12-16 — distinguish a known end date from missing billing data
 
 The accounts table used the same dashes for a stopped plan and an unknown one.
