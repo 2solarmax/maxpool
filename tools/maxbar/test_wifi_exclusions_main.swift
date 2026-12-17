@@ -178,6 +178,8 @@ do {
 }
 // Never turn a withheld name into a join or a claim that nothing is nearby.
 do {
+    check(discoveryCount(1, incomplete: true) == "Saved networks found: 1 (partial search)", "label partial matches")
+    check(discoveryCount(0, incomplete: false) == "Saved networks found: 0", "complete lookup can confirm zero")
     let disabled = discoveryBlock(servicesEnabled: false, authorized: false)
     check(disabled?.contains("Location Services is off") == true, "explain the system-wide setting first")
     check(discoveryBlock(servicesEnabled: false, authorized: true) == disabled, "a stale grant cannot enable discovery")
@@ -199,8 +201,13 @@ do {
     check(rememberedMatches(saved: [car, home], seen: mixed.seen) == [car, home], "keep full and directed results")
     let unknownCurrent = currentWiFiName(onPhone: false, associatedName: nil)
     let alternative = rememberedMatches(saved: [home], seen: WiFiDiscovery(names: [nil, home]).seen)
-    check(unknownCurrent == nil && eligibleWiFiCandidates(inRange: alternative, current: unknownCurrent,
-          cooldown: [], excluded: []) == [home], "unknown current link cannot suppress a named same-channel alternative")
+    check(unknownCurrent == nil && alternative == [home], "do not misidentify a same-channel neighbor as current")
+    let connected = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
+    check(!connected.canTrySavedWiFi(current: unknownCurrent), "a confirmed candidate might be the unknown failed link")
+    check(!connected.canTrySavedWiFi(current: ""), "an empty current name cannot rule out a self-join")
+    check(connected.canTrySavedWiFi(current: car), "identified failed link permits alternatives")
+    check(WiFiPath(associated: false, router: nil, route: nil).canTrySavedWiFi(current: nil), "true link loss permits recovery")
+    check(WiFiPath(associated: true, router: "172.20.10.1", route: "utun2").canTrySavedWiFi(current: nil), "phone return needs no current name")
     check(currentWiFiName(onPhone: false, associatedName: home) == home, "known current network can be held back")
     check(currentWiFiName(onPhone: false, associatedName: "") == nil, "empty association name is unknown")
     check(currentWiFiName(onPhone: true, associatedName: phone) == nil, "never bench the hotspot as failed Wi-Fi")

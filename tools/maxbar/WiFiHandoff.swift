@@ -28,6 +28,12 @@ struct WiFiPath: Equatable, Sendable {
     /// running over the phone still counts as being on the phone.
     var isPhone: Bool { associated && router?.hasPrefix("172.20.10.") == true }
 
+    // A named candidate might be the failed link itself. This does not apply
+    // when leaving the phone or when there is no association to retry.
+    func canTrySavedWiFi(current: String?) -> Bool {
+        !associated || isPhone || current?.isEmpty == false
+    }
+
     var viaTunnel: Bool {
         guard let route else { return false }
         return ["utun", "ipsec", "ppp", "tun", "tap"].contains { route.hasPrefix($0) }
@@ -81,6 +87,10 @@ struct OutageGate {
     }
 }
 
+func discoveryCount(_ count: Int, incomplete: Bool) -> String {
+    "Saved networks found: \(count)" + (incomplete ? " (partial search)" : "")
+}
+
 /// Both permissions are required. A blocked search is not an empty scan.
 func discoveryBlock(servicesEnabled: Bool, authorized: Bool) -> String? {
     guard servicesEnabled else { return "Location Services is off. Maxbar can’t read Wi-Fi names" }
@@ -100,8 +110,9 @@ struct WiFiDiscovery {
     private(set) var seen: Set<String>
     let unnamed: Int
     private var unnamedDirected = false
+    var hasUnnamed: Bool { unnamed > 0 || unnamedDirected }
     func namesUnavailable(matches: [String]) -> Bool {
-        matches.isEmpty && (unnamed > 0 || unnamedDirected)
+        matches.isEmpty && hasUnnamed
     }
 
     init(names: [String?]?) {

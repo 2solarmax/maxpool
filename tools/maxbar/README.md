@@ -100,7 +100,10 @@ is system-wide and may restore access for other apps with existing grants.
 
 Use **Check Wi-Fi discovery…** in the running app to count saved networks in
 range without asking it to join one. The count is before exclusions and retry
-delays. The normal watchdog runs independently. A terminal’s `--survey` can
+delays. Partial searches still report confirmed matches. When a failing Wi-Fi
+link stays connected but its name is unknown, Maxbar skips saved-network
+retries to avoid rejoining that link. This does not block a return from the
+phone or recovery after disconnection. The normal watchdog runs independently. A terminal’s `--survey` can
 have different permissions, so verify in the menu. If access is off, automatic
 return to saved Wi-Fi is unavailable. Hotspot fallback and manual selection
 still work independently of discovery.

@@ -218,6 +218,7 @@ struct WiFiSurvey: Sendable {
     let current: String?
     let detail: String
     var problem: String? = nil
+    var incomplete = false
 
     static func unavailable(_ reason: String) -> Self {
         Self(inRange: [], current: nil, detail: "scan not attempted", problem: reason)
@@ -255,10 +256,11 @@ func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
     let inRange = rememberedMatches(saved: saved, seen: discovery.seen)
     let detail = "heard \(scan?.count ?? 0) network(s)\(scan == nil ? " (scan failed)" : ""), \(discovery.unnamed) unnamed; " +
         "looked up \(looked) of \(saved.count) saved by name, \(errors) errors\(cutShort ? " (cut at \(Int(kSurveyBudgetSeconds))s)" : "")"
+    let incomplete = scan == nil || cutShort || errors > 0 || discovery.hasUnnamed
     var problem: String?
     if discovery.namesUnavailable(matches: inRange) { problem = "Some Wi-Fi names are unavailable. No saved match confirmed" }
-    else if inRange.isEmpty && (scan == nil || cutShort || errors > 0) { problem = "Wi-Fi search incomplete. Try again" }
-    return WiFiSurvey(inRange: inRange, current: current, detail: detail, problem: problem)
+    else if inRange.isEmpty && incomplete { problem = "Wi-Fi search incomplete. Try again" }
+    return WiFiSurvey(inRange: inRange, current: current, detail: detail, problem: problem, incomplete: incomplete)
 }
 
 /// Join a remembered network with its saved password. nil = joined.
@@ -794,7 +796,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             case .authorizedAlways:
                 let survey = await offMain { surveyKnownWiFi(onPhone: onPhoneHotspot(), authorized: true) }
                 discoveryProblem = survey.problem
-                let result = survey.problem ?? "Saved networks found: \(survey.inRange.count)"
+                let result = survey.problem ?? discoveryCount(survey.inRange.count, incomplete: survey.incomplete)
                 log("Wi-Fi discovery check: \(result); \(survey.detail)")
                 showInfo("Wi-Fi discovery", result)
             @unknown default:
@@ -1045,6 +1047,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         discoveryProblem = survey.problem
         if let problem = survey.problem {
             log("Wi-Fi search (\(reason)) unavailable: \(problem); \(survey.detail)")
+            return false
+        }
+        guard path.canTrySavedWiFi(current: survey.current) else {
+            log("Wi-Fi search (\(reason)): current name unavailable; skipping possible retry of failed link")
             return false
         }
         let stored = WiFiExclusionStore().read()
