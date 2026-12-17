@@ -61,6 +61,14 @@ test('whole-window observation beats an unrepresentative segment median', () => 
   assert.equal(am.capacityTank(0, 'wk').avg, 1e9, 'reporting cannot change placement');
 });
 
+test('a small refill never pairs readings from two tanks', () => {
+  const am = mirror([{ ...cycle, tokens: 3e9, est: 9e9, samples: [
+    { t: now - week, tokens: 0, util: 0 }, { t: now - 5000, tokens: 2e9, util: 0.08 },
+    { t: now - 4000, tokens: 2e9, util: 0.01 }, { t: now - 1000, tokens: 3e9, util: 0.51 },
+  ] }]);
+  assert.match(codex(page(am)), /2\.0B\s+2\.0B\s+2\.0B\s+1/);
+});
+
 test('a late join in a long window uses both endpoints even below a 20 point rise', () => {
   const am = mirror([{ ...cycle, tokens: 600e6, est: 9e9, samples: [
     { t: now - week, tokens: 0, util: 0.84 }, { t: now - 4000, tokens: 400e6, util: 0.89 },
@@ -90,6 +98,9 @@ test('private cadence and currency determine cost, including first-week accounts
       assert.match(row, /\$0\.023/);
     }
   }
+  const configured = new AccountManager([{ type: 'oauth', provider: 'anthropic', name: 'set', accountUuid: 'set',
+    plan: { priceUsd: 300, billingMonths: 3 } }], 0.9);
+  assert.match(page(configured).find(l => l.includes('set ')), /\$300\/qtr/);
   const quote = registry(t, [{ cycle: 'monthly', renew_price: 100, currency: 'USD' }]);
   assert.match(codex(page(am, quote)), /quote \$100\/mo/);
   const euro = { cycle: 'annual', currency: 'EUR', price: 1200 };

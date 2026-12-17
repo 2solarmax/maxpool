@@ -830,7 +830,7 @@ function amWithLegacyGlm() {
   return am;
 }
 
-test('M6: join-independence holds — delta and late-join both render the same number', () => {
+test('M6: a late join waits for a delta, then reports the window', () => {
   // The ≥/~ uncertainty markers were removed at owner direction (2026-08-26): every
   // cell is just the number. What still matters: a mid-window join and a delta
   // refinement both land on the same tank (1.0M), i.e. the math, not the marker.
@@ -843,7 +843,7 @@ test('M6: join-independence holds — delta and late-join both render the same n
   tui.capacityWindow = 'ses';
   let page = tui._renderCapacityPage(150).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row1 = page.split('\n').find(l => l.includes('claude1'));
-  assert.match(row1, /1\.0M/, 'absolute-on-late-join: 400k ÷ 0.4');
+  assert.match(row1, /--\s+@40%/, 'a late join cannot divide tokens it did not see');
 
   am.accrueCapacity(0, { input: 200_000, output: 0 });
   am.accounts[0].quota.unified5h = 0.6;

@@ -10,7 +10,11 @@ const positive = n => Number.isFinite(n) && n > 0;
 // small and large steps weights a noisy last 5 points as much as the first 75.
 // Difference the paired observations, never a post-refill % against lifetime tokens.
 function observed(c, win, closed) {
-  const first = c.samples?.[0], last = c.samples?.at(-1);
+  // A small refill can leave earlier samples in place. Measure after the last drop.
+  const all = c.samples || [];
+  const drop = all.findLastIndex((s, i) => i > 0 && s.util < all[i - 1].util);
+  const samples = drop > 0 ? all.slice(drop) : all;
+  const first = samples[0], last = samples.at(-1);
   const total = closed ? c.tokens : c.tokensSoFar;
   const used = closed ? c.finalUtilization : c.peakUtilization;
   const fromStart = Number.isFinite(c.windowStartedAt) && Math.abs(c.startedAt - c.windowStartedAt) <= 60_000;
@@ -18,7 +22,7 @@ function observed(c, win, closed) {
   const delta = last?.tokens - first?.tokens;
   const paired = first?.util >= 0 && last?.util <= 1 && span >= TANK_MIN_UTIL - 1e-9
     && first.tokens >= 0 && positive(delta) && last.tokens <= total && last.t >= first.t;
-  const refill = c.spansRefill || c.peakReset;
+  const refill = c.spansRefill || c.peakReset || drop > 0;
   if (!closed && (c.disabledDuring || (c.axis && c.axis !== 'all'))) return null;
   // A missed rollover can leave several weeks in one counter. Only recover a
   // single, well-observed tail with dated post-reset samples inside the last window.
