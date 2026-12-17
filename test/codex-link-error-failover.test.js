@@ -40,8 +40,18 @@ const FAILURES = {
   'response.failed': { sse: SSE('response.failed', { response: { id: 'resp_failed', error: { code: 'server_error', message: ORIGINAL } } }) },
   'empty stream': { sse: '' },
 };
+const SEARCH_TOOL = 'maxpool_tool_hosted_web_search';
+const SEARCH_QUERY = 'reserved domains';
+const SEARCH_CALL = 'call_fixture_search';
 const MODES = {
   ok: { sse: OK },
+  unauthorized: { status: 401, json: { error: { code: 'invalid_token', message: 'Expired fixture credential' } } },
+  planSearch: { sse: SSE('response.created', { response: { id: 'resp_fixture_search', model: 'gpt-6.2-astra' } })
+    + SSE('response.output_item.done', { output_index: 0, item: {
+      id: 'fc_fixture_search', type: 'function_call', name: SEARCH_TOOL, call_id: SEARCH_CALL,
+      arguments: JSON.stringify({ query: SEARCH_QUERY }),
+    } })
+    + SSE('response.completed', { response: { usage: { input_tokens: 20, output_tokens: 13 } } }) },
   unavailable: { status: 503, json: { error: { type: 'server_error', message: ORIGINAL } } },
   bad: { status: 400, json: { type: 'error', error: { type: 'invalid_request_error', message: ORIGINAL } } },
   started: { sse: SSE('response.created', { response: { id: 'resp_started' } })
@@ -66,12 +76,14 @@ function reply(res, mode) {
 async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueue = {}, cloudQueue = {}, gate } = {}) {
   const hits = [];
   const upstreamHeaders = [];
+  const modelCalls = [];
   const searches = [];
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
     if (req.url === '/alpha/search') {
-      searches.push(JSON.parse(Buffer.concat(chunks).toString()).commands);
+      searches.push(body.commands);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ output: 'fixture search result', results: [] }));
       return;
@@ -79,6 +91,7 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
     const n = hits.length;
     hits.push(String(req.headers.authorization).slice('Bearer fixture-'.length).replaceAll('-', ' '));
     upstreamHeaders.push(req.headers);
+    modelCalls.push(body);
     // Count only Responses requests; standalone searches are recorded separately.
     const step = script[n] ?? 'ok';
     const { after = 0, mode = step } = typeof step === 'object' ? step : {};
@@ -136,7 +149,7 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
     ...(macRetry ? { retry: macRetry } : {}) });
   const port = await listen(macServer);
   t.after(() => close(macServer));
-  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, searches, seen, paths, wire, optIns, offers };
+  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, modelCalls, searches, seen, paths, wire, optIns, offers };
 }
 
 async function turn(port, { session = 'sess-codex', body = BODY, signal } = {}) {
@@ -291,6 +304,84 @@ test('a turn with an OpenAI-hosted web search is not resent after a Codex failur
   assert.equal(out.headers.get(REPLAY_HEADER), null);
   await released(h);
 });
+
+test('an unbounded search declaration does not block a 502 replay when tool choice is none', TIMEOUT, async t => {
+  const body = JSON.stringify({ ...JSON.parse(BODY), tool_choice: { type: 'none' },
+    tools: [{ type: 'web_search_20250305', name: 'web_search' }] });
+  const h = await pools(t, { script: ['502', 'ok'] });
+  const out = await turn(h.port, { body });
+  answeredOnce(h, out);
+  assert.deepEqual(h.paths, ['/v1/messages', REPLAY_PATH]);
+  assert.deepEqual(h.optIns, ['1', 'spent']);
+  assert.deepEqual(h.modelCalls.map(call => call.tool_choice), ['none', 'none']);
+  assert.deepEqual(h.searches, []);
+  await released(h);
+});
+
+test('a private replay rejected by the peer key check preserves the original 502', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['502', 'ok'], gate(req, res) {
+    if (req.url !== REPLAY_PATH) return false;
+    req.resume();
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'Invalid or missing pool key' } }));
+    return true;
+  } });
+  const out = await turn(h.port);
+  assert.deepEqual(h.paths, ['/v1/messages', REPLAY_PATH]);
+  assert.deepEqual(h.optIns, ['1', 'spent']);
+  assert.deepEqual(h.hits, [h.seen[0]], 'the peer refused the replay before upstream dispatch');
+  assert.equal(out.status, 502);
+  assert.deepEqual(JSON.parse(out.text), {
+    type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' },
+  });
+  assert.equal(out.headers.get(REPLAY_HEADER), null);
+  await released(h);
+});
+
+for (const search of [false, true]) {
+  test(`a spent replay 401 may refresh credentials but never resends${search ? ' after bounded search' : ''}`, TIMEOUT, async t => {
+    const script = ['502', ...(search ? ['planSearch'] : []), 'unauthorized', 'ok'];
+    const h = await pools(t, { script });
+    const forcedRefreshes = [];
+    const freshCredential = 'fixture-refreshed-credential';
+    const ensureTokenFresh = h.cloud.ensureTokenFresh.bind(h.cloud);
+    h.cloud.ensureTokenFresh = async (index, force) => {
+      if (!force) return ensureTokenFresh(index);
+      const row = h.cloud.accounts[index];
+      forcedRefreshes.push(row.name);
+      row.credential = freshCredential;
+      return true;
+    };
+    // Avoid the helper's direct-query shortcut: the alternate must plan a real search.
+    const body = search ? JSON.stringify({ ...JSON.parse(BODY),
+      tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }] }) : BODY;
+    const out = await turn(h.port, { body });
+    const [original, alternate] = h.seen;
+    assert.notEqual(alternate, original);
+    assert.deepEqual(h.paths, ['/v1/messages', REPLAY_PATH]);
+    assert.deepEqual(h.optIns, ['1', 'spent']);
+    assert.deepEqual(h.hits, search ? [original, alternate, alternate] : [original, alternate],
+      'no model call after the 401, including no repeat planning call');
+    assert.deepEqual(h.upstreamHeaders.map(headers => headers.authorization), h.hits.map(name => `Bearer ${token(name)}`));
+    assert.deepEqual(forcedRefreshes, [alternate], 'the replay row was refreshed exactly once');
+    const row = h.cloud.accounts.find(account => account.name === alternate);
+    assert.equal(row.credential, freshCredential);
+    assert.equal(row.status, 'active', 'a 401 for the old credential does not disable a refreshed row');
+    assert.ok(!row.refreshDead);
+    assert.equal(out.status, 502);
+    assert.equal(JSON.parse(out.text).type, 'error');
+    assert.equal(out.headers.get(REPLAY_HEADER), null);
+    assert.deepEqual(h.searches, search ? [{ search_query: [{ q: SEARCH_QUERY }] }] : []);
+    if (search) {
+      assert.ok(h.modelCalls[1].tools.some(tool => tool.name === SEARCH_TOOL));
+      const followUp = h.modelCalls[2];
+      assert.ok(!followUp.tools?.some(tool => tool.name === SEARCH_TOOL), 'the search cap removed the planning tool');
+      const result = followUp.input.find(item => item.type === 'function_call_output' && item.call_id === SEARCH_CALL);
+      assert.equal(JSON.parse(result.output).text, 'fixture search result');
+    }
+    await released(h);
+  });
+}
 
 test('a second Codex failure after the move is shown once and never tried on a third account', TIMEOUT, async t => {
   const h = await pools(t, { script: ['ok', '502', '502', 'ok'], accounts: ['codex a', 'codex b', 'codex c'] });
