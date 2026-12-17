@@ -5,6 +5,31 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.144] - 2026-12-17
+
+### Changed
+
+- Hold a five-hour GLM reset for a refused session, pending the fix
+- Exercise GLM fallback and a nearly full window before card expiry
+- Check reset history changes and throttles during redemption
+
+### Documentation
+
+- State the five-hour last resort as built; keep the listing failure reason in the log
+
+### Fixed
+
+- Separate tunnel outages from Wi-Fi loss and rediscover saved networks
+- Recheck automatic joins and respect active split VPNs
+- Hold on incomplete VPN reads and serialize manual takeover
+- Verify the successful probe source and order Wi-Fi joins
+- Recognize Wi-Fi probe sources from both address families
+- Spend a GLM five-hour card on a five-hour refusal and before it expires
+- Limit the five-hour last resort to session-only plans; guard manual resets and short throttles
+- Log once why a full five-hour window kept its card
+- Keep redeemed quota windows separate from display history and retain newer throttles
+- Let one reset clear duplicate session refusals without removing an independent throttle
+
 ## [1.24.143] - 2026-12-16
 
 ### Added
