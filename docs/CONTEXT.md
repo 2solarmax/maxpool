@@ -20,9 +20,10 @@
 
 The edge can try another eligible account if the serving pool explicitly confirms
 that the pinned Messages attempt failed safely. A ping sent by the edge is not
-answer content. Once the cloud commits its own stream, it cannot grant a move
-by header; keep the existing streamed error. A moved turn uses one pin, not a
-new set of candidates. A search that ran or could have run rules out replay.
+answer content. After a cloud retry or a cloud ping, the cloud keeps its own
+remaining attempts and exclusions. An edge move carries one pin and a spent
+retry budget so the receiving worker cannot retry a timeout on that pin.
+A search that ran or could have run rules out replay.
 Use `codex_502_http` and `codex_502_translated` to distinguish a gateway status
 from a failure converted by the Responses adapter.
 

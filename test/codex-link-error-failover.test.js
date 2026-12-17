@@ -298,7 +298,7 @@ test('a second Codex failure after the move is shown once and never tried on a t
   assert.doesNotMatch(out.text, new RegExp(ANSWER));
   assert.equal(h.hits.length - before, 2, 'one move only');
   assert.equal(moves(lines, 'remote-502'), 1);
-  assert.equal(h.optIns.at(-1), null, 'the moved attempt carries no second opt-in');
+  assert.equal(h.optIns.at(-1), 'spent', 'the moved attempt carries the exhausted budget');
   assert.deepEqual(h.offers.at(-1), [], 'the alternate is a single pin');
   assert.notEqual(h.hits[1], h.hits[2]);
   await released(h);
@@ -466,6 +466,8 @@ test('a timeout on the alternate cannot cause a second send to that account', TI
   let out;
   const lines = await captureLog(async () => { out = await turn(h.port); });
   assert.equal(h.hits.length, 2, 'one failed account, one timed-out alternate');
+  assert.deepEqual(h.optIns, ['1', 'spent']);
+  assert.ok(h.upstreamHeaders.every(headers => !(REPLAY_HEADER in headers)));
   assert.notEqual(h.hits[0], h.hits[1]);
   assert.equal(out.status, 503);
   assert.match(out.text, /connection_unavailable/);
@@ -483,7 +485,8 @@ for (const [label, first] of [['after a cloud ping', { after: 500, mode: '502' }
     const out = await turn(h.port, { body: bigBody(275_000, true), session: 'fresh-committed' });
     assert.equal(h.offers[1].length, 3);
     assert.equal(h.seen.length, 2, 'one warm-up, one edge request with no edge replay');
-    assert.equal(new Set(h.hits.slice(1)).size, 3, 'ordinary cloud retries use distinct offered accounts');
+    assert.equal(h.hits.length, 4, 'one warm-up, then exactly three sends');
+    assert.deepEqual(new Set(h.hits.slice(1)), new Set(h.offers[1]), 'cloud uses each offered account once');
     assert.equal(out.text.includes('event: ping'), committed);
     assert.equal(count(out.text, ANSWER), 1);
     assert.equal(count(out.text, 'event: message_stop'), 1);

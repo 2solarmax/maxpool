@@ -1108,8 +1108,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           // The hop the pin arrived on: >0 means a linked pool sent it (a bare one is an
           // older Mac's "legacy pin"); 0 is a client's own explicit pin.
           requestInfo.pinHop = String(headerValue(req.headers, HOP_HEADER) || '0').trim();
-          requestInfo.codexReplayOptIn = requestInfo.pinHop === '1' && requestInfo.codexCompatible
-            && req.headers[CODEX_REPLAY_HEADER] === '1';
+          // Only a named, authenticated one-hop pin can carry the edge's replay state.
+          if (requestInfo.pinHop === '1' && requestInfo.codexCompatible) {
+            requestInfo.codexReplayOptIn = req.headers[CODEX_REPLAY_HEADER] === '1';
+            requestInfo.codexReplayUsed = req.headers[CODEX_REPLAY_HEADER] === 'spent';
+          }
           // NEGOTIATED PIN (per-person link protocol): a new Mac sends the cloud rows it
           // would accept beside its pick, and whether its pick is the conversation's warm
           // holder. Selection decides per person; with the switch off the pin is plain.
@@ -1714,7 +1717,10 @@ async function forwardRequest(
       && requestInfo.codexCompatible;
     // Opt in even for an oversized body: the cloud must not independently
     // retry it by negotiating another row. The edge still enforces its own buffer.
-    if (linkedCodex && !requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = '1';
+    // A single pin restricts placement, not same-account timeout retries. Carry
+    // the spent budget even if the eligible alternate belongs to another family.
+    if (requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = 'spent';
+    else if (linkedCodex) linkHeaders[CODEX_REPLAY_HEADER] = '1';
     const linkUrl = `${linkBase}${req.url}`;
     ctx.account = account.name;
     // The client-gone listener from the pre-response window would release the
@@ -2892,16 +2898,14 @@ async function forwardRequest(
         logSections.push(`=== RESPONSE ${upstreamRes.status} — "${account.name}" cooling down, failing over ===\n${formatHeaders(upstreamRes.headers)}`);
       }
 
-      // One owner for a negotiated retry: the edge knows the original request's
-      // budget and all eligible routes. Direct and legacy requests keep local failover.
-      // If this pool already committed HTTP 200, preserve its own pre-answer
-      // recovery: no 502 header can reach the edge in that case.
-      const linked502 = nativeCodex && upstreamRes.status === 502 && requestInfo.codexReplayOptIn;
-      const edgeDecides = linked502 && !res.headersSent;
+      // Only delegate the original, uncommitted attempt. After a cloud move or
+      // its first ping, keep the cloud's existing exclusions and retry budget.
+      const edgeDecides = nativeCodex && upstreamRes.status === 502 && requestInfo.codexReplayOptIn
+        && attempt === 1 && !repairCount && !res.headersSent && canRetryBufferedBody
+        && !res.writableEnded && !clientAlreadyGone(requestInfo) && !isThreadedIntent(threadIntent);
       if (!edgeDecides && canRetryBufferedBody && retryCount + 1 < maxAttempts && !clientHasRealBytes(res, requestInfo)
         && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
         requestInfo._moveCause = 'link';
-        if (linked502) requestInfo.codexReplayUsed = true;
         logFailedAttempt(account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status, cooling down', 'moved');
         return forwardRequest(
           req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
@@ -2918,12 +2922,9 @@ async function forwardRequest(
       if (queued) return;
 
       if (nativeCodex && upstreamRes.status === 502) {
-        const allow = edgeDecides && attempt === 1 && !repairCount && canRetryBufferedBody
-          && !res.writableEnded && !clientAlreadyGone(requestInfo)
-          && !isThreadedIntent(threadIntent);
-        if (allow) res.setHeader(CODEX_REPLAY_HEADER, '1');
+        if (edgeDecides) res.setHeader(CODEX_REPLAY_HEADER, '1');
         const origin = codexWireStatus === 502 ? 'http' : 'translated';
-        console.log(`[Maxpool] codex_502_${origin} replay=${allow ? 'allowed' : 'blocked'}`);
+        console.log(`[Maxpool] codex_502_${origin} replay=${edgeDecides ? 'allowed' : 'blocked'}`);
       }
 
       ctx.status = upstreamRes.status;
