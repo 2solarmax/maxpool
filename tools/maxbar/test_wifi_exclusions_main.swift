@@ -197,6 +197,13 @@ do {
     check(rememberedMatches(saved: [car, home], seen: mixed.seen) == [home], "no guessed saved matches")
     check(mixed.recordDirected(car, requested: car), "accept exact directed match")
     check(rememberedMatches(saved: [car, home], seen: mixed.seen) == [car, home], "keep full and directed results")
+    let unknownCurrent = currentWiFiName(onPhone: false, associatedName: nil)
+    let alternative = rememberedMatches(saved: [home], seen: WiFiDiscovery(names: [nil, home]).seen)
+    check(unknownCurrent == nil && eligibleWiFiCandidates(inRange: alternative, current: unknownCurrent,
+          cooldown: [], excluded: []) == [home], "unknown current link cannot suppress a named same-channel alternative")
+    check(currentWiFiName(onPhone: false, associatedName: home) == home, "known current network can be held back")
+    check(currentWiFiName(onPhone: false, associatedName: "") == nil, "empty association name is unknown")
+    check(currentWiFiName(onPhone: true, associatedName: phone) == nil, "never bench the hotspot as failed Wi-Fi")
     var directedOnly = WiFiDiscovery(names: [])
     check(!directedOnly.recordDirected(nil, requested: home) && directedOnly.namesUnavailable(matches: []), "anonymous directed-only result is not an empty scan")
     var unrelated = WiFiDiscovery(names: ["Other"])

@@ -88,6 +88,13 @@ func discoveryBlock(servicesEnabled: Bool, authorized: Bool) -> String? {
     return nil
 }
 
+/// Channel and signal strength are shared by unrelated networks. Only the
+/// association itself can identify which network to hold back after an outage.
+func currentWiFiName(onPhone: Bool, associatedName: String?) -> String? {
+    guard !onPhone, let associatedName, !associatedName.isEmpty else { return nil }
+    return associatedName
+}
+
 /// An anonymous access point is not evidence that a specific saved network is nearby.
 struct WiFiDiscovery {
     private(set) var seen: Set<String>

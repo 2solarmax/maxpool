@@ -235,22 +235,13 @@ func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
     guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice), iface.powerOn() else {
         return .unavailable("Wi-Fi is unavailable")
     }
+    let current = currentWiFiName(onPhone: onPhone, associatedName: iface.ssid())
     guard let saved = preferredWiFiNetworks() else {
-        return WiFiSurvey(inRange: [], current: onPhone ? nil : iface.ssid(), detail: "scan not attempted",
+        return WiFiSurvey(inRange: [], current: current, detail: "scan not attempted",
                           problem: "Couldn’t read saved Wi-Fi networks")
     }
     let scan = try? iface.scanForNetworks(withName: nil)
     var discovery = WiFiDiscovery(names: scan?.map { $0.ssid })
-    let mine = onPhone ? nil : iface.wlanChannel()
-    let myRSSI = iface.rssiValue()
-    var gap: [String: Int] = [:]   // on our channel: signal difference from our link
-    func note(_ name: String, _ hit: CWNetwork) {
-        if let mine, let ch = hit.wlanChannel,
-           ch.channelNumber == mine.channelNumber, ch.channelBand == mine.channelBand {
-            gap[name] = min(gap[name] ?? .max, abs(hit.rssiValue - myRSSI))
-        }
-    }
-    for hit in scan ?? [] { if let name = hit.ssid, !name.isEmpty { note(name, hit) } }
     // A visible match may itself be excluded, cooling down or our current link.
     // Look up the other saved names too; never discard a full-scan hit on timeout.
     var looked = 0, errors = 0, cutShort = false
@@ -259,15 +250,9 @@ func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
         if ProcessInfo.processInfo.systemUptime > deadline { cutShort = true; break }
         looked += 1
         guard let hits = try? iface.scanForNetworks(withName: name) else { errors += 1; continue }
-        for hit in hits where discovery.recordDirected(hit.ssid, requested: name) { note(name, hit) }
+        for hit in hits { _ = discovery.recordDirected(hit.ssid, requested: name) }
     }
     let inRange = rememberedMatches(saved: saved, seen: discovery.seen)
-    // Two remembered networks on our channel: the one whose signal matches ours is us.
-    // A search cut short may have skipped the network we're really on.
-    let ranked = gap.filter { inRange.contains($0.key) }.sorted { $0.value < $1.value }
-    let guess: String? = (ranked.count == 1 && !cutShort && errors == 0) || (ranked.count > 1 && ranked[1].value - ranked[0].value >= 10)
-        ? ranked.first?.key : nil
-    let current = onPhone ? nil : (iface.ssid() ?? guess)
     let detail = "heard \(scan?.count ?? 0) network(s)\(scan == nil ? " (scan failed)" : ""), \(discovery.unnamed) unnamed; " +
         "looked up \(looked) of \(saved.count) saved by name, \(errors) errors\(cutShort ? " (cut at \(Int(kSurveyBudgetSeconds))s)" : "")"
     var problem: String?
