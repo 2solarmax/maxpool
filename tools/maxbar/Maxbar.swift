@@ -6,6 +6,7 @@ import ServiceManagement
 import CoreGraphics
 import UserNotifications
 import CoreWLAN
+import CoreLocation
 
 let kLogPath = NSHomeDirectory() + "/Library/Logs/Maxbar.log"
 let kPrefsAutoJoin = "autoJoin"
@@ -197,10 +198,11 @@ func wifiRadioOn() -> Bool {
 
 /// Remembered Wi-Fi networks, highest priority first (the Wi-Fi menu's order),
 /// minus the phone hotspot. This list prints names even without Location permission.
-func preferredWiFiNetworks() -> [String] {
+func preferredWiFiNetworks() -> [String]? {
     let phone = hotspotName()
-    let (_, out) = run("/usr/sbin/networksetup",
-                       ["-listpreferredwirelessnetworks", kWiFiDevice], timeout: 8)
+    let (status, out) = run("/usr/sbin/networksetup",
+                            ["-listpreferredwirelessnetworks", kWiFiDevice], timeout: 8)
+    guard status == 0, !out.isEmpty else { return nil }
     let names: [String] = out.split(separator: "\n").dropFirst().compactMap { line in
         let s = line.trimmingCharacters(in: .whitespaces)
         // "DIRECT-" is the Wi-Fi Direct prefix (printers, cars): device links, never internet.
@@ -214,29 +216,34 @@ func preferredWiFiNetworks() -> [String] {
 struct WiFiSurvey: Sendable {
     let inRange: [String]
     let current: String?
-    let detail: String   // what the search saw, for the log when it finds nothing
+    let detail: String
+    var problem: String? = nil
+
+    static func unavailable(_ reason: String) -> Self {
+        Self(inRange: [], current: nil, detail: "scan not attempted", problem: reason)
+    }
 }
 
 let kSurveyBudgetSeconds = 25.0   // locked-screen scans measured ~70s for all 244 names (2026-11-10)
 
-/// Which remembered Wi-Fi networks are in range (best first), and which one we're on.
-/// One full scan, matched against the saved list. Names the scan hides (no Location
-/// access) are looked up one by one instead: a scan ASKED FOR one name returns only
-/// that network. Neither path alone is enough: on 2026-12-16 the full scan named a
-/// saved network in range while every by-name lookup came back empty. Blocking: call off the main thread.
-func surveyKnownWiFi(onPhone: Bool) -> WiFiSurvey {
-    guard let iface = CWWiFiClient.shared().interface() else {
-        return WiFiSurvey(inRange: [], current: nil, detail: "no Wi-Fi interface")
+/// CoreWLAN requires Location access for names. Never prompt from a poll or diagnostic.
+/// Use the same scanner for the menu, watchdog and CLI. Blocking: run off the main thread.
+func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
+    if let reason = discoveryBlock(servicesEnabled: CLLocationManager.locationServicesEnabled(), authorized: authorized) {
+        return .unavailable(reason)
     }
-    let saved = preferredWiFiNetworks()
+    guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice), iface.powerOn() else {
+        return .unavailable("Wi-Fi is unavailable")
+    }
+    guard let saved = preferredWiFiNetworks() else {
+        return .unavailable("Couldn’t read saved Wi-Fi networks")
+    }
     let scan = try? iface.scanForNetworks(withName: nil)
-    let hidden = scan?.filter { ($0.ssid ?? "").isEmpty }.count ?? 0
+    var discovery = WiFiDiscovery(names: scan?.map { $0.ssid })
     let mine = onPhone ? nil : iface.wlanChannel()
     let myRSSI = iface.rssiValue()
-    var heard = Set<String>()
     var gap: [String: Int] = [:]   // on our channel: signal difference from our link
     func note(_ name: String, _ hit: CWNetwork) {
-        heard.insert(name)
         if let mine, let ch = hit.wlanChannel,
            ch.channelNumber == mine.channelNumber, ch.channelBand == mine.channelBand {
             gap[name] = min(gap[name] ?? .max, abs(hit.rssiValue - myRSSI))
@@ -247,22 +254,25 @@ func surveyKnownWiFi(onPhone: Bool) -> WiFiSurvey {
     // Look up the other saved names too; never discard a full-scan hit on timeout.
     var looked = 0, errors = 0, cutShort = false
     let deadline = ProcessInfo.processInfo.systemUptime + kSurveyBudgetSeconds
-    for name in saved where !heard.contains(name) {
+    for name in saved where !discovery.seen.contains(name) {
         if ProcessInfo.processInfo.systemUptime > deadline { cutShort = true; break }
         looked += 1
         guard let hits = try? iface.scanForNetworks(withName: name) else { errors += 1; continue }
-        for hit in hits where hit.ssid == nil || hit.ssid == name { note(name, hit) }
+        for hit in hits where discovery.recordDirected(hit.ssid, requested: name) { note(name, hit) }
     }
-    let inRange = rememberedMatches(saved: saved, seen: heard)
+    let inRange = rememberedMatches(saved: saved, seen: discovery.seen)
     // Two remembered networks on our channel: the one whose signal matches ours is us.
     // A search cut short may have skipped the network we're really on.
     let ranked = gap.filter { inRange.contains($0.key) }.sorted { $0.value < $1.value }
     let guess: String? = (ranked.count == 1 && !cutShort && errors == 0) || (ranked.count > 1 && ranked[1].value - ranked[0].value >= 10)
         ? ranked.first?.key : nil
     let current = onPhone ? nil : (iface.ssid() ?? guess)
-    let detail = "heard \(scan?.count ?? 0) network(s)\(scan == nil ? " (scan failed)" : ""), \(hidden) unnamed; " +
+    let detail = "heard \(scan?.count ?? 0) network(s)\(scan == nil ? " (scan failed)" : ""), \(discovery.unnamed) unnamed; " +
         "looked up \(looked) of \(saved.count) saved by name, \(errors) errors\(cutShort ? " (cut at \(Int(kSurveyBudgetSeconds))s)" : "")"
-    return WiFiSurvey(inRange: inRange, current: current, detail: detail)
+    var problem: String?
+    if discovery.namesUnavailable { problem = "Wi-Fi networks detected, but their names are unavailable" }
+    else if inRange.isEmpty && (scan == nil || cutShort || errors > 0) { problem = "Wi-Fi search incomplete. Try again" }
+    return WiFiSurvey(inRange: inRange, current: current, detail: detail, problem: problem)
 }
 
 /// Join a remembered network with its saved password. nil = joined.
@@ -557,6 +567,11 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     // immediate look for remembered Wi-Fi instead of waiting for the next ~60s round.
     private var benchedWhileLidClosed: Set<String> = []
     private var lookForWiFiNow = false
+    // Created and retained on the main run loop. No coordinate or monitoring APIs.
+    private let location = CLLocationManager()
+    private var canReadWiFiNames: Bool { location.authorizationStatus == .authorizedAlways }
+    private var checkingDiscovery = false
+    private var discoveryProblem: String?
     /// The user's Personal Hotspot name (UserDefaults; set from the menu).
     /// Empty = auto-join and manual join are inert until a name is set.
     private var hotspot: String {
@@ -591,7 +606,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         menu.items = [
             stateItem, .separator(),
             toggleSleepItem, .separator(),
-            setHotspotItem, autoJoinItem, joinNowItem, excludedWiFiItem, wifiStatusItem, errorItem,
+            setHotspotItem, autoJoinItem, joinNowItem, discoveryItem, excludedWiFiItem, wifiStatusItem, errorItem,
             .separator(),
             screenLockItem,
             .separator(),
@@ -601,7 +616,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             loginItem, quitItem,
         ].compactMap { $0 }
         // Without an explicit target the actions go up the responder chain and never reach us.
-        for item in [toggleSleepItem, setHotspotItem, autoJoinItem, joinNowItem, screenLockItem, claudeRoutingItem, codexRoutingItem, loginItem, quitItem] {
+        for item in [toggleSleepItem, setHotspotItem, autoJoinItem, joinNowItem, discoveryItem, screenLockItem, claudeRoutingItem, codexRoutingItem, loginItem, quitItem] {
             item.target = self
         }
         statusItem.menu = menu
@@ -649,6 +664,9 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
     private lazy var joinNowItem = NSMenuItem(
         title: "Join hotspot now", action: #selector(joinNow), keyEquivalent: "")
+
+    private lazy var discoveryItem = NSMenuItem(
+        title: "Set up Wi-Fi discovery…", action: #selector(checkDiscovery), keyEquivalent: "")
 
     private lazy var excludedWiFiItem = NSMenuItem(
         title: "Excluded Wi-Fi networks", action: nil, keyEquivalent: "")
@@ -757,6 +775,46 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+
+    /// Check from the actual menu app: a diagnostic launched by a terminal can have
+    /// different access. Never reuse these results for a join or change the cooldowns.
+    @objc private func checkDiscovery() {
+        guard !checkingDiscovery else { return }
+        checkingDiscovery = true
+        renderMenu()
+        Task {
+            defer { checkingDiscovery = false; renderMenu() }
+            let enabled = await offMain { CLLocationManager.locationServicesEnabled() }
+            guard enabled else {
+                showInfo("Location Services is off", "macOS requires Location Services to show Wi-Fi names. To use automatic return, turn it on in System Settings → Privacy & Security → Location Services, then choose Set up Wi-Fi discovery again")
+                return
+            }
+            switch location.authorizationStatus {
+            case .notDetermined:
+                let alert = NSAlert()
+                alert.messageText = "Allow Maxbar to find saved Wi-Fi?"
+                alert.informativeText = "macOS requires Location access to show Wi-Fi names. Maxbar doesn’t request coordinates. After allowing access, choose Check Wi-Fi discovery to verify it without joining a network"
+                alert.addButton(withTitle: "Request access")
+                alert.addButton(withTitle: "Cancel")
+                NSApp.activate(ignoringOtherApps: true)
+                if alert.runModal() == .alertFirstButtonReturn {
+                    location.requestWhenInUseAuthorization()
+                }
+            case .restricted:
+                showInfo("Location access is restricted", "Maxbar can’t check for saved Wi-Fi on this Mac")
+            case .denied:
+                showInfo("Wi-Fi names are unavailable", "To use automatic return, allow Maxbar in System Settings → Privacy & Security → Location Services")
+            case .authorizedAlways:
+                let survey = await offMain { surveyKnownWiFi(onPhone: onPhoneHotspot(), authorized: true) }
+                discoveryProblem = survey.problem
+                let result = survey.problem ?? "Saved networks found: \(survey.inRange.count)"
+                log("Wi-Fi discovery check: \(result); \(survey.detail)")
+                showInfo("Wi-Fi discovery", result)
+            @unknown default:
+                showInfo("Wi-Fi names are unavailable", "Check Location access in System Settings → Privacy & Security")
+            }
+        }
     }
 
     @objc private func toggleAutoJoin() {
@@ -984,12 +1042,18 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     private func tryKnownWiFi(reason: String, fromPhone: Bool, benchCurrent: Bool = false,
                               path: WiFiPath) async -> Bool {
         let onPhone = fromPhone || onHotspotNow   // on the phone, our channel is the phone's
-        let survey = await offMain { surveyKnownWiFi(onPhone: onPhone) }
+        let authorized = canReadWiFiNames
+        let survey = await offMain { surveyKnownWiFi(onPhone: onPhone, authorized: authorized) }
         let recovered = benchCurrent ? await offMain { internetReachable() } : false
         let latest = await offMain { wifiPath() }
         guard autoJoin, !manualJoining, !handJoined, latest == path, !recovered else {
             log("Wi-Fi search cancelled (\(reason)): path changed=\(latest != path), recovered=\(recovered), automatic=\(autoJoin && !manualJoining && !handJoined)")
             outage = OutageGate()
+            return false
+        }
+        discoveryProblem = survey.problem
+        if let problem = survey.problem {
+            log("Wi-Fi search (\(reason)) unavailable: \(problem); \(survey.detail)")
             return false
         }
         // The Wi-Fi we're on just failed: bench it once so it isn't picked again.
@@ -1008,7 +1072,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         log("Wi-Fi search (\(reason)): \(survey.inRange.count) saved in range, \(cooling) cooling down, " +
             "\(heldBack.count) excluded, \(candidates.count) eligible; \(survey.detail)")
         for ssid in candidates {
-            guard await offMain({ wifiPath() }) == path, autoJoin, !manualJoining, !handJoined else {
+            guard await offMain({ wifiPath() }) == path, canReadWiFiNames, autoJoin, !manualJoining, !handJoined else {
                 log("Automatic Wi-Fi join cancelled: path or selection changed")
                 outage = OutageGate()
                 return false
@@ -1258,11 +1322,18 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         setHotspotItem.title = ssid.isEmpty ? "Set hotspot name… (required for auto-join)" : "Set hotspot name… (\(ssid))"
         autoJoinItem.state = autoJoin ? .on : .off
         joinNowItem.isHidden = !autoJoin || ssid.isEmpty
+        discoveryItem.isEnabled = !checkingDiscovery
+        discoveryItem.title = checkingDiscovery ? "Checking Wi-Fi…" :
+            (canReadWiFiNames ? "Check Wi-Fi discovery…" : "Set up Wi-Fi discovery…")
         wifiStatusItem.isHidden = !autoJoin
         if manualJoining {
             wifiStatusItem.title = "Joining \(ssid)… (attempt \(manualAttempt)/4)"
         } else if ssid.isEmpty {
             wifiStatusItem.title = "Hotspot name not set — use Set hotspot name…"
+        } else if online && onHotspotNow && !handJoined && !canReadWiFiNames {
+            wifiStatusItem.title = "On hotspot: set up Wi-Fi discovery to switch back"
+        } else if online && onHotspotNow && !handJoined && discoveryProblem != nil {
+            wifiStatusItem.title = "On hotspot: check Wi-Fi discovery"
         } else if online {
             wifiStatusItem.title = "Internet: connected"
         } else if vpnOutageLogged {
@@ -1334,7 +1405,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         Task {
             // networksetup can take up to 8s: never on the main actor, or the menu bar freezes.
             let remembered = await offMain { preferredWiFiNetworks() }
-            showAddExclusionDialog(remembered: remembered)
+            showAddExclusionDialog(remembered: remembered ?? [])
             addingExclusion = false
         }
     }
@@ -1397,8 +1468,10 @@ enum MaxbarApp {
         // Diagnostic: `Maxbar --survey` prints what the Wi-Fi survey sees and exits.
         if CommandLine.arguments.contains("--survey") {
             let t0 = Date()
-            let s = surveyKnownWiFi(onPhone: onPhoneHotspot())
-            print("in range (best first): \(s.inRange)")
+            let authorized = CLLocationManager().authorizationStatus == .authorizedAlways
+            let s = surveyKnownWiFi(onPhone: onPhoneHotspot(), authorized: authorized)
+            if let problem = s.problem { print("discovery unavailable: \(problem)") }
+            else { print("in range (best first): \(s.inRange)") }
             print("search: \(s.detail)")
             print("on now: \(s.current ?? "unknown")")
             print(String(format: "took %.1fs", Date().timeIntervalSince(t0)))

@@ -81,6 +81,34 @@ struct OutageGate {
     }
 }
 
+/// Both permissions are required. A blocked search is not an empty scan.
+func discoveryBlock(servicesEnabled: Bool, authorized: Bool) -> String? {
+    guard servicesEnabled else { return "Location Services is off. Maxbar can’t read Wi-Fi names" }
+    guard authorized else { return "Maxbar needs Location access to read Wi-Fi names" }
+    return nil
+}
+
+/// An anonymous access point is not evidence that a specific saved network is nearby.
+struct WiFiDiscovery {
+    private(set) var seen: Set<String>
+    let unnamed: Int
+    private var unnamedDirected = false
+    var namesUnavailable: Bool { (unnamed > 0 || unnamedDirected) && seen.isEmpty }
+
+    init(names: [String?]?) {
+        let named = (names ?? []).compactMap { $0 }.filter { !$0.isEmpty }
+        seen = Set(named)
+        unnamed = (names?.count ?? 0) - named.count
+    }
+
+    mutating func recordDirected(_ name: String?, requested: String) -> Bool {
+        guard let name, !name.isEmpty else { unnamedDirected = true; return false }
+        guard name == requested else { return false }
+        seen.insert(name)
+        return true
+    }
+}
+
 /// The saved list, never a broadcast name, determines what can be joined.
 func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = nil) -> [String] {
     var matches = saved.filter { seen.contains($0) }

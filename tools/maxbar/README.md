@@ -89,6 +89,22 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
    while on Direct. Chats created on OpenAI stay on OpenAI. To use Pool for a new chat,
    select Pool first. Custom defaults are restored without copying their credentials.
 
+## Wi-Fi discovery
+
+macOS requires Location Services and permission for Maxbar to show nearby Wi-Fi
+names. Maxbar never requests coordinates. To opt in, enable Location Services in
+System Settings → Privacy & Security, then choose **Set up Wi-Fi discovery…** in
+Maxbar. Only **Request access** starts the macOS prompt. If you previously denied
+access, allow Maxbar in Location Services instead. Turning on Location Services
+is system-wide and may restore access for other apps with existing grants.
+
+Use **Check Wi-Fi discovery…** in the running app to count saved networks in
+range without asking it to join one. The count is before exclusions and retry
+delays. The normal watchdog runs independently. A terminal’s `--survey` can
+have different permissions, so verify in the menu. If access is off, automatic
+return to saved Wi-Fi is unavailable. Hotspot fallback and manual selection
+still work independently of discovery.
+
 ## Caveats
 
 - The Bluetooth wake uses a private Apple API: a macOS update can break it

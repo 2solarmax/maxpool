@@ -176,6 +176,32 @@ do {
     check(eligibleWiFiCandidates(inRange: found, current: nil, cooldown: [], excluded: [car]) == [home],
           "exclusions still apply to scan matches")
 }
+// Never turn a withheld name into a join or a claim that nothing is nearby.
+do {
+    let disabled = discoveryBlock(servicesEnabled: false, authorized: false)
+    check(disabled?.contains("Location Services is off") == true, "explain the system-wide setting first")
+    check(discoveryBlock(servicesEnabled: false, authorized: true) == disabled, "a stale grant cannot enable discovery")
+    check(discoveryBlock(servicesEnabled: true, authorized: false)?.contains("Maxbar needs") == true, "app permission is separate")
+    check(discoveryBlock(servicesEnabled: true, authorized: true) == nil, "both grants allow scanning")
+    let anonymous: [String?] = [nil, "", nil, nil, nil, nil]
+    let blocked = WiFiDiscovery(names: anonymous)
+    check(blocked.namesUnavailable, "all unnamed is not a negative result")
+    check(blocked.seen.isEmpty, "anonymous access points are never candidates")
+    check(!WiFiDiscovery(names: []).namesUnavailable, "empty radio scan is distinct from hidden names")
+    check(!WiFiDiscovery(names: nil).namesUnavailable, "failed scan is not evidence that names were withheld")
+    var mixed = WiFiDiscovery(names: [nil, home, "", home, "Unknown"])
+    check(!mixed.namesUnavailable && mixed.seen == [home, "Unknown"], "keep named hits in a partial scan")
+    check(!mixed.recordDirected(nil, requested: car), "anonymous directed hit cannot prove a saved name")
+    check(!mixed.recordDirected("", requested: car), "reject empty directed names")
+    check(!mixed.recordDirected(home, requested: car), "ignore unrelated directed hit")
+    check(rememberedMatches(saved: [car, home], seen: mixed.seen) == [home], "no guessed saved matches")
+    check(mixed.recordDirected(car, requested: car), "accept exact directed match")
+    check(rememberedMatches(saved: [car, home], seen: mixed.seen) == [car, home], "keep full and directed results")
+    var directedOnly = WiFiDiscovery(names: [])
+    check(!directedOnly.recordDirected(nil, requested: home) && directedOnly.namesUnavailable, "anonymous directed-only result is not an empty scan")
+    var hidden = blocked
+    check(hidden.recordDirected(home, requested: home) && !hidden.namesUnavailable, "a named directed result resolves an anonymous full scan")
+}
 // Reading the Wi-Fi link and the internet route apart (real ipconfig/route shapes).
 do {
     let summary = "<dictionary> {\n  BSSID : <redacted>\n  InterfaceType : WiFi\n  Router : 192.0.2.1\n  SSID : <redacted>\n}"
