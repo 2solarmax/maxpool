@@ -2455,32 +2455,18 @@ async function forwardRequest(
           budget: requestInfo.codexSearchBudget,
         });
       };
-      const attemptedCredential = account.credential;
       upstreamRes = await fetchUpstream();
-      if (openAI && upstreamRes.status === 401) {
-        // A revoked or early-expired access token can be rejected before its
-        // saved expiry. Only the normal writer may refresh it, at most once
-        // per request. Reuse a credential another request already refreshed.
-        if (account.credential === attemptedCredential && !signal.aborted) await accountManager.ensureTokenFresh(account.index, true);
-        if (account.credential !== attemptedCredential) {
-          // The 401 belongs to the old credential. Keep the refreshed row, but
-          // don't repeat a spent replay or restart a search that may have run.
-          if (requestInfo.codexReplayUsed || requestInfo.codexSearchBudget?.used > 0) {
-            await upstreamRes.body?.cancel().catch(() => {});
-            res.off('close', onClientClose);
-            accountManager.settleSessionProviderAttempt?.(lease);
-            accountManager.releaseAccount(lease, { neutral: true });
-            ctx.status = 502;
-            if (!clientGone.signal.aborted && !res.destroyed && !res.writableEnded) {
-              sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
-            }
-            return;
-          }
-          if (!signal.aborted) {
-            await upstreamRes.body?.cancel();
-            upstreamHeaders.authorization = `Bearer ${account.credential}`;
-            upstreamRes = await fetchUpstream();
-          }
+      if (openAI && upstreamRes.status === 401 && !signal.aborted) {
+        // Only the normal writer may refresh a rejected token. Reuse a token
+        // another request refreshed, but don't restart a spent turn or search.
+        if (upstreamHeaders.authorization === `Bearer ${account.credential}`) {
+          await accountManager.ensureTokenFresh(account.index, true);
+        }
+        if (upstreamHeaders.authorization !== `Bearer ${account.credential}` && !signal.aborted
+          && !requestInfo.codexReplayUsed && !(requestInfo.codexSearchBudget?.used > 0)) {
+          await upstreamRes.body?.cancel();
+          upstreamHeaders.authorization = `Bearer ${account.credential}`;
+          upstreamRes = await fetchUpstream();
         }
       }
       if (upstreamRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
@@ -2838,6 +2824,15 @@ async function forwardRequest(
         accountManager.markRateLimited(account.index, PROVIDER_FORBIDDEN_COOLDOWN_SEC, { status: 403, recordFailure: false });
         accountManager.releaseAccount(lease, { neutral: true });
       } else {
+        // A wire or translated 401 can arrive after this credential was rotated.
+        if (openAI && upstreamHeaders.authorization !== `Bearer ${account.credential}`) {
+          accountManager.releaseAccount(lease, { neutral: true });
+          ctx.status = 502;
+          if (!res.destroyed && !res.writableEnded) {
+            sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
+          }
+          return;
+        }
         // 401 = genuinely bad/missing credentials → permanent disable (needs re-auth).
         accountManager.markAuthFailed(account.index, upstreamRes.status, 'auth_failed');
         accountManager.releaseAccount(lease, { status: upstreamRes.status, error: 'auth_failed' });
