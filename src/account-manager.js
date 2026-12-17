@@ -6937,10 +6937,13 @@ export class AccountManager {
     const group = this.capacityGroupOf(a);
     // Only an identity-matched local member supplies local history for a report.
     // Placement retains its legacy alias lookup during this reporting change.
-    const names = new Set(group.filter(x => !report || !x.remote)
-      .map(x => x.remote?.remoteName || x.name));
+    // Unstamped windows predate owner stamps and remain a documented reporting limit.
     let local = [];
-    for (const n of names) local = mergeCycles(local, this.capacity.closedCycles(n, window));
+    for (const x of group.filter(y => !report || !y.remote)) {
+      const owners = report && new Set(this._localCacheKeys(x));
+      const own = c => !report || (!c.ownerChanged && (!c.owner || owners.has(c.owner)));
+      local = mergeCycles(local, this.capacity.closedCycles(x.remote?.remoteName || x.name, window).filter(own));
+    }
     let remote = [];
     for (const x of group) {
       if (x.remote && Array.isArray(x.remoteCycles?.[window])) remote = mergeCycles(remote, x.remoteCycles[window]);

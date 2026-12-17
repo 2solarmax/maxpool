@@ -453,9 +453,12 @@ export class CapacityLedger {
           startedAt: at, tokensSoFar: 0, lastAccrualAt: at,
           complete: !joined, disabledDuring: false, axis: AXIS_ALL,
           ...(joined ? { partialReason: 'joined-mid-window' } : {}),
+          ...(typeof owner === 'string' ? { owner } : {}),
         };
       }
       const o = rec[w].open;
+      // Reports use this to keep a reused account name from inheriting old windows.
+      if (typeof owner === 'string' && o.owner !== owner) o.ownerChanged = true;
       o.tokensSoFar += total;
       o.cacheRead = (o.cacheRead || 0) + cr;
       o.cacheCreation = (o.cacheCreation || 0) + cc;
@@ -604,6 +607,7 @@ export class CapacityLedger {
       // percentage counts everything). Dropping it here made every tank read "bounded".
       ...(open.windowStartedAt != null ? { windowStartedAt: open.windowStartedAt } : {}),
       ...(open.peakReset ? { spansRefill: true } : {}),
+      ...(open.owner ? { owner: open.owner } : {}), ...(open.ownerChanged ? { ownerChanged: true } : {}),
       ...(open.samples?.length ? { samples: thin(open.samples) } : {}),
       axis: open.axis || 'io',
       ...(open.cacheRead !== undefined ? { cacheRead: open.cacheRead, cacheCreation: open.cacheCreation || 0 } : {}),

@@ -41,11 +41,18 @@ test('provider namesakes never share a capacity history or location', () => {
   assert.doesNotMatch(row, /9\.0B|both/);
   assert.match(page(am).find(l => l.includes('Anthropic')), /9\.0B/);
   am.removeAccount(0);
+  const reused = new AccountManager([{ name: 'reused', type: 'oauth', accountUuid: 'old' }], 0.9);
+  reused.accrueCapacity(0, { input: 9e9 }, now - week);
+  reused.capacity.closeCycle('reused', 'wk', now, { finalUtilization: 1 });
+  reused.removeAccount(0);
+  reused.addAccount({ name: 'reused', type: 'oauth', accountUuid: 'new' });
+  assert.doesNotMatch(page(reused).find(l => l.includes('reused ')), /9\.0B/, 'a reused name has its own history');
   assert.doesNotMatch(codex(page(am)), /9\.0B|both/, 'retired local alias is not ownership evidence');
 });
 
 test('a linked live window counts only when the pool proves it is eligible', () => {
-  const open = { startedAt: now, windowStartedAt: now, tokensSoFar: 3e9, peakUtilization: 0.5, samples: [] };
+  const open = { startedAt: now, windowStartedAt: now, tokensSoFar: 3e9, peakUtilization: 0.5,
+    samples: [{ t: now, tokens: 3e9, util: 0.5 }] };
   for (const flags of [{ disabledDuring: undefined }, { peakReset: undefined }, { disabledDuring: true }]) {
     assert.match(codex(page(mirror([], { ...open, ...flags }))), /--\s+@50%\s+1st wk/);
   }

@@ -1,6 +1,7 @@
 /** Terminal reporting only. Never change placement estimates, stored cycles or subscription settings. */
 import { median, TANK_MIN_UTIL } from './capacity-ledger.js';
 import { subscriptionTermsFor, isRenewalQuote } from './subscription-terms.js';
+import { isClaudeOAuthAccount } from './account-config.js';
 
 const duration = { wk: 7 * 86400e3, ses: 5 * 3600e3 };
 const sessionsPerWeek = duration.wk / duration.ses;
@@ -69,7 +70,12 @@ function reading(am, row, win) {
   // Older linked pools omit these flags, so their live window cannot be shown eligible.
   const eligible = open && a.enabled !== false
     && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean'));
-  const current = eligible ? observed(open, win, false) : null;
+  // A linked percentage includes this laptop's use, but the linked window does not.
+  const laptopUse = a.remote && row.group.some(i => {
+    const x = am.accounts[i], o = !x.remote && am.capacity.openCycle(x.name, win);
+    return o?.tokensSoFar > 0 && o.lastAccrualAt >= open?.startedAt;
+  });
+  const current = eligible && !laptopUse ? observed(open, win, false) : null;
   return { current, used, stats, open, history };
 }
 
@@ -107,7 +113,7 @@ export function capacityBilling(config, am, row) {
     return { plan: `${tier}${quote}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, quote: !!quote };
   }
   // Legacy local settings are monthly estimates, not evidence of a linked invoice.
-  if (a.remote || a.type !== 'oauth' || a.provider !== 'anthropic' || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
+  if (a.remote || !isClaudeOAuthAccount(a) || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
   const monthly = am.monthlyPriceFor(row.priceAccount);
-  return monthly == null ? { plan: '--' } : { plan: `est $${monthly}/mo`, monthly, mark: '$' };
+  return monthly == null ? { plan: '--' } : { plan: `est $${monthly}/mo`, monthly, mark: '$', est: true };
 }
