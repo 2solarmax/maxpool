@@ -2614,7 +2614,9 @@ async function forwardRequest(
         return;
       }
 
+      const resetAtMs = fiveHourRefusalAt(account, errorBody);
       accountManager.markRateLimited(account.index, retryAfter, {
+        zaiSessionDeadline: resetAtMs,
         status: 429,
         recordFailure: false,
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
@@ -2639,7 +2641,6 @@ async function forwardRequest(
       if (!account.remote) {
         const refusal = weeklyRefusalOf(account, rateLimitHeaders, errorBody, rateLimit, nativeLimit);
         try {
-          const resetAtMs = fiveHourRefusalAt(account, errorBody);
           if (resetAtMs && accountManager.providerReactiveReset) {
             Promise.resolve().then(() => accountManager.providerReactiveReset(account, resetAtMs, '5h'))
               .catch(() => { /* best-effort; the sweep retries */ });

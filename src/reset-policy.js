@@ -247,6 +247,11 @@ export function wallClaimHeld(refillAt, grant, now, { peersWithRoom, holdersInPo
   return Number.isInteger(count) && count >= POLICY.holdMinPeers * holders;
 }
 
+// The provider reports a window to milliseconds, but refusals use whole seconds.
+export function sameZaiWindow(a, b) {
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1000;
+}
+
 /** Decide the z.ai action. Returns {kind:'card', card, resetType} | null. */
 export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = {}) {
   if (!account || account.enabled === false || account.poolBenchedBy || account.remote || account.subscriptionGone || account.refreshDead || account.quota?.noPlan) return null;               // R0
@@ -262,7 +267,7 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
   const weeklyCard = weeklyCards[0] || null;
 
   // --- weekly card: clears BOTH windows (z.ai docs; measured 100%->0% both)
-  if (weeklyCard) {
+  if (weeklyCard && !sameZaiWindow(q.zaiWeekRedeemedUntil, q.providerWkReset)) {
     const atWall = weeklyLimitReached(wkUtil);
     // The shared expiry planner (planExpiringReset): inside its last POLICY.lastResortMs
     // a card is spent although the week is not full — unless the free refill lands first.
@@ -292,8 +297,7 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
   if (fiveHourCards.length) {
     const sesUtil = q.providerSes;
     const sesReset = q.providerSesReset;
-    const spentFor = account.resetOutcomes?.['5h']?.refillAt;
-    const alreadyReset = Number.isFinite(spentFor) && Number.isFinite(sesReset) && Math.abs(spentFor - sesReset) <= 1000;
+    const alreadyReset = sameZaiWindow(q.zaiSessionRedeemedUntil, sesReset);
     if (!alreadyReset && !weeklyLimitReached(wkUtil) && (sesReset == null || sesReset > now) && Number.isFinite(sesUtil)) {
       if (sesUtil >= POLICY.sessionLimitReached) {
         return { kind: 'card', card: fiveHourCards[0], resetType: 'FIVE_HOUR', reason: 'session at limit' };

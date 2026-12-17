@@ -17,7 +17,7 @@ import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from 
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
   POLICY, CLAUDE_WALL_WEEKLY, probeSentAt, wallClaimHeld, HOLD_POOL_HAS_ROOM, codexAutoResetOn,
-  steerForExpiringReset, weeklyUsedWithRefusal, resetOutcomeLabel, retryAfterFailedReset, RESET_OUTCOME, noteResetOutcome,
+  sameZaiWindow, steerForExpiringReset, weeklyUsedWithRefusal, resetOutcomeLabel, retryAfterFailedReset, RESET_OUTCOME, noteResetOutcome,
 } from './reset-policy.js';
 import {
   LISTING_FRESH_MS, LIFT_GRACE_MS, CLAIM_STALE_LISTING_MAX_MS, CLAIM_BACKOFF_STEPS_MS,
@@ -441,6 +441,7 @@ const PERSISTED_QUOTA_FIELDS = [
   // flag and the fast-refill discount (plus the TUI "Wk none" rendering) silently
   // drops until the next probe sweep re-learns it. The probe still rewrites it on
   // every successful sweep, so a plan change heals on the same cadence.
+  'zaiSessionRedeemedUntil', 'zaiWeekRedeemedUntil',
   'weeklyAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
   'providerQuotaSource', 'lastProbeOkAt', 'probeRetryAt', 'noPlan', 'codexModels', 'codexCatalogEtag', 'codexCatalogVersion',
   'codexCatalogCheckedAt', 'codexResetCredits', 'codexLimitByModel', 'codexScopedFiveHour', 'codexSharedFiveHourVerified', 'codexFiveHourAbsent', 'codexWeeklyReadingAt',
@@ -6628,14 +6629,16 @@ export class AccountManager {
     q.providerQuotaSource = usage.source || 'zai';
     q.noPlan = false; // a real reading means the plan exists (renewed / re-bought)
     if (usage.ses) {
-      if (usage.ses.utilization != null) q.providerSes = clamp01(usage.ses.utilization);
+      if (sameZaiWindow(q.zaiSessionRedeemedUntil, usage.ses.resetAt)) q.providerSes = null;
+      else if (usage.ses.utilization != null) q.providerSes = clamp01(usage.ses.utilization);
       if (usage.ses.resetAt != null) {
         q.providerSesReset = usage.ses.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.ses.resetAt);
       }
     }
     if (usage.wk) {
-      if (usage.wk.utilization != null) q.providerWk = clamp01(usage.wk.utilization);
+      if (sameZaiWindow(q.zaiWeekRedeemedUntil, usage.wk.resetAt)) q.providerWk = null;
+      else if (usage.wk.utilization != null) q.providerWk = clamp01(usage.wk.utilization);
       if (usage.wk.resetAt != null) {
         q.providerWkReset = usage.wk.resetAt;
         this._noteCapWindowSpan(account, 'wk', usage.wk.resetAt);
@@ -7346,6 +7349,8 @@ export class AccountManager {
 
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (benchSeconds * 1000);
+    // Each refusal owns its own block, independent of the duration of backoff.
+    if (account.provider === 'zai') account.zaiBench = { sessionDeadline: options.zaiSessionDeadline ?? null };
     account.lastStatus = options.status || 429;
     account.lastError = 'rate_limited';
     account.lastErrorAt = Date.now();
