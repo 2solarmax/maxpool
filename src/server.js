@@ -1862,13 +1862,13 @@ async function forwardRequest(
       if (upRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       linkStatus = upRes.status;
       ctx.status = upRes.status;
-      if (linkedReplay && upRes.status === 404 && !upRes.headers.has(LINK_GZIP_HEADER)
+      if (linkedReplay && [401, 404].includes(upRes.status) && !upRes.headers.has(LINK_GZIP_HEADER)
         && !upRes.headers.has(LINK_PER_PERSON_HEADER) && !upRes.headers.has(CODEX_REPLAY_HEADER)
         && !upRes.headers.has(SERVED_ACCOUNT_HEADER)) {
         upRes.body?.cancel().catch(() => {});
         finishLink({ neutral: true, status: 502, error: 'remote_replay_unsupported' });
         ctx.status = 502;
-        logFailedAttempt(account.name, 'remote-404', 'linked pool did not accept the private replay operation', 'surfaced');
+        logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool did not accept the private replay operation', 'surfaced');
         sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
         return;
       }
@@ -2457,15 +2457,30 @@ async function forwardRequest(
       };
       const attemptedCredential = account.credential;
       upstreamRes = await fetchUpstream();
-      if (openAI && upstreamRes.status === 401 && !signal.aborted) {
+      if (openAI && upstreamRes.status === 401) {
         // A revoked or early-expired access token can be rejected before its
         // saved expiry. Only the normal writer may refresh it, at most once
         // per request. Reuse a credential another request already refreshed.
-        if (account.credential === attemptedCredential) await accountManager.ensureTokenFresh(account.index, true);
-        if (account.credential !== attemptedCredential && !signal.aborted) {
-          await upstreamRes.body?.cancel();
-          upstreamHeaders.authorization = `Bearer ${account.credential}`;
-          upstreamRes = await fetchUpstream();
+        if (account.credential === attemptedCredential && !signal.aborted) await accountManager.ensureTokenFresh(account.index, true);
+        if (account.credential !== attemptedCredential) {
+          // The 401 belongs to the old credential. Keep the refreshed row, but
+          // don't repeat a spent replay or restart a search that may have run.
+          if (requestInfo.codexReplayUsed || requestInfo.codexSearchBudget?.used > 0) {
+            await upstreamRes.body?.cancel().catch(() => {});
+            res.off('close', onClientClose);
+            accountManager.settleSessionProviderAttempt?.(lease);
+            accountManager.releaseAccount(lease, { neutral: true });
+            ctx.status = 502;
+            if (!clientGone.signal.aborted && !res.destroyed && !res.writableEnded) {
+              sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
+            }
+            return;
+          }
+          if (!signal.aborted) {
+            await upstreamRes.body?.cancel();
+            upstreamHeaders.authorization = `Bearer ${account.credential}`;
+            upstreamRes = await fetchUpstream();
+          }
         }
       }
       if (upstreamRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
@@ -2481,7 +2496,7 @@ async function forwardRequest(
       // A hosted search can have executed before a wire or translated 502. Block
       // replay before the cloud's own retry, not only when granting the edge a move.
       const uncertainSearch = nativeCodex && upstreamRes?.status === 502
-        && openAIRequest?.webSearch && !openAIRequest.boundedSearch;
+        && openAIRequest?.webSearch && openAIRequest.body.tool_choice !== 'none' && !openAIRequest.boundedSearch;
       if (uncertainSearch || (openAIRequest?.boundedSearch && requestInfo.codexSearchBudget?.used > 0)) {
         // The search may have already run even though its answer is not visible.
         // Another pool has no copy of this request's remaining search budget.
