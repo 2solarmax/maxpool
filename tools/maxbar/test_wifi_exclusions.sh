@@ -8,5 +8,5 @@ OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 cp "$SRC" "$OUT/WiFiExclusions.swift"
 cp test_wifi_exclusions_main.swift "$OUT/main.swift"
-swiftc -swift-version 6 -o "$OUT/t" "$OUT/WiFiExclusions.swift" "$OUT/main.swift"
+swiftc -swift-version 6 -o "$OUT/t" "$OUT/WiFiExclusions.swift" WiFiHandoff.swift "$OUT/main.swift"
 "$OUT/t"

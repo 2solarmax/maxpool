@@ -2614,7 +2614,9 @@ async function forwardRequest(
         return;
       }
 
+      const resetAtMs = fiveHourRefusalAt(account, errorBody);
       accountManager.markRateLimited(account.index, retryAfter, {
+        zaiSessionDeadline: resetAtMs,
         status: 429,
         recordFailure: false,
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
@@ -2639,7 +2641,10 @@ async function forwardRequest(
       if (!account.remote) {
         const refusal = weeklyRefusalOf(account, rateLimitHeaders, errorBody, rateLimit, nativeLimit);
         try {
-          if (refusal && accountManager.onWeeklyRefusal) {
+          if (resetAtMs && accountManager.providerReactiveReset) {
+            Promise.resolve().then(() => accountManager.providerReactiveReset(account, resetAtMs, '5h'))
+              .catch(() => { /* best-effort; the sweep retries */ });
+          } else if (refusal && accountManager.onWeeklyRefusal) {
             Promise.resolve(accountManager.onWeeklyRefusal(account, refusal))
               .catch(() => { /* best-effort; the sweep retries */ });
           } else if (rateLimit.modelScope && account.type === 'oauth' && account.provider !== 'codex' && accountManager.tryReactiveClaim) {
@@ -4156,6 +4161,21 @@ function zaiResetStamp(message) {
   return resetMatch?.[1];
 }
 
+function zaiResetAtMs(message) {
+  const stamp = typeof message === 'string' && zaiResetStamp(message)?.trim();
+  if (!stamp || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(stamp)) return null;
+  const zoned = /Z$|[+-]\d{2}:?\d{2}$/i.test(stamp);
+  return Date.parse(stamp.replace(' ', 'T') + (zoned ? '' : '+08:00'));
+}
+
+function fiveHourRefusalAt(account, body) {
+  if (account.type !== 'provider' || account.provider !== 'zai') return null;
+  const parsed = parseJsonError(body);
+  if (String(parsed?.code) !== '1308') return null;
+  const at = zaiResetAtMs(parsed.message);
+  return at > Date.now() ? at : null;
+}
+
 function parseProviderRetryAfter(body, provider) {
   const parsed = parseJsonError(body);
   const code = parsed?.code;
@@ -4253,8 +4273,7 @@ function weeklyRefusalOf(account, headers, errorBody, rateLimit, nativeLimit) {
     if (!weekly) return null;
     if (monthly) {
       const q = account.quota || {};
-      const stamp = zaiResetStamp(parsed.message);
-      const at = stamp && Date.parse(/[zZ]$|[+-]\d{2}:?\d{2}$/.test(stamp) ? stamp : stamp.replace(' ', 'T') + '+08:00');
+      const at = zaiResetAtMs(parsed.message);
       const now = Date.now();
       if (!(at > now && q.providerWk >= RATE_LIMIT_EXHAUSTION_FLOOR && q.providerWkReset > now
         && now - q.lastProbeOkAt <= CLAIM_FRESH_MS && Math.abs(at - q.providerWkReset) <= 1000)) return null;

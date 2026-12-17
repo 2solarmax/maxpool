@@ -71,9 +71,9 @@ test('R1: LAST RESORT — inside its last 30 minutes a card is spent from 30% us
     // A last-resort spend is never held for the free refill by spare accounts.
     assert.equal(decideZai(acct({ wk: 0.8, ses: 0.3 }), cards, Date.now(), { peersWithRoom: () => 5 })?.reason, LAST_RESORT_REASON);
   }
-  // A five-hour card is never a last resort: only a full five-hour window spends it.
+  // A five-hour card is a last resort only against its own known window (below).
   const fiveHour = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: soon(10 * 60_000), expired: false }] };
-  assert.equal(decideZai(acct({ wk: 0.5, ses: 0.9 }), fiveHour), null);
+  assert.equal(decideZai(acct({ wk: 0.5, ses: 0.9 }), fiveHour), null, 'window refill unknown: kept');
 });
 
 test('R1: below the wall does NOT fire (save the card)', () => {
@@ -149,11 +149,17 @@ test('5h card: never spent on an account blocked for ANOTHER reason (it would li
   assert.equal(at({ outsideUsage: { outside: true } }), null, 'key used outside the pool (R7)');
 });
 
-test('5h card: not on a dying basis, and expired/undated cards are handled', () => {
-  // Expiry is never a reason to spend (owner, final contract 2026-11-27): a 5h card in
-  // its last hours is kept below 100% exactly like any other card.
+test('5h card: last resort only in its final 30 minutes, and expired/undated cards are handled', () => {
+  // Two hours left is not the last resort yet.
   const dying = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: soon(2 * H), expired: false }] };
-  assert.equal(decideZai(acct({ wk: 0.2, ses: 0.9 }), dying), null, 'dying 5h card below the limit: not spent');
+  const window = (ses, refill = 2 * H) => { const a = acct({ weeklyAbsent: true, ses }); a.quota.providerSesReset = soon(refill); return a; };
+  assert.equal(decideZai(window(0.9), dying), null, '2h left below the limit: kept');
+  const last = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: soon(25 * 60_000), expired: false }] };
+  assert.equal(decideZai(window(0.99), last)?.reason, LAST_RESORT_REASON, '25 minutes left at 99%: spent');
+  assert.equal(decideZai(window(0.29), last), null, 'under 30% of the window: kept');
+  assert.equal(decideZai(window(0.9, 10 * 60_000), last), null, 'the window refills before the card dies: kept');
+  const reset = window(0.99); reset.quota.zaiSessionRedeemedUntil = reset.quota.providerSesReset;
+  assert.equal(decideZai(reset, last), null, 'this window was already reset: kept');
   assert.equal(decideZai(acct({ wk: 0.2, ses: 1 }), dying)?.resetType, 'FIVE_HOUR', 'at the limit it is spent, dying or not');
   // An expired 5h card is never chosen (R3).
   const expired = { weekly: [], fiveHour: [{ recordId: 5, expiresAt: soon(-1 * H), expired: true }] };
@@ -828,7 +834,7 @@ test('REAL WIRING: a 5h card is redeemed through the prober only once the probed
           wk: { utilization: wkUtil, resetAt: Date.now() + 3 * DAY } }),
         cardsFn: async () => ({ weekly: [], fiveHour: [{ recordId: 6, grantType: 'GLOBAL', expiresAt: Date.now() + 20 * DAY, expired: false }] }) });
       await prober.probeProvider(a);
-      assert.equal(a.quota.providerSes, sesUtil, 'precondition: the probe reading is what the decision sees');
+      assert.equal(expectSpent ? a.resetOutcomes['5h'].util : a.quota.providerSes, sesUtil, 'decision uses this probe reading');
       if (expectSpent) {
         assert.equal(posts.length, 1, `session ${sesUtil} / week ${wkUtil}: the card is redeemed`);
         assert.equal(posts[0].resetType, 'FIVE_HOUR', 'the DEDICATED five-hour card is what is sent');

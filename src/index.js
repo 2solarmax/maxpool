@@ -994,7 +994,8 @@ async function serverWorkerCommand() {
   // card rule. Primary worker only, like every other automatic reset.
   accountManager.codexReactiveReset = accounts => hasLease
     ? codexReset.maybeRedeemForPool(accounts, { reactive: true }).then(result => result?.redeemed === true) : false;
-  accountManager.providerReactiveReset = (account, now) => hasLease ? prober.redeemWeeklyCardNow(account, now) : false;
+  accountManager.providerReactiveReset = (account, now, window) => hasLease
+    ? (window === '5h' ? prober.checkFiveHourNow(account, now) : prober.redeemWeeklyCardNow(account, now)) : false;
   const owningCodex = name => accountManager.accounts.find(a => a.name === name && a.codexAuth === 'native' && !a.remote && !a.poolBenchedBy);
   // Tell the AM the probe cadence so the TUI can flag a scoped/provider tag whose
   // background probe has gone stale (> 3× interval since last success).

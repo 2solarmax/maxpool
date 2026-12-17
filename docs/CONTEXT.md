@@ -30,6 +30,17 @@ Local windows record each identity that adds tokens; a window open at upgrade ta
 the first identity seen. Older closed windows have none and still follow the name.
 Current stays blank while the laptop and a linked pool both use that account. A default Claude price is marked est.
 
+## 2026-12-16 — GLM five-hour reset checks
+
+A five-hour refusal used to wait for the next sweep. A dated 1308 now triggers a
+fresh check without delaying failover. Only a matching full session can use its
+own card in that check. Sweeps and reactive checks serialize per account, and the
+reset deadline identifies a window already redeemed while usage updates lag.
+
+On plans without a weekly limit, the scheduled check applies the shared last-resort
+rule to the five-hour window when its free refill comes after the card expires.
+Plans with weekly limits keep their existing expiry policy.
+
 ## 2026-12-16 — distinguish a known end date from missing billing data
 
 The accounts table used the same dashes for a stopped plan and an unknown one.
@@ -209,6 +220,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 ---
 
 ## Decisions
+
+### 2026-12-16 · #13 — Separate Wi-Fi loss from tunnel failures
+
+A VPN can change the internet route without disconnecting Wi-Fi. Count failed probes only on a stable path, identify tethering from the physical router, and recheck before automatic joins. Match saved names against the full scan first: directed scans can return nothing even for a visible saved network. Keep preferences and network names local.
 
 ### 2026-12-12 · #12 — Keep Maxbar running after the notification permission reply
 

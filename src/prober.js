@@ -13,7 +13,7 @@ import { listSubscriptions, monthlyPriceUSD } from './zai-subs.js';
 import { rememberZaiTerms } from './subscription-terms.js';
 import { listResetGrants, claimResetGrant, appliesTo, clearsGeneralWeekly } from './claude-reset-grants.js';
 import {
-  decideZai, decideClaudeWithReason, CLAUDE_WALL_WEEKLY, codexAutoResetOn,
+  sameZaiWindow, decideZai, decideClaudeWithReason, CLAUDE_WALL_WEEKLY, codexAutoResetOn,
   POLICY, RESET_OUTCOME, noteResetOutcome, retryAfterFailedReset, LAST_RESORT_REASON, weeklyUsedWithRefusal,
 } from './reset-policy.js';
 import { zaiHourlyCalls, compareOutsideUsage, isUsableZaiUsage, OUTSIDE_CHECK_MS } from './outside-usage.js';
@@ -40,6 +40,8 @@ export const EMPTY_INVENTORY_CHECKS_PER_SWEEP = 1;
 // The sweep-decision skips that mean "this tick's LISTING can't be trusted" — the
 // only skips after a successful probe that hand a held wall to the rescue (r2 #1).
 const STALE_LISTING_SKIPS = new Set(['listing stale', 'listing failed']);
+const zaiCardAvailable = (card, now) => card && !card.expired && card.recordId != null
+  && (card.expiresAt == null || card.expiresAt > now);
 
 export class Prober {
   constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, providerProbeFn = fetchProviderUsage, grantsFn = listResetGrants, timeoutMs = 10_000, log = console.log, usageGapMs = null, zaiUsageFn = fetchZaiModelUsage, cardsFn = listResetCards, now = Date.now, codexProbeFn = fetchCodexUsage, codexCatalogFn = listNativeCodexModels, onCodexQuota } = {}) {
@@ -68,6 +70,7 @@ export class Prober {
     this._sweepStart = 0;         // rotates the per-sweep start account (fairness)
     this.zaiUsageFn = zaiUsageFn; // z.ai hourly model-usage fetch (outside-usage detector)
     this.cardsFn = cardsFn;       // reset-card listing, injectable like the others
+    this._zaiChecks = new Map();
     this._now = now;              // clock (tests inject; defaults to the real one)
   }
 
@@ -99,7 +102,7 @@ export class Prober {
     this._stopping = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     if (this._pendingSleep) this._pendingSleep(); // abort an in-flight pacing wait
-    if (this._inflight) { try { await this._inflight; } catch { /* swallow */ } }
+    await Promise.allSettled([this._inflight, ...[...this._zaiChecks.values()].map(queue => queue.tail)]);
   }
 
   /** Probe every OAuth account (usage endpoint) and every provider account with a
@@ -411,57 +414,149 @@ export class Prober {
     });
   }
 
-  /** Probe one PROVIDER account. Provider tokens are static API keys (no OAuth
-   *  refresh). Best-effort; never throws. */
-  async probeProvider(account) {
+  _currentProviderRow(account, credential) {
+    return !this._stopping && this.am.writerLease !== false
+      && this.am.accounts[account.index] === account && account.credential === credential;
+  }
+
+  _canCheckZai(account, credential) {
+    return credential && this._currentProviderRow(account, credential) && account.provider === 'zai'
+      && !account.remote && !account.poolBenchedBy && account.enabled !== false;
+  }
+
+  _canRedeemZai(account, credential) {
+    return this._canCheckZai(account, credential) && !account.refreshDead && !account.subscriptionGone
+      && !account.quota?.noPlan && !account.outsideUsage?.outside;
+  }
+
+  // Coalesce identical checks; serialize different modes from the first read through
+  // the post-redemption refresh. Never let a queued check use a replacement key/row.
+  _queueZaiCheck(account, mode, check) {
+    const { name, credential } = account;
+    const canStart = () => mode === 'sweep' ? this._currentProviderRow(account, credential) : this._canCheckZai(account, credential);
+    if (!canStart()) return Promise.resolve(false);
+    let queue = this._zaiChecks.get(name);
+    if (!queue) this._zaiChecks.set(name, queue = { jobs: new Map() });
+    const prior = queue.jobs.get(mode);
+    if (prior?.account === account && prior.credential === credential) return prior.work;
+    const job = { account, credential };
+    job.work = Promise.resolve(queue.tail).then(() => canStart() && check(credential))
+      .catch(() => false).finally(() => {
+        if (queue.jobs.get(mode) === job) queue.jobs.delete(mode);
+        if (queue.tail === job.work) this._zaiChecks.delete(name);
+      });
+    queue.jobs.set(mode, job);
+    queue.tail = job.work;
+    return job.work;
+  }
+
+  checkFiveHourNow(account, resetAtMs) {
+    if (!Number.isFinite(resetAtMs) || resetAtMs <= this._now()) return Promise.resolve(false);
+    return this.probeProvider(account, { resetAtMs });
+  }
+
+  /** The sweep reads provider quota. A refusal adds a matching-deadline check, not a
+   *  quota override, and can never authorize a weekly or last-resort card. */
+  probeProvider(account, { resetAtMs } = {}) {
+    if (account?.provider === 'zai') {
+      return this._queueZaiCheck(account, resetAtMs ?? 'sweep', credential => this._probeProvider(account, credential, resetAtMs));
+    }
+    if (account && resetAtMs === undefined) return this._probeProvider(account, account.credential);
+    return Promise.resolve(false);
+  }
+
+  async _probeProvider(account, credential, resetAtMs) {
     try {
+      const reactive = resetAtMs !== undefined;
+      if (!this._currentProviderRow(account, credential) || (reactive && resetAtMs <= this._now())) return false;
+      const sentAt = this._now();
       const usage = await this._withTimeout(this.providerProbeFn(account));
-      if (!usage) return; // timed out — try again next cycle
+      if (!usage || !this._currentProviderRow(account, credential) || (reactive && !this._canCheckZai(account, credential))) return false;
       this.am.applyProviderUsage(account.index, usage);
+      if (account.provider !== 'zai' || !this._canCheckZai(account, credential)) return false;
+
+      const ses = usage.ses?.utilization;
+      const sesReset = usage.ses?.resetAt;
+      const fullSession = !usage.error && !usage.noPlan && Number.isFinite(ses) && ses >= POLICY.sessionLimitReached;
+      const matchesRefusal = now => fullSession && resetAtMs > now && Number.isFinite(sesReset) && sesReset > now
+        && sameZaiWindow(resetAtMs, sesReset) && (!usage.wk || Number.isFinite(usage.wk.utilization));
+      // A full window with a card that is not spent says why, once per window.
+      const held = reason => {
+        if (!fullSession) return false;
+        const key = `${reason}:${sesReset}`;
+        if (account._fullWindowHeld !== key) this.log(`[reset-card] row ${account.index}: five-hour limit reached; card kept (${reason})`);
+        account._fullWindowHeld = key;
+        return false;
+      };
+      if (reactive && !matchesRefusal(this._now())) return held('refusal and usage do not match');
       await this._checkOutsideUsage(account);
-      // Reset cards piggyback on the same poll cycle (z.ai only; zero-spend read).
-      // Failures are swallowed on purpose: cards are an enhancement, never a probe
-      // health signal — a card-list 401 must not turn the quota bars stale.
-      // OWNER GATE (2026-09-30): disabled accounts are excluded from listing AND
-      // redemption entirely — a readable key on a disabled account (someone else
-      // uses it) is not authority to act.
-      // A duplicate-guard-benched copy never redeems: the team pool owns that key now,
-      // and two pools redeeming one key would burn two cards for one reset.
-      if (account.enabled !== false && account.credential && !account.poolBenchedBy) {
-        // Subscription (price-per-token column): same cadence, same key, best-effort.
-        if (account.provider === 'zai' && this.am.applyMonthlyPrice) {
-          try {
-            if (!account._subsCheckedAt || Date.now() - account._subsCheckedAt > 24 * 3600_000) {
-              const credential = account.credential;
-              const subs = await this._withTimeout(listSubscriptions(credential));
+      if (!this._canCheckZai(account, credential)) return false;
+      // Subscription price piggybacks on the ordinary sweep, not the refusal check.
+      if (!reactive && this.am.applyMonthlyPrice) {
+        try {
+          if (!account._subsCheckedAt || Date.now() - account._subsCheckedAt > 24 * 3600_000) {
+            const subs = await this._withTimeout(listSubscriptions(credential));
+            if (this._canCheckZai(account, credential)) {
               account._subsCheckedAt = Date.now();
-              if (subs && !subs.error && account.credential === credential) {
+              if (subs && !subs.error) {
                 this.am.applyMonthlyPrice(account.index, monthlyPriceUSD(subs.subscriptions));
                 rememberZaiTerms(account, subs.subscriptions);
               }
             }
-          } catch { /* price is display-only */ }
-        }
-        if (account.provider === 'zai' && this.am.applyResetCards) {
-          try {
-            const cards = await this._withTimeout(this.cardsFn(account.credential));
-            if (cards) {
-              this.am.applyResetCards(account.index, cards);
-              this._logCardListingTransition(account, cards);
-              // A failed or partial quota read can leave the cached 100% from an old window.
-              // A weekly refusal since this window began reads as 100% (weeklyUsedWithRefusal),
-              // so a card attempt that failed after it is retried on this sweep.
-              const measured = { ...account, quota: { ...account.quota,
-                providerSes: usage.ses?.utilization,
-                providerWk: weeklyUsedWithRefusal(account, usage.wk?.utilization, usage.wk?.resetAt ?? account.quota?.providerWkReset, this._now()) } };
-              const act = usage.error || usage.noPlan ? null : decideZai(measured, cards, this._now(),
-                { peersWithRoom: () => this.am.countPeersWithRoom?.(account, this._now()) });
-              if (act) await this._redeemZaiCard(account, act, { util: usage.wk?.utilization, ses: usage.ses?.utilization, refused: measured.quota.providerWk === 1 && !(usage.wk?.utilization >= 1) });
-            }
-          } catch { /* cards are best-effort */ }
-        }
+          }
+        } catch { /* price is display-only */ }
       }
-    } catch { /* best-effort; never let a probe throw */ }
+      if (!this._canCheckZai(account, credential) || !this.am.applyResetCards) return false;
+      if (reactive && account.outsideUsage?.outside) return held('outside usage');
+      if (reactive && !this._canRedeemZai(account, credential)) return held('account unavailable');
+      const cards = await this._readZaiCards(credential);
+      if (!this._canCheckZai(account, credential)) return false;
+      this.am.applyResetCards(account.index, cards);
+      this._logCardListingTransition(account, cards);
+      const now = this._now();
+      if (fullSession && sesReset > now && !cards.error && !cards.fiveHour.some(c => zaiCardAvailable(c, now))) {
+        if (!account._noFiveHourCards) this.log(`[reset-card] row ${account.index}: five-hour limit reached; no card available`);
+        account._noFiveHourCards = true;
+      } else if (!cards.error) account._noFiveHourCards = false;
+      if (account.outsideUsage?.outside) return held('outside usage');
+      if (usage.error || usage.noPlan || cards.error || !this._canRedeemZai(account, credential)) return false;
+      if (reactive && !matchesRefusal(now)) return false;
+
+      const wk = usage.wk?.utilization;
+      const wkReset = usage.wk?.resetAt ?? account.quota?.providerWkReset;
+      const wkUsed = weeklyUsedWithRefusal(account, wk, wkReset, now);
+      const measured = { ...account, quota: { ...account.quota,
+        providerSes: ses, providerSesReset: sesReset, providerWk: wkUsed } };
+      // Filter the inventory, not the measured weekly limit: it can still veto 5h.
+      const act = decideZai(measured, reactive ? { ...cards, weekly: [] } : cards, now,
+        { peersWithRoom: () => this.am.countPeersWithRoom?.(account, now) });
+      // Check the weekly limit even when only a five-hour card is available.
+      const cardHeld = fullSession && sesReset > now && cards.fiveHour.some(c => zaiCardAvailable(c, now));
+      if (!act || (reactive && act.resetType !== 'FIVE_HOUR')) return cardHeld ? held('weekly limit or this window already reset') : false;
+      const refillAt = act.resetType === 'FIVE_HOUR' ? sesReset : wkReset;
+      if (act.resetType === 'FIVE_HOUR') {
+        if (!Number.isFinite(refillAt) || (usage.wk && !Number.isFinite(wk))) return held('quota reading incomplete');
+        // A reset spent by hand (or a weekly card) after this usage read makes the
+        // reading stale. The listing records whole seconds; the read is in ms.
+        if (cards.lastResetAt >= sentAt - 1000) return held('reset spent elsewhere since the quota read');
+        if (account.status === 'error' || account.cooldownUntil > now) return held('account in error or cooldown');
+        // A bench for something other than this full window (a short throttle) stays.
+        if (account.rateLimitedUntil > now && (account.zaiBench?.otherUntil > now
+          || !sameZaiWindow(account.zaiBench?.sessionDeadline, refillAt))) return held('short throttle in force');
+      }
+      const resetField = act.resetType === 'FIVE_HOUR' ? 'providerSesReset' : 'providerWkReset';
+      const canSend = () => this._canRedeemZai(account, credential) && account.quota?.[resetField] === refillAt
+        && (!reactive || matchesRefusal(this._now()));
+      return await this._redeemZaiCard(account, act, { util: wk, ses, refused: wkUsed === 1 && !(wk >= 1), refillAt, canSend });
+    } catch { return false; }
+  }
+
+  async _readZaiCards(credential) {
+    try {
+      const cards = await this._withTimeout(this.cardsFn(credential));
+      if (cards?.error || (Array.isArray(cards?.fiveHour) && Array.isArray(cards?.weekly))) return cards;
+    } catch { /* listing failures cannot authorize a spend */ }
+    return { error: 'listing unavailable' };
   }
 
   /** OUTSIDE-USAGE DETECTOR (2026-10-27), hourly per account: fetch z.ai's own
@@ -477,7 +572,10 @@ export class Prober {
       if (account.provider !== 'zai' || !account.credential || account.enabled === false || account.poolBenchedBy) return;
       const last = account._outsideCheckedAt || 0;
       if (now - last < OUTSIDE_CHECK_MS) return;
-      const data = await this._withTimeout(this.zaiUsageFn(account.credential, { now }));
+      const credential = account.credential;
+      const outside = account.outsideUsage;
+      const data = await this._withTimeout(this.zaiUsageFn(credential, { now }));
+      if (!this._canCheckZai(account, credential) || account.outsideUsage !== outside) return;
       if (!isUsableZaiUsage(data)) {
         // FAILED or malformed read. Never downgrade a true flag on missing data (red-team R1.1:
         // one 5xx un-protected a known leak and the SAME sweep redeemed a card into
@@ -509,14 +607,12 @@ export class Prober {
    *  the card: decideZai asks the pool live. Never throws; returns true when a card was
    *  redeemed. Skipped for a mirror, a benched or disabled account, or one whose key is
    *  used elsewhere (the sweep's own gates). */
-  async redeemWeeklyCardNow(account, now = this._now()) {
-    try {
-      if (!account || account.remote || account.poolBenchedBy || account.enabled === false
-        || account.provider !== 'zai' || !account.credential || account.refreshDead || account.subscriptionGone) return false;
-      if (this.am.writerLease === false || this._stopping) return false;
-      const q = account.quota || {};
-      if (q.weeklyAbsent || q.noPlan || account.outsideUsage?.outside) return false;
-      if (Number.isFinite(q.providerWkReset) && q.providerWkReset <= now) return false;   // the window is refilling
+  redeemWeeklyCardNow(account, now = this._now()) {
+    if (!account) return Promise.resolve(false);
+    return this._queueZaiCheck(account, 'weekly', async credential => {
+      const canSend = () => this._canRedeemZai(account, credential) && !account.quota?.weeklyAbsent
+        && !(Number.isFinite(account.quota?.providerWkReset) && account.quota.providerWkReset <= this._now());
+      if (!canSend()) return false;
       const key = `refusal:${account.name}`;
       const until = this._cardRetryUntil?.get(key);
       // One refusal-driven attempt per account this often (a burst of 429s must not
@@ -524,19 +620,20 @@ export class Prober {
       if (until && until > now) return false;
       if (!this._cardRetryUntil) this._cardRetryUntil = new Map();
       this._cardRetryUntil.set(key, now + POLICY.lastResortRetryMs);
-      const credential = account.credential;
-      const cards = await this._withTimeout(this.cardsFn(credential));
-      now = this._now();
-      if (!cards || cards.error || this._stopping || this.am.writerLease === false
-        || account.credential !== credential || this.am.accounts[account.index] !== account) return false;
+      const cards = await this._readZaiCards(credential);
+      if (!canSend()) return false;
       this.am.applyResetCards(account.index, cards);
-      // A refusal is the provider's "full" for this window (weeklyUsedWithRefusal): offer
-      // the rule the reading it needs, never lowering a real one.
-      const measured = { ...account, quota: { ...q, providerWk: weeklyUsedWithRefusal(account, q.providerWk, q.providerWkReset, now) } };
-      const act = decideZai(measured, cards, now, { peersWithRoom: () => this.am.countPeersWithRoom?.(account, now) });
+      this._logCardListingTransition(account, cards);
+      const checkedAt = this._now();
+      const q = account.quota || {};
+      // A refusal is the provider's "full" for this window (weeklyUsedWithRefusal).
+      const measured = { ...account, quota: { ...q, providerWk: weeklyUsedWithRefusal(account, q.providerWk, q.providerWkReset, checkedAt) } };
+      const act = decideZai(measured, cards, checkedAt, { peersWithRoom: () => this.am.countPeersWithRoom?.(account, checkedAt) });
       if (!act || act.resetType !== 'WEEK') return false;
-      return await this._redeemZaiCard(account, act, { util: q.providerWk, refused: !(q.providerWk >= 1) });
-    } catch { return false; }
+      const refillAt = q.providerWkReset;
+      return await this._redeemZaiCard(account, act, { util: q.providerWk, refused: !(q.providerWk >= 1), refillAt,
+        canSend: () => canSend() && account.quota?.providerWkReset === refillAt });
+    });
   }
 
   /** Execute a z.ai card redeem decided by the policy. Logs before/after.
@@ -545,23 +642,34 @@ export class Prober {
    *  2-minute poll retried the same card 519 times over 16h — the exact
    *  rapid-retry shape z.ai's usage-risk notice flagged before. A success resets
    *  the backoff; the idempotent requestId keeps any overlapping attempt single-spend. */
-  async _redeemZaiCard(account, act, { util = undefined, ses = undefined, refused = false } = {}) {
+  async _redeemZaiCard(account, act, { util, ses, refused = false, refillAt, canSend = () => true } = {}) {
     try {
       const key = `${account.name}:${act.card.recordId}`;  // name, not index: index shifts on account removal
-      const now = Date.now();
+      const now = this._now?.() ?? Date.now();
       const until = this._cardRetryUntil?.get(key);
       if (until && until > now) return;                 // still backing off
       const q = account.quota || {};
       // The reading the decision was made on (the caller's, which may include a weekly
       // refusal read as 100%): the outcome records what the rule saw, never a stale number.
       const seen = { wk: util ?? q.providerWk, ses: ses ?? q.providerSes };
+      const bench = account.zaiBench;
+      const sessionDeadline = act.resetType === 'FIVE_HOUR' ? refillAt : q.providerSesReset;
+      const credential = account.credential;
+      const send = async grantType => {
+        const at = this._now?.() ?? Date.now();
+        if (account.zaiBench !== bench || !canSend() || !zaiCardAvailable(act.card, at) || (Number.isFinite(refillAt) && refillAt <= at)) return null;
+        // Bound and await the actual write, so an elapsed read timer never unlocks a pending POST.
+        return redeemResetCard(credential, act.card.recordId, act.resetType, { grantType, accountKey: account.name,
+          signal: AbortSignal.timeout(this.timeoutMs ?? 10_000) });
+      };
+      if (!canSend()) return false;
       this.log(`[reset-card] ${account.name}: redeeming ${act.resetType} card ${act.card.recordId} (${act.reason}; ses=${q.providerSes ?? '?'} wk=${q.providerWk ?? '?'})`);
-      let r = await this._withTimeout(redeemResetCard(account.credential, act.card.recordId, act.resetType, { grantType: act.card.grantType, accountKey: account.name }));
-      // grantType-less listing + "unavailable" is the exact 2026-10-22 outage shape; GLOBAL
-      // is the only grantType z.ai has ever issued and a wrong one answers 400 no-spend
-      // (measured, src/zai-reset-cards.js header) — so one fallback retry is safe.
-      if (!r?.ok && !act.card.grantType && /unavailable/i.test(r?.error || '')) {
-        r = await this._withTimeout(redeemResetCard(account.credential, act.card.recordId, act.resetType, { grantType: 'GLOBAL', accountKey: account.name }));
+      let r = await send(act.card.grantType);
+      if (!r) return false;
+      // Legacy listings omitted GLOBAL. Never substitute it for an explicit grant type.
+      if (!r?.ok && r?.code !== 200 && !act.card.grantType && /unavailable/i.test(r?.error || '')) {
+        r = await send('GLOBAL');
+        if (!r) return false;
       }
       if (r?.ok) {
         if (!this._cardRetryUntil) this._cardRetryUntil = new Map();
@@ -569,15 +677,35 @@ export class Prober {
         this._cardTries?.set(key, 0);                   // ...and the failure count (red-team 2026-10-23)
         // A refusal-driven spend is the provider's "full", not a measured 100%: recorded
         // with the share the probe read, so the line says what was measured.
+        // Record a settled write even while releasing the writer lease: stop() drains
+        // these checks before the final quota-state flush. Never apply it to a new key/row.
+        const sameRow = () => account.credential === credential && (!this.am.accounts || this.am.accounts[account.index] === account);
+        if (!sameRow()) return true;
         noteResetOutcome(account, refused && act.resetType === 'WEEK' ? RESET_OUTCOME.REFUSED : act.reason === LAST_RESORT_REASON ? RESET_OUTCOME.LAST_RESORT : RESET_OUTCOME.SPENT,
           { window: act.resetType === 'WEEK' ? 'weekly' : '5h', util: act.resetType === 'WEEK' ? seen.wk : seen.ses,
             id: act.card.recordId, now });
+        // A weekly card resets both windows. Keep these markers independent of
+        // the most recent display outcome, which an unrelated expiry can replace.
+        if (Number.isFinite(sessionDeadline)) {
+          q.zaiSessionRedeemedUntil = sessionDeadline;
+          if (sameZaiWindow(q.providerSesReset, sessionDeadline)) q.providerSes = null;
+        }
+        if (act.resetType === 'WEEK' && Number.isFinite(refillAt)) {
+          q.zaiWeekRedeemedUntil = refillAt;
+          if (sameZaiWindow(q.providerWkReset, refillAt)) q.providerWk = null;
+        }
         this.log(`[reset-card] ${account.name}: card ${act.card.recordId} redeemed`);
         // The reset opened a new window: a "rate limited" bench from the old one is
         // stale now. Lift it before the follow-up read, so the account serves at once
         // even if that read fails (live 2026-11-27: three z.ai accounts sat parked up
         // to 24h behind a bench set before their weekly card was redeemed).
-        if (this.am.clearRateLimited?.(account.index)) {
+        if (account.status === 'throttled' && account.zaiBench !== bench
+          && sameZaiWindow(account.zaiBench?.sessionDeadline, sessionDeadline) && account.zaiBench.otherUntil > Date.now()) {
+          account.rateLimitedUntil = account.zaiBench.otherUntil;
+          account.zaiBench = { sessionDeadline: null, otherUntil: account.rateLimitedUntil };
+        }
+        if (account.zaiBench === bench && account.enabled !== false && !account.remote && !account.poolBenchedBy
+          && !account.outsideUsage?.outside && this.am.clearRateLimited?.(account.index)) {
           this.log(`[reset-card] ${account.name}: rate-limit bench lifted by the reset`);
         }
         // A4: remove the redeemed card from the stored list BEFORE the follow-up
@@ -585,18 +713,20 @@ export class Prober {
         // keep counting a card that no longer exists (pre-mortem #17).
         this.am.noteRoutingRefill?.(account, act.resetType === 'WEEK' ? 'wk' : 'ses');
         this.am.removeResetCard?.(account.index, act.card.recordId);
-        if (this.am.applyResetCards) {
-          const fresh = await this._withTimeout(listResetCards(account.credential));
-          if (fresh && !fresh.error) this.am.applyResetCards(account.index, fresh);
+        const canRefresh = () => sameRow() && !this._stopping && this.am.writerLease !== false
+          && !account.remote && !account.poolBenchedBy && account.enabled !== false;
+        if (this.am.applyResetCards && canRefresh()) {
+          const fresh = await this._withTimeout(listResetCards(credential));
+          if (fresh && !fresh.error && canRefresh()) this.am.applyResetCards(account.index, fresh);
         }
         // The usage bars still show the OLD window (100%) until the next sweep, and
         // routing refuses an account whose week reads full — so the fresh week above
         // would stay unusable for up to a minute. Re-read this account's usage now.
         // A failed or missing read changes nothing: the sweep refreshes it as before.
-        if (this.providerProbeFn) {
+        if (this.providerProbeFn && canRefresh()) {
           try {
             const usage = await this._withTimeout(this.providerProbeFn(account));
-            if (usage && !usage.error) this.am.applyProviderUsage(account.index, usage);
+            if (usage && !usage.error && canRefresh()) this.am.applyProviderUsage(account.index, usage);
           } catch { /* the sweep re-reads it */ }
         }
         return true;
@@ -611,7 +741,7 @@ export class Prober {
         const retryAt = r?.retryAt ?? null;
         const waitMs = retryAfterFailedReset({
           expiresAt: act.card.expiresAt, util: refused ? 1 : act.resetType === 'WEEK' ? seen.wk : seen.ses,
-          refillAt: act.resetType === 'WEEK' ? q.providerWkReset : q.providerSesReset,
+          refillAt: refillAt ?? (act.resetType === 'WEEK' ? q.providerWkReset : q.providerSesReset),
           now, usualWaitMs: usual, providerWaitMs: Number.isFinite(retryAt) ? retryAt - now : 0,
         });
         if (!this._cardRetryUntil) this._cardRetryUntil = new Map();
