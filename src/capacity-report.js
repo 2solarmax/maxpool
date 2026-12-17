@@ -44,7 +44,8 @@ function reportCycle(c, win) {
   }
   // Let the ledger apply its usual axis, disabled, short-window and close guards.
   // A short export with retained samples must pass the same strength check as local.
-  if (c.samples?.length && !(last?.util - first?.util >= 0.2 - 1e-9)) return [{ ...c, est: null }];
+  const short = c.endedAt - c.startedAt < (win === 'wk' ? 120 : 4) * 3600e3 - 1000;
+  if (short && c.samples?.length && !(last?.util - first?.util >= 0.2 - 1e-9)) return [{ ...c, est: null }];
   return [{ ...c, est }];
 }
 

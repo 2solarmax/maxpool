@@ -51,6 +51,14 @@ test('whole-window observation beats an unrepresentative segment median', () => 
   assert.equal(am.capacityTank(0, 'wk').avg, 1e9, 'reporting cannot change placement');
 });
 
+test('a late join in a long window uses both endpoints even below a 20 point rise', () => {
+  const am = mirror([{ ...cycle, tokens: 600e6, est: 9e9, samples: [
+    { t: now - week, tokens: 0, util: 0.84 }, { t: now - 4000, tokens: 400e6, util: 0.89 },
+    { t: now - 2000, tokens: 500e6, util: 0.94 }, { t: now - 1000, tokens: 600e6, util: 0.99 },
+  ] }]);
+  assert.match(codex(page(am)), /4\.0B\s+4\.0B\s+4\.0B\s+1/);
+});
+
 test('one long record with one measured reset tail counts once, never across the refill', () => {
   const samples = [{ t: now - week, tokens: 8e9, util: 0 }, { t: now - 60000, tokens: 11e9, util: 0.75 }];
   const tail = { ...cycle, startedAt: now - 2 * week, tokens: 11e9, samples, spansRefill: true, finalUtilization: 0.75 };
