@@ -2,10 +2,13 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer, __serverTest } from '../src/server.js';
-import { PoolLink } from '../src/pool-link.js';
-import { listen, close, bigBody, captureLog, mirror } from './link-fixture.js';
+// The server reads these at import. The test runner isolates each file in its own process.
+process.env.MAXPOOL_TTFB_MS = '5000';
+process.env.MAXPOOL_TTFB_MS_PER_BYTE = '0';
+const { createProxyServer, __serverTest } = await import('../src/server.js');
+const { AccountManager } = await import('../src/account-manager.js');
+const { PoolLink } = await import('../src/pool-link.js');
+const { listen, close, bigBody, captureLog, mirror } = await import('./link-fixture.js');
 
 // A Claude Code turn that a cloud pool serves through a native Codex account is pinned to
 // that account. When Codex ends the turn with a 502 before any content, a cloud that cannot
@@ -452,3 +455,34 @@ for (const options of [{ maxAttemptsPerRequest: 1 }, { maxRetryBufferBytes: 100_
     await released(h);
   });
 }
+
+
+test('a timeout on the alternate cannot cause a second send to that account', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['502', { after: 12_000, mode: 'ok' }, 'ok'],
+    cloudQueue: { streamForwardGraceMs: 20_000 }, macQueue: { streamForwardGraceMs: 20_000 } });
+  assert.ok(Buffer.byteLength(BODY) >= 250_000);
+  assert.equal(__serverTest.ttfbKnobs().UPSTREAM_TTFB_MS, 5000);
+  let out;
+  const lines = await captureLog(async () => { out = await turn(h.port); });
+  assert.equal(h.hits.length, 2, 'one failed account, one timed-out alternate');
+  assert.notEqual(h.hits[0], h.hits[1]);
+  assert.equal(out.status, 503);
+  assert.match(out.text, /connection_unavailable/);
+  assert.ok(lines.some(l => l.includes('(UPSTREAM_TTFB)') && l.endsWith('→ surfaced')));
+  assert.equal(out.headers.get(REPLAY_HEADER), null);
+  await released(h);
+});
+
+test('a cloud that committed a ping retains its own negotiated recovery budget', TIMEOUT, async t => {
+  const h = await pools(t, { accounts: [...ROWS, 'codex c'],
+    script: ['ok', { after: 500, mode: '502' }, '502', 'ok'], cloudQueue: { streamForwardGraceMs: 30 } });
+  await warmUp(h);
+  const out = await turn(h.port, { body: bigBody(275_000, true), session: 'fresh-committed' });
+  assert.equal(h.offers[1].length, 3);
+  assert.equal(h.seen.length, 2, 'one warm-up, one edge request with no edge replay');
+  assert.equal(new Set(h.hits.slice(1)).size, 3, 'ordinary cloud retries use distinct offered accounts');
+  assert.match(out.text, /event: ping[\s\S]*codex-fixture-answer/);
+  assert.equal(count(out.text, 'event: message_stop'), 1);
+  assert.doesNotMatch(out.text, /event: error/);
+  await released(h);
+});
