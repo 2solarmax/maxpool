@@ -356,13 +356,14 @@ Codex credits and GLM cards), through one shared planner:
   and at least two other compatible GLM accounts have room right now. Otherwise
   the card is spent at once. A weekly refusal from z.ai spends the card at once
   too, without waiting for the next quota check.
-- **GLM 5-hour cards** are spent only when the 5-hour window is at 100 percent and
-  the week is not. A full week is not something a 5-hour card can clear, so the
-  card waits for the weekly refill or a weekly card. A 5-hour card is never spent
-  early because it is about to expire.
+- **GLM 5-hour cards** normally reset a full 5-hour window. A dated 5-hour refusal
+  triggers an immediate check. MaxPool uses a card only if the same window is full
+  and no weekly limit blocks the account. On plans without a weekly limit, a
+  scheduled check can also use a card in its last 30 minutes if at least 30 percent
+  of the session is used and the free refill comes after the card expires.
 - **What happened to each reset** shows on the accounts screen, on a `Resets` line
   under the accounts (and on the web screen): spent at 100 percent, spent as last
-  resort with the share of the week used, or expired unused. The share is rounded
+  resort with the share of the window used, or expired unused. The share is rounded
   down, so a spend below the limit never reads as 100 percent. A weekly refusal
   and a manual spend are identified separately. If a reset disappears and the
   provider does not confirm it expired unused, its outcome is unknown. Each

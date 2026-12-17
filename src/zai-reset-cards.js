@@ -93,7 +93,10 @@ export async function listResetCards(token, { signal, fetchImpl = fetch } = {}) 
     if (availableRaw > 0 && fiveHour.length + weekly.length === 0) {
       return { error: `drift: ${availableRaw} raw entr${availableRaw === 1 ? 'y' : 'ies'}, 0 kept` };
     }
-    return { fiveHour, weekly, source: 'zai' };
+    // Either type of manual reset can invalidate a pending session measurement.
+    const lastResetAt = Math.max(parseCardExpiry(data.data.lastFiveHourResetTime) || 0,
+      parseCardExpiry(data.data.lastWeekResetTime) || 0);
+    return { fiveHour, weekly, source: 'zai', ...(lastResetAt ? { lastResetAt } : {}) };
   } catch (err) {
     return { error: err.message || String(err) };
   }

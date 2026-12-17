@@ -17,7 +17,7 @@ import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from 
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
   POLICY, CLAUDE_WALL_WEEKLY, probeSentAt, wallClaimHeld, HOLD_POOL_HAS_ROOM, codexAutoResetOn,
-  steerForExpiringReset, weeklyUsedWithRefusal, resetOutcomeLabel, retryAfterFailedReset, RESET_OUTCOME, noteResetOutcome,
+  sameZaiWindow, steerForExpiringReset, weeklyUsedWithRefusal, resetOutcomeLabel, retryAfterFailedReset, RESET_OUTCOME, noteResetOutcome,
 } from './reset-policy.js';
 import {
   LISTING_FRESH_MS, LIFT_GRACE_MS, CLAIM_STALE_LISTING_MAX_MS, CLAIM_BACKOFF_STEPS_MS,
@@ -441,6 +441,7 @@ const PERSISTED_QUOTA_FIELDS = [
   // flag and the fast-refill discount (plus the TUI "Wk none" rendering) silently
   // drops until the next probe sweep re-learns it. The probe still rewrites it on
   // every successful sweep, so a plan change heals on the same cadence.
+  'zaiSessionRedeemedUntil', 'zaiWeekRedeemedUntil',
   'weeklyAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
   'providerQuotaSource', 'lastProbeOkAt', 'probeRetryAt', 'noPlan', 'codexModels', 'codexCatalogEtag', 'codexCatalogVersion',
   'codexCatalogCheckedAt', 'codexResetCredits', 'codexLimitByModel', 'codexScopedFiveHour', 'codexSharedFiveHourVerified', 'codexFiveHourAbsent', 'codexWeeklyReadingAt',
@@ -6628,14 +6629,16 @@ export class AccountManager {
     q.providerQuotaSource = usage.source || 'zai';
     q.noPlan = false; // a real reading means the plan exists (renewed / re-bought)
     if (usage.ses) {
-      if (usage.ses.utilization != null) q.providerSes = clamp01(usage.ses.utilization);
+      if (sameZaiWindow(q.zaiSessionRedeemedUntil, usage.ses.resetAt)) q.providerSes = null;
+      else if (usage.ses.utilization != null) q.providerSes = clamp01(usage.ses.utilization);
       if (usage.ses.resetAt != null) {
         q.providerSesReset = usage.ses.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.ses.resetAt);
       }
     }
     if (usage.wk) {
-      if (usage.wk.utilization != null) q.providerWk = clamp01(usage.wk.utilization);
+      if (sameZaiWindow(q.zaiWeekRedeemedUntil, usage.wk.resetAt)) q.providerWk = null;
+      else if (usage.wk.utilization != null) q.providerWk = clamp01(usage.wk.utilization);
       if (usage.wk.resetAt != null) {
         q.providerWkReset = usage.wk.resetAt;
         this._noteCapWindowSpan(account, 'wk', usage.wk.resetAt);
@@ -7330,6 +7333,11 @@ export class AccountManager {
     // burst — it keeps the bench and does not escalate (red-team 2026-10-21: up to 50
     // in-flight requests per account turned one burst into the 15-min cap). The streak
     // also forgets after an hour with no refusals.
+    const sessionDeadline = options.zaiSessionDeadline;
+    const zai = account.provider === 'zai';
+    // Parallel responses can arrive after this very window was reset. A stale
+    // refusal must neither bench the reopened account nor replace a newer block.
+    if (zai && sameZaiWindow(sessionDeadline, account.quota?.zaiSessionRedeemedUntil)) return;
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
@@ -7344,8 +7352,16 @@ export class AccountManager {
       account.providerRateLimitAt = now;
     }
 
+    if (zai && !(account.status === 'throttled' && account.rateLimitedUntil > Date.now())) account.zaiBench = null;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (benchSeconds * 1000);
+    // Same deadline, same block: a successful in-flight reset clears the burst.
+    if (zai && !sameZaiWindow(sessionDeadline, account.zaiBench?.sessionDeadline)) {
+      const previous = account.zaiBench;
+      const otherUntil = Number.isFinite(sessionDeadline) ? previous?.otherUntil
+        : Math.max(previous?.otherUntil || 0, Date.now() + Math.max(retryAfter, PROVIDER_429_MIN_BENCH_SEC) * 1000);
+      account.zaiBench = { sessionDeadline: sessionDeadline ?? previous?.sessionDeadline ?? null, otherUntil };
+    }
     account.lastStatus = options.status || 429;
     account.lastError = 'rate_limited';
     account.lastErrorAt = Date.now();

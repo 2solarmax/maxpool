@@ -16,6 +16,17 @@
 
 ---
 
+## 2026-12-16 — GLM five-hour reset checks
+
+A five-hour refusal used to wait for the next sweep. A dated 1308 now triggers a
+fresh check without delaying failover. Only a matching full session can use its
+own card in that check. Sweeps and reactive checks serialize per account, and the
+reset deadline identifies a window already redeemed while usage updates lag.
+
+On plans without a weekly limit, the scheduled check applies the shared last-resort
+rule to the five-hour window when its free refill comes after the card expires.
+Plans with weekly limits keep their existing expiry policy.
+
 ## 2026-12-16 — distinguish a known end date from missing billing data
 
 The accounts table used the same dashes for a stopped plan and an unknown one.

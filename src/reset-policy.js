@@ -247,6 +247,11 @@ export function wallClaimHeld(refillAt, grant, now, { peersWithRoom, holdersInPo
   return Number.isInteger(count) && count >= POLICY.holdMinPeers * holders;
 }
 
+// The provider reports a window to milliseconds, but refusals use whole seconds.
+export function sameZaiWindow(a, b) {
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1000;
+}
+
 /** Decide the z.ai action. Returns {kind:'card', card, resetType} | null. */
 export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = {}) {
   if (!account || account.enabled === false || account.poolBenchedBy || account.remote || account.subscriptionGone || account.refreshDead || account.quota?.noPlan) return null;               // R0
@@ -262,7 +267,7 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
   const weeklyCard = weeklyCards[0] || null;
 
   // --- weekly card: clears BOTH windows (z.ai docs; measured 100%->0% both)
-  if (weeklyCard) {
+  if (weeklyCard && !sameZaiWindow(q.zaiWeekRedeemedUntil, q.providerWkReset)) {
     const atWall = weeklyLimitReached(wkUtil);
     // The shared expiry planner (planExpiringReset): inside its last POLICY.lastResortMs
     // a card is spent although the week is not full — unless the free refill lands first.
@@ -284,24 +289,25 @@ export function decideZai(account, cards, now = Date.now(), { peersWithRoom } = 
     }
   }
 
-  // --- five-hour card (owner, 2026-11-27: "it's okay to spend 5-hour cards too" —
-  // this REPLACES the 2026-10-30 "never spent" rule). It is a DEDICATED five-hour card:
-  // it refills the session window only, so it is spent for a session limit and never
-  // stands in for a weekly one. EXACT LIMIT: only once the 5h window has reached its
-  // own limit (the window serves to 100%, so the limit IS 100%) — never at a routine
-  // 96/99/90%, and never on a dying basis (a 5h card dying unused costs minutes of
-  // capacity; the weekly rule's precaution is not worth a card here). The account
-  // must be blocked by the SESSION limit and nothing else: an account that cannot
-  // serve for another reason (benched to another pool, out of plan, outside usage)
-  // would spend the card into a bench it does not lift.
+  // A five-hour card cannot lift a weekly block. Only a session-only plan
+  // can use the expiry exception, against its own measured refill deadline.
   const fiveHourCards = (cards.fiveHour || [])
     .filter(c => c && !c.expired && c.recordId != null && (c.expiresAt == null || c.expiresAt > now))
     .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
   if (fiveHourCards.length) {
     const sesUtil = q.providerSes;
-    const sessionOnlyBlocker = account.poolBenchedBy == null && !account.subscriptionGone && !account.refreshDead;
-    if (sessionOnlyBlocker && !weeklyLimitReached(wkUtil) && (q.providerSesReset == null || q.providerSesReset > now) && Number.isFinite(sesUtil) && sesUtil >= POLICY.sessionLimitReached) {
-      return { kind: 'card', card: fiveHourCards[0], resetType: 'FIVE_HOUR', reason: 'session at limit' };
+    const sesReset = q.providerSesReset;
+    const alreadyReset = sameZaiWindow(q.zaiSessionRedeemedUntil, sesReset);
+    if (!alreadyReset && !weeklyLimitReached(wkUtil) && (sesReset == null || sesReset > now) && Number.isFinite(sesUtil)) {
+      if (sesUtil >= POLICY.sessionLimitReached) {
+        return { kind: 'card', card: fiveHourCards[0], resetType: 'FIVE_HOUR', reason: 'session at limit' };
+      }
+      // A last resort needs the window's own refill time: unknown means keep the card.
+      if (q.weeklyAbsent === true && q.providerWk == null && Number.isFinite(sesReset)
+        && sesReset > fiveHourCards[0].expiresAt && planExpiringReset({ expiresAt: fiveHourCards[0].expiresAt,
+        util: sesUtil, refillAt: sesReset, now }) === EXPIRING_RESET.LAST_RESORT) {
+        return { kind: 'card', card: fiveHourCards[0], resetType: 'FIVE_HOUR', reason: LAST_RESORT_REASON };
+      }
     }
   }
   return null;
