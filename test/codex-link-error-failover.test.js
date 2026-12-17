@@ -417,7 +417,7 @@ test('a cloud that already committed its own stream leaves the error in-band', T
   await released(h);
 });
 
-for (const failure of ['busy', 'disconnect']) {
+for (const failure of ['busy', 'busy without gzip support', 'disconnect']) {
   test(`a ${failure} on the alternate cannot start a queue or a third attempt`, TIMEOUT, async t => {
     let attempts = 0;
     const h = await pools(t, { accounts: [...ROWS, 'codex c'], script: ['502', 'ok'], gate(req, res) {
@@ -425,13 +425,15 @@ for (const failure of ['busy', 'disconnect']) {
       if (failure === 'disconnect') req.socket.destroy();
       else {
         req.resume();
+        if (failure === 'busy') res.setHeader('x-maxpool-accept-encoding', 'gzip; hop=1');
         res.writeHead(503, { 'x-maxpool-pin-refusal': 'busy', 'retry-after': '1' });
         res.end('{}');
       }
       return true;
     } });
     const out = await turn(h.port);
-    assert.equal(out.status, failure === 'busy' ? 503 : 502);
+    assert.equal(out.status, failure === 'disconnect' ? 502 : 503);
+    assert.deepEqual(h.wire, [null, 'gzip']);
     assert.equal(h.seen.length, 2);
     assert.equal(h.hits.length, 1);
     await released(h);

@@ -1797,8 +1797,10 @@ async function forwardRequest(
         const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
         // Rollback window: a compressed upload refused by a pool that no longer says it reads
         // gzip is sent once more, uncompressed, before anything reaches the client.
-        // A gateway error is not proof of a rejected upload, even for an oversized body.
-        if (upload.gzip && !capable && upRes.status >= 400 && !(linkedCodex && upRes.status === 502)) {
+        // A pin refusal means the cloud understood the request. A gateway error
+        // is not proof that a compressed Codex upload was rejected either.
+        if (upload.gzip && !capable && !upRes.headers.has('x-maxpool-pin-refusal')
+          && (linkedCodex || requestInfo.codexReplayUsed ? [400, 415].includes(upRes.status) : upRes.status >= 400)) {
           try { await upRes.arrayBuffer(); } catch { /* the refusal body is not needed */ }
           logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
           upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
