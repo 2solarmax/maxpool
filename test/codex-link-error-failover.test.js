@@ -46,6 +46,7 @@ const SEARCH_CALL = 'call_fixture_search';
 const MODES = {
   ok: { sse: OK },
   unauthorized: { status: 401, json: { error: { code: 'invalid_token', message: 'Expired fixture credential' } } },
+  'expired in stream': { sse: SSE('response.failed', { response: { id: 'resp_expired', error: { code: 'invalid_token', message: ORIGINAL } } }) },
   planSearch: { sse: SSE('response.created', { response: { id: 'resp_fixture_search', model: 'gpt-6.2-astra' } })
     + SSE('response.output_item.done', { output_index: 0, item: {
       id: 'fc_fixture_search', type: 'function_call', name: SEARCH_TOOL, call_id: SEARCH_CALL,
@@ -71,8 +72,7 @@ function reply(res, mode) {
 }
 
 // script[n] names what the nth upstream hit does ('ok' once the script runs out); a script
-// entry may be {after: ms, mode} to answer late. Any account can take any hit: the failing
-// row is whichever the pool actually used first.
+// entry may be {after: ms, mode, before} to run `before` just before answering late.
 async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueue = {}, cloudQueue = {}, gate } = {}) {
   const hits = [];
   const upstreamHeaders = [];
@@ -94,13 +94,17 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
     modelCalls.push(body);
     // Count only Responses requests; standalone searches are recorded separately.
     const step = script[n] ?? 'ok';
-    const { after = 0, mode = step } = typeof step === 'object' ? step : {};
+    const { after = 0, mode = step, before } = typeof step === 'object' ? step : {};
+    const respond = () => {
+      before?.();
+      reply(res, MODES[mode]);
+    };
     if (after) {
-      const timer = setTimeout(() => reply(res, MODES[mode]), after);
+      const timer = setTimeout(respond, after);
       res.on('close', () => clearTimeout(timer));
       return;
     }
-    reply(res, MODES[mode]);
+    respond();
   });
   const upstreamUrl = `http://127.0.0.1:${await listen(upstream)}`;
   t.after(() => close(upstream));
@@ -379,6 +383,31 @@ for (const search of [false, true]) {
       const result = followUp.input.find(item => item.type === 'function_call_output' && item.call_id === SEARCH_CALL);
       assert.equal(JSON.parse(result.output).text, 'fixture search result');
     }
+    await released(h);
+  });
+}
+
+for (const changed of [true, false]) {
+  test(`a translated invalid_token on the spent alternate${changed ? ' with a credential changed in flight never repeats and keeps the row active' : ' with an unchanged credential fails the row once'}`, TIMEOUT, async t => {
+    const freshCredential = 'fixture-refreshed-credential';
+    const h = await pools(t, { script: ['502', { mode: 'expired in stream', before() {
+      // Another request refreshed this row while the failing response was in flight.
+      if (changed) h.cloud.accounts.find(account => account.name === h.seen.at(-1)).credential = freshCredential;
+    } }, 'ok'] });
+    const out = await turn(h.port);
+    const [original, alternate] = h.seen;
+    assert.notEqual(alternate, original);
+    assert.deepEqual(h.paths, ['/v1/messages', REPLAY_PATH]);
+    assert.deepEqual(h.optIns, ['1', 'spent']);
+    assert.deepEqual(h.hits, [original, alternate], 'no repeat after the translated 401');
+    const row = h.cloud.accounts.find(account => account.name === alternate);
+    assert.equal(row.credential, changed ? freshCredential : token(alternate));
+    assert.equal(row.status, changed ? 'active' : 'error', 'fail the row only if the rejected credential is still current');
+    if (changed) assert.ok(!row.refreshDead);
+    else assert.equal(row.lastError, 'auth_failed');
+    assert.equal(out.status, 502);
+    assert.equal(JSON.parse(out.text).type, 'error');
+    assert.equal(out.headers.get(REPLAY_HEADER), null);
     await released(h);
   });
 }
