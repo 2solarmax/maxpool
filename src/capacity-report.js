@@ -11,8 +11,9 @@ const positive = n => Number.isFinite(n) && n > 0;
 // Difference the paired observations, never a post-refill % against lifetime tokens.
 function observed(c, win, closed) {
   // A small refill can leave earlier samples in place. Measure after the last drop.
+  // A one-point fall is percentage rounding between neighboring readings.
   const all = c.samples || [];
-  const drop = all.findLastIndex((s, i) => i > 0 && s.util < all[i - 1].util);
+  const drop = all.findLastIndex((s, i) => i > 0 && s.util <= all[i - 1].util - 0.02 + 1e-9);
   const samples = drop > 0 ? all.slice(drop) : all;
   const first = samples[0], last = samples.at(-1);
   const total = closed ? c.tokens : c.tokensSoFar;
