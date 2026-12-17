@@ -69,15 +69,22 @@ function reading(am, row, win) {
   const used = am._windowUtilization(a, win);
   // Older linked pools omit these flags, so their live window cannot be shown eligible.
   const eligible = open && a.enabled !== false
-    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean'));
-  // A linked percentage includes this laptop's use, but the linked window does not.
-  // The same holds in reverse when this laptop's row is shown and a mirror is active.
+    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true));
+  // Percentages count every pool's use of an account, while each window counts
+  // only its own pool's tokens. Without proof the uses are separate, withhold Current.
+  // A pool's own window start can be later than the reset, so use the reset when known.
+  const now = Date.now();
+  const since = Number.isFinite(open?.windowStartedAt) ? Math.min(open.windowStartedAt, open.startedAt)
+    : (open?.startedAt ?? now) - duration[win];
   const sharedUse = row.group.some(i => {
     const x = am.accounts[i];
     if (x === a) return false;
-    if (x.remote) return !a.remote && x.remoteOpen?.[win]?.tokensSoFar > 0;
+    if (x.remote) {
+      const o = x.remoteOpen?.[win], start = o?.windowStartedAt ?? o?.startedAt;
+      return o?.tokensSoFar > 0 && Number.isFinite(start) && start + duration[win] > now;
+    }
     const o = am.capacity.openCycle(x.name, win);
-    return a.remote && o?.tokensSoFar > 0 && o.lastAccrualAt >= open?.startedAt;
+    return o?.tokensSoFar > 0 && o.lastAccrualAt >= since;
   });
   const owned = a.remote || (open && am.capacityOwnedBy(a, open));
   const current = eligible && owned && !sharedUse ? observed(open, win, false) : null;

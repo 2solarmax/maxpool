@@ -13,7 +13,7 @@ function mirror(weekly, open, accounts = []) {
   const am = new AccountManager(accounts, 0.9);
   am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
     type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'other', enabled: true,
-    quota: { unified7d: 0.5 }, cycles: { wk: weekly }, open: { wk: open && { disabledDuring: false, peakReset: false, ...open } },
+    quota: { unified7d: 0.5 }, cycles: { wk: weekly.map(c => ({ owned: true, ...c })) }, open: { wk: open && { disabledDuring: false, peakReset: false, owned: true, ...open } },
   }] } });
   return am;
 }
@@ -68,7 +68,7 @@ test('provider namesakes never share a capacity history or location', () => {
 test('a linked live window counts only when the pool proves it is eligible', () => {
   const open = { startedAt: now, windowStartedAt: now, tokensSoFar: 3e9, peakUtilization: 0.5,
     samples: [{ t: now, tokens: 3e9, util: 0.5 }] };
-  for (const flags of [{ disabledDuring: undefined }, { peakReset: undefined }, { disabledDuring: true }]) {
+  for (const flags of [{ disabledDuring: undefined }, { peakReset: undefined }, { disabledDuring: true }, { owned: false }, { owned: undefined }]) {
     assert.match(codex(page(mirror([], { ...open, ...flags }))), /--\s+@50%\s+1st wk/);
   }
   assert.match(codex(page(mirror([], open))), /6\.0B\s+@50%\s+1st wk/);
@@ -81,6 +81,63 @@ test('whole-window observation beats an unrepresentative segment median', () => 
   ] }]);
   assert.match(codex(page(am)), /4\.0B\s+4\.0B\s+4\.0B\s+1/);
   assert.equal(am.capacityTank(0, 'wk').avg, 1e9, 'reporting cannot change placement');
+});
+
+test('a replacement cannot inherit a stamped open or closed window through status', () => {
+  const am = new AccountManager([{ name: 'shared', type: 'oauth', accountUuid: 'old' }], 0.9);
+  am.accrueCapacity(0, { input: 3e9 }, now - week);
+  am.capacity.closeCycle('shared', 'wk', now, { finalUtilization: 0.5 });
+  am.accrueCapacity(0, { input: 2e9 }, now);
+  const o = am.capacity.openCycle('shared', 'wk');
+  o.windowStartedAt = now;
+  am.capacity.noteUtilizationObserved(now, [{ name: 'shared', window: 'wk', utilization: 0.5 }]);
+  const linked = () => {
+    const viewer = new AccountManager([], 0.9);
+    const status = am.getStatus();
+    const { cycles, open } = status.accounts[0];
+    assert.doesNotMatch(JSON.stringify({ cycles, open }), /"owner"|otherOwners|uuid:/);
+    viewer.syncRemoteMirrors({ name: 'link', lastOkAt: now, status });
+    return page(viewer).find(l => l.includes('Anthropic'));
+  };
+  assert.match(linked(), /4\.0B\s+6\.0B/);
+  am.removeAccount(0);
+  am.addAccount({ name: 'shared', type: 'oauth', accountUuid: 'new' });
+  assert.doesNotMatch(linked(), /4\.0B|6\.0B/);
+});
+
+test('an open counter from before the upgrade is not retroactively assigned', () => {
+  const am = new AccountManager([{ name: 'upgrade', type: 'oauth', accountUuid: 'new' }], 0.9);
+  am.capacity.accrue('upgrade', { input: 3e9 }, now - week);
+  am.restoreCapacityState(am.capacity.serialize());
+  am.accrueCapacity(0, { input: 1e9 }, now - 1000);
+  assert.equal(am.getStatus().accounts[0].open.wk.owned, false);
+  am.capacity.closeCycle('upgrade', 'wk', now, { finalUtilization: 1 });
+  assert.equal(am.getStatus().accounts[0].cycles.wk[0].owned, false);
+  assert.doesNotMatch(page(am).find(l => l.includes('upgrade ')), /4\.0B/);
+});
+
+test('laptop-first usage and two mirrors count as shared, but an expired snapshot does not', () => {
+  const start = now - 60000;
+  const open = { startedAt: start + 30000, windowStartedAt: start, tokensSoFar: 2e9,
+    peakUtilization: 0.5, samples: [{ t: start + 30000, tokens: 2e9, util: 0.5 }] };
+  const am = mirror([], open, [{ name: 'local', type: 'oauth', provider: 'codex', accountUuid: 'other' }]);
+  assert.match(codex(page(am)), /4\.0B/);
+  am.accrueCapacity(0, { input: 3e9 }, start + 5000);
+  const local = am.capacity.openCycle('local', 'wk');
+  local.windowStartedAt = start;
+  am.capacity.noteUtilizationObserved(start + 5000, [{ name: 'local', window: 'wk', utilization: 0.5 }]);
+  assert.doesNotMatch(codex(page(am)), /4\.0B|6\.0B/);
+  am.accounts[1].enabled = false;
+  assert.doesNotMatch(codex(page(am)), /6\.0B/);
+  am.accounts[1].remoteOpen.wk.windowStartedAt -= week;
+  am.accounts[1].remoteOpen.wk.startedAt -= week;
+  assert.match(codex(page(am)), /6\.0B/);
+  const two = mirror([], open);
+  two.syncRemoteMirrors({ name: 'second', lastOkAt: now, status: { accounts: [{
+    name: 'other', provider: 'codex', type: 'oauth', accountUuid: 'other', enabled: true,
+    open: { wk: { ...open, disabledDuring: false, peakReset: false, owned: true } },
+  }] } });
+  assert.doesNotMatch(codex(page(two)), /4\.0B/);
 });
 
 test('a small refill never pairs readings from two tanks', () => {
@@ -149,7 +206,7 @@ test('5h-only row scales live, last, recent and all independently, leaving the s
     am.capacity.accrue(a.name, { input: i * 1e6 }, end - session, ['ses']);
     am.capacity.closeCycle(a.name, 'ses', end, { finalUtilization: 1 });
   }
-  am.capacity.accrue(a.name, { input: 2.5e6 }, now, ['ses']);
+  am.accrueCapacity(0, { input: 2.5e6 }, now);
   am.capacity.openCycle(a.name, 'ses').windowStartedAt = now;
   am.capacity.noteUtilizationObserved(now, [{ name: a.name, window: 'ses', utilization: 0.5 }]);
   const row = page(am).find(l => l.includes('short '));

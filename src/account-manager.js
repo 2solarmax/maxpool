@@ -6940,23 +6940,25 @@ export class AccountManager {
     const group = this.capacityGroupOf(a);
     // Only an identity-matched local member supplies local history for a report.
     // Placement retains its legacy alias lookup during this reporting change.
-    // Unstamped windows predate owner stamps and remain a documented reporting limit.
     let local = [];
     for (const x of group.filter(y => !report || !y.remote)) {
-      const own = c => !report || this.capacityOwnedBy(x, c);
+      const own = c => !report || c.owner === undefined || this.capacityOwnedBy(x, c);
       local = mergeCycles(local, this.capacity.closedCycles(x.remote?.remoteName || x.name, window).filter(own));
     }
     let remote = [];
     for (const x of group) {
-      if (x.remote && Array.isArray(x.remoteCycles?.[window])) remote = mergeCycles(remote, x.remoteCycles[window]);
+      if (!x.remote || !Array.isArray(x.remoteCycles?.[window])) continue;
+      remote = mergeCycles(remote, x.remoteCycles[window].filter(c => !report || c.owned !== false));
     }
     return mergeCycles(local, remote);
   }
 
-  /** Whether every identity that added tokens to a local window is this row's. */
+  /** Whether every identity that added tokens to a stamped local window is this row's.
+   *  Unstamped closed windows predate stamps and stay usable; an unstamped open window
+   *  may have begun under a different account with the same name, so it needs a stamp. */
   capacityOwnedBy(account, cycle) {
     const keys = new Set(this._localCacheKeys(account));
-    return [cycle.owner, ...(cycle.otherOwners || [])].every(k => k == null || keys.has(k));
+    return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
   }
 
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with
@@ -8771,16 +8773,18 @@ export class AccountManager {
         // shows what its cloud reported (null from an older cloud — shown as "–").
         perPerson: a.remote ? (a.remoteAssignment || null) : (perPersonFamily(a) ? this.perPerson.accountStatus(a, now) : null),
         // Share bounded cycle observations for merging both workers’ history.
+        // `owned` tells a linked report whether this identity earned each stamped
+        // window. Owner keys stay here, and placement ignores the flag.
         cycles: a.remote ? null : {
-          wk: this.capacity?.exportCycles(a.name, 'wk', 12) || [],
-          ses: this.capacity?.exportCycles(a.name, 'ses', 60) || [],
+          wk: this.capacity?.exportCycles(a.name, 'wk', 12, c => this.capacityOwnedBy(a, c)) || [],
+          ses: this.capacity?.exportCycles(a.name, 'ses', 60, c => this.capacityOwnedBy(a, c)) || [],
         },
         // D3 (audit 2026-11-18): the OPEN window rides beside the closed ones so a
         // linked pool can show a LIVE Current for mirror rows — closed-only export
         // meant every cloud row could never show the running week.
         open: a.remote ? null : {
-          wk: this.capacity?.exportOpenCycle(a.name, 'wk') || null,
-          ses: this.capacity?.exportOpenCycle(a.name, 'ses') || null,
+          wk: this.capacity?.exportOpenCycle(a.name, 'wk', c => this.capacityOwnedBy(a, c)) || null,
+          ses: this.capacity?.exportOpenCycle(a.name, 'ses', c => this.capacityOwnedBy(a, c)) || null,
         },
         upstream: a.upstream,
         profiles: a.profiles,

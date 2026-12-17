@@ -355,6 +355,8 @@ export class CapacityLedger {
         const a = { ses: { open: null, closed: [] }, wk: { open: null, closed: [] }, days: {} };
         for (const w of ['ses', 'wk']) {
           if (rec[w]?.open) a[w].open = JSON.parse(JSON.stringify(rec[w].open));
+          // Tokens restored without an owner may belong to an earlier account with this name.
+          if (a[w].open && a[w].open.owner === undefined) a[w].open.owner = null;
           if (Array.isArray(rec[w]?.closed)) {
             // LOAD-TIME REPAIR, applied at EVERY version — not inside the v2→v3 branch,
             // which is where it was first (wrongly) placed: a future-dated row can be
@@ -459,7 +461,8 @@ export class CapacityLedger {
       const o = rec[w].open;
       // Reports compare every owner a window saw with the row's identity keys, so a
       // learned organization is not mistaken for a different account under one name.
-      if (typeof owner === 'string') {
+      // Once a window is unstamped it stays unproven for its whole life.
+      if (typeof owner === 'string' && o.owner !== null) {
         o.owner ??= owner;
         if (o.owner !== owner && !o.otherOwners?.includes(owner)) o.otherOwners = [...(o.otherOwners || []), owner];
       }
@@ -611,7 +614,7 @@ export class CapacityLedger {
       // percentage counts everything). Dropping it here made every tank read "bounded".
       ...(open.windowStartedAt != null ? { windowStartedAt: open.windowStartedAt } : {}),
       ...(open.peakReset ? { spansRefill: true } : {}),
-      ...(open.owner ? { owner: open.owner } : {}), ...(open.otherOwners ? { otherOwners: open.otherOwners } : {}),
+      ...(open.owner !== undefined ? { owner: open.owner, otherOwners: open.otherOwners || [] } : {}),
       ...(open.samples?.length ? { samples: thin(open.samples) } : {}),
       axis: open.axis || 'io',
       ...(open.cacheRead !== undefined ? { cacheRead: open.cacheRead, cacheCreation: open.cacheCreation || 0 } : {}),
@@ -816,7 +819,7 @@ export class CapacityLedger {
   /** Bounded export for a linked pool (B1): closed cycles of one window, newest last,
    *  samples thinned. `est` carries this pool's own per-cycle estimate so a consumer
    *  that cannot re-derive it still has the slope-based number. */
-  exportCycles(name, window, limit) {
+  exportCycles(name, window, limit, owned = null) {
     const closed = (this._accounts.get(name)?.[window]?.closed || []).slice(-limit);
     return closed.map(c => {
       const e = cycleEstimate(c);
@@ -829,6 +832,8 @@ export class CapacityLedger {
         ...(Number.isFinite(c.finalUtilization) ? { finalUtilization: c.finalUtilization } : {}),
         ...(c.windowStartedAt != null ? { windowStartedAt: c.windowStartedAt } : {}),
         ...(e && e.method === 'slopes' ? { est: Math.round(e.tokens) } : {}),
+        // Reports only. Legacy windows have no stamp and therefore no flag.
+        ...(owned && c.owner !== undefined ? { owned: Boolean(owned(c)) } : {}),
       };
       if (c.samples?.length) o.samples = thin(c.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util }));
       return o;
@@ -840,7 +845,7 @@ export class CapacityLedger {
    *  cycles only — so every cloud row could only ever show history, never the live
    *  number. Shape mirrors exportCycles plus { tokensSoFar, peakUtilization, est } so
    *  the consumer can compute its own slope or trust the exporter's estimate. */
-  exportOpenCycle(name, window) {
+  exportOpenCycle(name, window, owned = null) {
     const o = this.openCycle(name, window);
     if (!o || !(o.tokensSoFar > 0)) return null;
     // TWO qualifying segments already agree on the tank to within vendor rounding;
@@ -850,6 +855,7 @@ export class CapacityLedger {
     return {
       startedAt: o.startedAt,
       disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset),
+      ...(owned ? { owned: Boolean(owned(o)) } : {}),
       ...(o.windowStartedAt != null ? { windowStartedAt: o.windowStartedAt } : {}),
       tokensSoFar: o.tokensSoFar,
       ...(Number.isFinite(o.peakUtilization) ? { peakUtilization: o.peakUtilization } : {}),

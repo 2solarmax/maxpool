@@ -26,9 +26,11 @@ is separate from placement; no ledger migration or commercial data on the link.
 Only identity-matched local rows contribute history. A linked live window needs
 the exported disabled and refill flags; older pools show only their %. Weekly
 plans no longer price from 5h × 5.5. Provider amounts need currency and period.
-Local windows record each identity that adds tokens; a window open at upgrade takes
-the first identity seen. Older closed windows have none and still follow the name.
-Current stays blank while the laptop and a linked pool both use that account. A default Claude price is marked est.
+Local windows record each identity that adds tokens. A window open at upgrade stays
+unproven and leaves reports when it closes; older closed windows still follow the
+name. Linked windows carry an owned flag computed on their own pool, never owner
+keys. Current stays blank while another pool's window for that account is active.
+A default Claude price is marked est.
 
 ## 2026-12-16 — GLM five-hour reset checks
 

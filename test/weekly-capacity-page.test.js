@@ -82,7 +82,7 @@ test('D2: Current shows the OPEN window, not the closed median, when history exi
   closeWeek(am, 'kira', { tokens: 5_000_000, util: 0.5, endedAt: end - SEVEN_D, complete: false });
   // An open week, watched from its start: util 0.20→0.77 with 2.7B counted → ~3.5B tank.
   const T0 = end;
-  am.capacity.accrue('kira', { input: 2_700_000_000, output: 0 }, T0);
+  am.accrueCapacity(0, { input: 2_700_000_000, output: 0 }, T0);
   am.capacity.noteUtilizationObserved(T0, [{ name: 'kira', window: 'wk', utilization: 0.20 }]);
   am.capacity.noteUtilizationObserved(end, [{ name: 'kira', window: 'wk', utilization: 0.77 }]);
   am.capacity.openCycle('kira', 'wk').windowStartedAt = T0;
