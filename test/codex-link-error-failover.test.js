@@ -256,9 +256,10 @@ test('without the internal opt-in the cloud keeps its own behavior for a direct 
   assert.ok(out.status >= 400, 'the direct client sees the failure');
 });
 
-test('a hosted web search turn is not resent after a Codex failure', TIMEOUT, async t => {
+test('a turn with an OpenAI-hosted web search is not resent after a Codex failure', TIMEOUT, async t => {
+  // No max_uses: the search runs inside Codex, so this pool cannot know whether it ran.
   const body = JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 64,
-    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
+    tools: [{ type: 'web_search_20250305', name: 'web_search' }],
     messages: [{ role: 'user', content: `search for something ${'x'.repeat(40_000)}` }] });
   const h = await pools(t, { script: ['ok', '502', 'ok'] });
   const first = await turn(h.port, { body });
@@ -269,6 +270,20 @@ test('a hosted web search turn is not resent after a Codex failure', TIMEOUT, as
   assert.match(out.text, /Upstream returned 502/);
   assert.equal(h.hits.length - before, 1, 'a turn that may have searched is never repeated');
   assert.equal(out.headers.get(REPLAY_HEADER), null);
+  await released(h);
+});
+
+test('a second Codex failure after the move is shown once and never tried on a third account', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['ok', '502', '502', 'ok'], accounts: ['codex a', 'codex b', 'codex c'] });
+  const before = await warmUp(h);
+  let out;
+  const lines = await captureLog(async () => { out = await turn(h.port); });
+  assert.ok(out.status >= 400 || /event: error/.test(out.text), `the turn fails: ${out.status}`);
+  assert.match(out.text, /Upstream returned 502/);
+  assert.doesNotMatch(out.text, new RegExp(ANSWER));
+  assert.equal(h.hits.length - before, 2, 'one move only');
+  assert.equal(moves(lines, 'remote-502'), 1);
+  assert.equal(h.optIns.at(-1), null, 'the moved attempt carries no second opt-in');
   await released(h);
 });
 
