@@ -16,6 +16,19 @@
 
 ---
 
+## 2026-12-17 — one move after a linked Codex 502
+
+The edge can try another eligible account if the serving pool explicitly confirms
+that the pinned Messages attempt failed safely. A ping sent by the edge is not
+answer content. After a cloud retry or a cloud ping, the cloud keeps its own
+remaining attempts and exclusions. An edge move carries one pin and a spent
+retry budget so the receiving worker cannot retry a timeout on that pin. Linked
+moves use a private peer operation; if an older worker does not recognize it,
+the edge returns a 502 without resending to the ordinary Messages path.
+A search that ran or could have run rules out replay.
+Use `codex_502_http` and `codex_502_translated` to distinguish a gateway status
+from a failure converted by the Responses adapter.
+
 ## 2026-12-16 — GLM five-hour reset checks
 
 A five-hour refusal used to wait for the next sweep. A dated 1308 now triggers a
