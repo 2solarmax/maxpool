@@ -183,6 +183,18 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 const MAXPOOL_HEADER_PREFIX = 'x-maxpool-';
 const MAX_HOPS_SRV = 2;
+// LINKED CODEX 502 REPLAY (opt-in, hop-specific). A Mac asks its linked cloud — on that
+// one request — to say whether a final Codex 502 came before anything was performed. The
+// cloud answers with the SAME name in a response header, value `1`, only when it can prove
+// the attempt is safe to move: an authenticated linked pin, the Mac's opt-in, its own first
+// attempt, a body it can still re-send, nothing sent to the Mac, no thread, and no hosted
+// work that another pool has no copy of. Bounded to the hop: the cloud forwards the value
+// neither up nor down, and a value that arrives from a client or an upstream is ignored.
+const CODEX_REPLAY_HEADER = 'x-maxpool-codex-replay';
+// Fixed labels for the cloud's own verdict on a Codex 502. Never built from anything a
+// client, an upstream body or a header value said.
+const CODEX_502_HTTP = 'codex_502_http';
+const CODEX_502_TRANSLATED = 'codex_502_translated';
 
 const DEFAULT_RETRY = {
   maxAttemptsPerRequest: 0,
@@ -1105,6 +1117,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           // The hop the pin arrived on: >0 means a linked pool sent it (a bare one is an
           // older Mac's "legacy pin"); 0 is a client's own explicit pin.
           requestInfo.pinHop = String(headerValue(req.headers, HOP_HEADER) || '0').trim();
+          // Codex 502 replay opt-in: read ONLY here, so it needs an authenticated named
+          // caller, a linked hop (>0) and a Messages POST. Exact name and value, no legacy
+          // alias. Anywhere else the header is plain data and changes nothing.
+          requestInfo.codexReplayOptIn = Number(requestInfo.pinHop) > 0 && req.method === 'POST'
+            && /^\/v1\/messages(?:\?|$)/.test(String(req.url || '')) && req.headers[CODEX_REPLAY_HEADER] === '1';
           // NEGOTIATED PIN (per-person link protocol): a new Mac sends the cloud rows it
           // would accept beside its pick, and whether its pick is the conversation's warm
           // holder. Selection decides per person; with the switch off the pin is plain.
@@ -1302,6 +1319,7 @@ async function relayRaw(req, res, upstream) {
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       if (key === 'transfer-encoding' || key === 'connection') continue;
+      if (key === CODEX_REPLAY_HEADER) continue;   // hop-specific private verdict: never forwarded
       responseHeaders[key] = value;
     }
     res.writeHead(upstreamRes.status, responseHeaders);
@@ -1675,6 +1693,7 @@ async function forwardRequest(
       if (lk === 'x-maxpool-pin-account') continue;   // M4: only this pool sets a pin
       if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER) continue;   // same: only this pool sets them
       if (lk === 'x-maxpool-deadline-ms') continue;   // B4: ONE number — this hop computes its own below
+      if (lk === CODEX_REPLAY_HEADER || lk === 'x-teamclaude-codex-replay') continue;   // hop-specific: only this pool sets it, below
       linkHeaders[k] = v;
     }
     linkHeaders[HOP_HEADER] = String(hop);
@@ -1694,6 +1713,15 @@ async function forwardRequest(
         linkHeaders[PIN_ELIGIBLE_HEADER] = encodeEligibleNames(names);
         if (accountManager.linkPickIsWarm?.(account, requestInfo)) linkHeaders[PIN_WARM_HEADER] = '1';
       }
+    }
+    // LINKED CODEX 502 REPLAY (Mac side): opt this ONE hop in when the pin names a native
+    // Codex row and this hop is a Messages POST. The request shape is what must be
+    // replayed, so only a body this pool still holds (and may re-send) is offered. A cloud
+    // that cannot prove the attempt replay-safe answers without the header, and the reply
+    // is then handled exactly as before (see the remote-502 edge below).
+    if (account.remote && account.codexAuth === 'native' && req.method === 'POST'
+      && /^\/v1\/messages(?:\?|$)/.test(String(req.url || '')) && canRetryBufferedBody) {
+      linkHeaders[CODEX_REPLAY_HEADER] = '1';
     }
     const linkUrl = `${linkBase}${req.url}`;
     ctx.account = account.name;
@@ -1717,6 +1745,48 @@ async function forwardRequest(
     const finishLink = (outcome) => {
       if (linkDone) return; linkDone = true;
       accountManager.releaseAccount(lease, outcome);
+    };
+    // LINKED CODEX 502 REPLAY (Mac side). Only the serving cloud knows whether a Codex 502
+    // came before anything was performed, and it says so only for a request this pool
+    // opted in. Everything else is this pool's own proof: the reply speaks the per-person
+    // protocol for THIS hop, names an account this pool offered and that is the row now
+    // booked, the client is still here, nothing real was sent, the body is still held,
+    // attempts and time remain, and another route is eligible right now. Returns true once
+    // the failed hop is released and the caller must re-forward; false leaves the reply to
+    // be handled exactly as before. The keep-alive stays on: pings are not content, and a
+    // client already holding a committed stream must keep hearing them during the move.
+    // The re-forward is not awaited inside the link try: this hop's finally (listener,
+    // timers, inflight entry) must run at once, and the forwarded request owns the rest.
+    const codexReplayMove = async (upRes, account, discard) => {
+      if (!await codexReplayReady(upRes, account, discard)) return null;
+      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
+    };
+    const codexReplayOffered = account.remote?.linkName != null && linkHeaders[CODEX_REPLAY_HEADER] === '1';
+    const codexReplayReady = async (upRes, account, discard) => {
+      const handshake = String(upRes.headers.get(LINK_PER_PERSON_HEADER) || '').toLowerCase().split(';').map(x => x.trim());
+      const offered = new Set([...(parseEligibleNames(linkHeaders[PIN_ELIGIBLE_HEADER]) || []), linkHeaders['x-maxpool-pin-account']]);
+      let servedName = linkHeaders['x-maxpool-pin-account'];
+      const servedRaw = upRes.headers.get(SERVED_ACCOUNT_HEADER);
+      if (servedRaw) { try { servedName = decodeURIComponent(servedRaw); } catch { servedName = null; } }
+      if (handshake[0] !== 'v1' || !handshake.includes(`hop=${String(linkHeaders[HOP_HEADER]).trim()}`)) return false;
+      if (!servedName || !offered.has(servedName) || account.remote.remoteName !== servedName) return false;
+      if (linkClientGone || clientAlreadyGone(requestInfo) || clientHasRealBytes(res, requestInfo)) return false;
+      if (!canRetryBufferedBody || retryCount + 1 >= maxAttempts) return false;
+      // The failed row is left out of the question only; restored when nothing is left.
+      const wasExcluded = excludedIndexes.has(account.index);
+      excludedIndexes.add(account.index);
+      if (!hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
+        if (!wasExcluded) excludedIndexes.delete(account.index);
+        return false;
+      }
+      // The failed reply is not needed. Discarding it must never throw into the link
+      // transport; the cloud booked its own failure on its own row.
+      try { await discard(upRes); } catch { /* the reply is being discarded */ }
+      finishLink({ success: false, status: 502, error: 'remote_codex_502', scope: 'request' });
+      detachLinkClose();
+      requestInfo._moveCause = 'link';
+      logFailedAttempt(account.name, 'remote-502', 'linked pool answered a Codex 502 before any output', 'moved');
+      return true;
     };
     // B4 (non-streaming with a deadline): linkWait = min(remaining − G, 290s); the cloud is told
     // linkWait − G, so its whole hop chain ends inside this ONE wait. No time left → 504, no call.
@@ -1777,7 +1847,10 @@ async function forwardRequest(
         const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
         // Rollback window: a compressed upload refused by a pool that no longer says it reads
         // gzip is sent once more, uncompressed, before anything reaches the client.
-        if (upload.gzip && !capable && upRes.status >= 400) {
+        // A 502 on a request that opted in to the Codex replay is not a refusal of the
+        // gzip body: it is the Codex failure itself (or an ambiguous one), and re-sending
+        // it plain would be a second, unaccounted attempt. Other statuses keep the recovery.
+        if (upload.gzip && !capable && upRes.status >= 400 && !(upRes.status === 502 && linkHeaders[CODEX_REPLAY_HEADER])) {
           try { await upRes.arrayBuffer(); } catch { /* the refusal body is not needed */ }
           logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
           upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
@@ -1945,9 +2018,17 @@ async function forwardRequest(
         sendErrorBody(res, requestInfo, 504, errorText, upRes.headers);
         return;
       }
+      // LINKED CODEX 502 REPLAY (Mac side, plain 502): before the held-stream path, after
+      // the served-row reattribution above, so the row the move leaves is the real one.
+      if (codexReplayOffered && upRes.status === 502 && upRes.headers.get(CODEX_REPLAY_HEADER) === '1') {
+        const moved = await codexReplayMove(upRes, account, async r => { await r.body?.cancel(); });
+        if (moved) return moved;
+      }
       // A request released from the queue already holds a committed keep-alive stream.
       // An error on it is framed as an SSE error; a 2xx keeps the heartbeat until the
       // first real chunk (below).
+      // The failed hop released its lease; the client's keep-alive (if one was committed)
+      // stays with the request, so the next hop never writes a second header block.
       if (requestInfo.queueHeartbeatActive && upRes.status >= 400) {
         clearQueueHeartbeat(requestInfo);
         const errorText = await readErrorBody(upRes);
@@ -1958,7 +2039,7 @@ async function forwardRequest(
       }
       const outHeaders = {};
       // LINK_GZIP_HEADER is this pool's own (set at intake); a linked pool's must not override it.
-      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER && k !== LINK_PER_PERSON_HEADER && k !== SERVED_ACCOUNT_HEADER) outHeaders[k] = v; });
+      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER && k !== LINK_PER_PERSON_HEADER && k !== SERVED_ACCOUNT_HEADER && k !== CODEX_REPLAY_HEADER) outHeaders[k] = v; });
       // Headers committed exactly as before (review r4: the batch-7 deferral is REVERTED
       // — it let a stale grace timer commit keep-alive mid-failover, ERR_HTTP_HEADERS_SENT
       // on the next hop, and leaked pings into the real stream). Consequence, accepted:
@@ -2336,6 +2417,7 @@ async function forwardRequest(
   const streamGraceTimer = armStreamForwardGrace(res, requestInfo, queueConfig, accountManager);
   try {
     let upstreamRes;
+    let codexWireStatus = null;
     // D (finding 5): THIS attempt's upstream forward start. ttfb is measured from
     // here — never from the request's arrival, which includes queue wait and the
     // earlier attempts of a failover.
@@ -2374,6 +2456,10 @@ async function forwardRequest(
         }
       }
       if (upstreamRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
+      // The status Codex itself answered with, before translation: a 502 that was already
+      // a 502 on the wire is HTTP; any other status that translation turned into a 502
+      // (an early error event, an empty stream) is translated.
+      codexWireStatus = upstreamRes.status;
       if (openAI) upstreamRes = await fromOpenAIResponse(upstreamRes, {
         model: requestInfo.model, stream: requestInfo.stream, upstreamModel: openAIModel,
         upstreamEffort: openAIRequest.body.reasoning?.effort,
@@ -2860,6 +2946,35 @@ async function forwardRequest(
       );
       if (queued) return;
 
+      // LINKED CODEX 502 REPLAY (cloud side): this is the FINAL generic 502, after every
+      // move this pool could make itself. Only this pool knows whether anything could
+      // have been performed, so it alone says whether the linked Mac may move the turn.
+      // Positive evidence only: any doubt leaves the header off and the error as it was.
+      // Only a native Codex 502 on a request that opted in can earn the verdict; every
+      // other 502 (another provider, a plain client) keeps `null` here and no marker.
+      let replayBlocked = null;
+      if (nativeCodex && upstreamRes.status === 502) {
+        const label = codexWireStatus === 502 ? CODEX_502_HTTP : CODEX_502_TRANSLATED;
+        replayBlocked = codexReplayBlock({
+          optIn: requestInfo.codexReplayOptIn === true && requestInfo.pinAccount != null
+            && Boolean(req.callerName) && req.callerName !== 'legacy-key',
+          original: retryCount === 0 && attempt === 1 && repairCount === 0,
+          bodyReplayable: canRetryBufferedBody,
+          // A committed keep-alive stream carries pings only; they are not content.
+          nothingSent: !clientHasRealBytes(res, requestInfo) && !res.writableEnded,
+          clientHere: !clientAlreadyGone(requestInfo) && !res.destroyed,
+          unthreaded: !isThreadedIntent(threadIntent),
+          noHostedWork: !openAIRequest?.webSearch && !(requestInfo.codexSearchBudget?.used > 0),
+        });
+        // Only an open response can carry the verdict. After this pool's own keep-alive
+        // committed a 200 there is no safe way to say it, so the error stays as it was.
+        if (!replayBlocked && res.headersSent) replayBlocked = 'headers_sent';
+        if (!replayBlocked) {
+          try { res.setHeader(CODEX_REPLAY_HEADER, '1'); } catch { replayBlocked = 'headers_sent'; }
+        }
+        console.log(`[Maxpool] ${label} on "${account.name}" — replay ${replayBlocked ? `blocked (${replayBlocked})` : 'allowed'}`);
+      }
+
       ctx.status = upstreamRes.status;
       sendErrorResponse(res, requestInfo, upstreamRes.status, {
         type: 'error',
@@ -3314,6 +3429,7 @@ async function forwardRequest(
       if (key === 'transfer-encoding' || key === 'connection') continue;
       // Strip content-encoding/content-length since fetch may auto-decompress
       if (key === 'content-encoding' || key === 'content-length') continue;
+      if (key === CODEX_REPLAY_HEADER) continue;   // hop-specific private verdict: never forwarded
       responseHeaders[key] = value;
     }
     // SERVED-ROUTE HEADERS (2026-11-26): the model echo below is normalized back to the
@@ -4847,6 +4963,19 @@ function isCapacitySignalStatus(status) {
   return status === 429 || status === 403 || status === 408 || status >= 500;
 }
 
+/** Cloud verdict on a final Codex 502: the fixed label of the first missing proof, or null
+ *  when every proof holds. Labels are constants, never text from a request or a reply. */
+function codexReplayBlock(proof) {
+  for (const [key, label] of [
+    ['optIn', 'no_opt_in'], ['original', 'not_original_attempt'], ['bodyReplayable', 'body_not_replayable'],
+    ['nothingSent', 'bytes_sent'], ['clientHere', 'client_gone'], ['unthreaded', 'threaded'],
+    ['noHostedWork', 'hosted_work'],
+  ]) {
+    if (proof[key] !== true) return label;
+  }
+  return null;
+}
+
 function isRetriableUpstreamStatus(status) {
   // 500 included: Anthropic 500s are transient server errors (same class as
   // 502/503/504). Without this they were passed straight through to the client
@@ -4896,6 +5025,7 @@ function sendErrorBody(res, requestInfo, status, body, headers) {
     if (key === 'content-encoding' || key === 'content-length') continue;
     if (key === LINK_GZIP_HEADER) continue;   // this pool's own, set at intake
     if (key === LINK_PER_PERSON_HEADER || key === SERVED_ACCOUNT_HEADER) continue;   // same
+    if (key === CODEX_REPLAY_HEADER) continue;   // hop-specific private verdict: never leaves this pool
     responseHeaders[key] = value;
   }
   responseHeaders['content-type'] ||= 'application/json';

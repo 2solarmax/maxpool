@@ -1,114 +1,321 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, __serverTest } from '../src/server.js';
-import { PoolLink, HOP_HEADER } from '../src/pool-link.js';
-import { PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER } from '../src/per-person-routing.js';
-import { listen, close, captureLog } from './link-fixture.js';
+import { PoolLink } from '../src/pool-link.js';
+import { listen, close, bigBody, captureLog, mirror } from './link-fixture.js';
 
-// A chat that Claude Code serves through Codex is pinned to the cloud account that
-// served its previous turn. When Codex ends that turn with an error before any
-// content, the cloud must move the turn to another account and the Mac must not
-// surface the first account's error while a route remains.
-beforeEach(() => { __serverTest.linkPerPersonCapable.clear(); });
+// A Claude Code turn that a cloud pool serves through a native Codex account is pinned to
+// that account. When Codex ends the turn with a 502 before any content, a cloud that cannot
+// move a plain pin says so in an internal header the Mac opted in to, and the Mac moves the
+// turn to the other Codex account instead of showing the first account's error. Loopback fixtures only: two
+// real MaxPool proxies (a Mac and a cloud) and one fake Codex upstream.
+const REPLAY_HEADER = 'x-maxpool-codex-replay';
+const TIMEOUT = { timeout: 30_000 };
+const ALL = { 'x-maxpool-profile': 'all' };
+const BODY = bigBody(260_000, true);
+const ORIGINAL = 'original-fixture-failure';
+const ANSWER = 'codex-fixture-answer';
+const SSE = (type, fields = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+const token = name => `fixture-${name.replaceAll(' ', '-')}`;
+const ROWS = ['codex a', 'codex b'];
 
-const CLAUDE_SSE = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_claude","usage":{"input_tokens":5,"output_tokens":1}}}\n\n'
-  + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"claude answered"}}\n\n'
-  + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
-const CODEX_DONE = [
-  'event: response.created', 'data: {"type":"response.created","response":{"id":"resp_1"}}', '',
-  'event: response.output_item.added', 'data: {"type":"response.output_item.added","item":{"type":"message"}}', '',
-  'event: response.output_text.delta', 'data: {"type":"response.output_text.delta","delta":"codex answered"}', '',
-  'event: response.completed', 'data: {"type":"response.completed","response":{"id":"resp_1"}}', '',
-].join('\n');
-const CODEX_ERROR = 'event: error\ndata: {"type":"error","error":{"type":"server_error","code":"server_error","message":"The server had an error"}}\n\n';
-const FAILED = 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_2","error":{"code":"server_error","message":"The server had an error"}}}\n\n';
+beforeEach(() => {
+  __serverTest.linkPerPersonCapable.clear();
+  __serverTest.linkGzipCapable.clear();
+});
 
-const oauth = (name, n) => ({ name, type: 'oauth', accountUuid: `U-${name}`, accessToken: `tok-${n}`, refreshToken: 'r', expiresAt: Date.now() + 36e5,
-  upstream: 'http://127.0.0.1:1' });
-const codex = name => ({ name, type: 'oauth', provider: 'codex', codexAuth: 'native', accountUuid: `user-${name}`,
-  organizationUuid: `workspace-${name}`, codexAccountId: `workspace-${name}`, accessToken: `grant-${name}`,
-  codexModels: [{ slug: 'gpt-6.3-astra', efforts: ['high'] }] });
+const OK = SSE('response.created', { response: { id: 'resp_ok', model: 'gpt-6.2-astra' } })
+  + SSE('response.output_text.delta', { item_id: 'item', delta: ANSWER })
+  + SSE('response.completed', { response: { usage: { input_tokens: 10, output_tokens: 3 } } });
+const FAILURES = {
+  '502': { status: 502, json: { error: { type: 'server_error', message: ORIGINAL } } },
+  'early error event': { sse: SSE('error', { error: { type: 'server_error', code: 'server_error', message: ORIGINAL } }) },
+  'response.failed': { sse: SSE('response.failed', { response: { id: 'resp_failed', error: { code: 'server_error', message: ORIGINAL } } }) },
+  'empty stream': { sse: '' },
+};
+const MODES = {
+  ok: { sse: OK },
+  bad: { status: 400, json: { type: 'error', error: { type: 'invalid_request_error', message: ORIGINAL } } },
+  started: { sse: SSE('response.created', { response: { id: 'resp_started' } })
+    + SSE('response.output_text.delta', { item_id: 'item', delta: 'partial-output' })
+    + SSE('response.failed', { response: { id: 'resp_started', error: { code: 'server_error', message: ORIGINAL } } }) },
+  ...FAILURES,
+};
 
-async function cloud({ codexPlan, claudePlan }) {
+function reply(res, mode) {
+  if (mode.status && mode.json) {
+    res.writeHead(mode.status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(mode.json));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(mode.sse);
+}
+
+// script[n] names what the nth upstream hit does ('ok' once the script runs out); a script
+// entry may be {after: ms, mode} to answer late. Any account can take any hit: the failing
+// row is whichever the pool actually used first.
+async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueue = {}, gate } = {}) {
+  const hits = [];
+  const upstreamHeaders = [];
+  const bodies = [];
   const upstream = http.createServer(async (req, res) => {
-    for await (const _ of req) { /* drain */ }
-    const codexCall = req.url.endsWith('/responses');
-    const tok = String(req.headers.authorization || '').replace('Bearer ', '');
-    if (codexCall) return codexPlan(tok, res);
-    return claudePlan(tok, res);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const n = hits.length;
+    hits.push(String(req.headers.authorization).slice('Bearer fixture-'.length).replaceAll('-', ' '));
+    upstreamHeaders.push(req.headers);
+    bodies.push(Buffer.concat(chunks).toString('utf8'));
+    const step = script[n] ?? 'ok';
+    const { after = 0, mode = step } = typeof step === 'object' ? step : {};
+    if (after) {
+      const timer = setTimeout(() => reply(res, MODES[mode]), after);
+      res.on('close', () => clearTimeout(timer));
+      return;
+    }
+    reply(res, MODES[mode]);
   });
-  const upstreamPort = await listen(upstream);
-  const accounts = [oauth('claude-a', 1), codex('codex-a'), codex('codex-b')];
-  const am = new AccountManager(accounts.map(a => ({ ...a, upstream: `http://127.0.0.1:${upstreamPort}` })), 0.9,
-    { routingMode: 'prefer-claude', crossProviderFallbackPolicy: 'when-exhausted' });
-  const proxy = createProxyServer(am, {
-    proxy: { clients: [{ name: 'max', key: 'mp-max' }], upstream: `http://127.0.0.1:${upstreamPort}`, queue: { enabled: false } },
-    routing: { perPerson: { enabled: true } },
-  }, {
-    async fetchNativeCodex(url, init) {
-      const target = new URL(String(url));
-      const response = await fetch(`http://127.0.0.1:${upstreamPort}/responses${target.search}`, init);
-      return new Response(response.body, { status: response.status, headers: response.headers });
-    },
-  });
-  const port = await listen(proxy);
-  return { am, port, upstreamPort, cleanup: async () => { await close(proxy); await close(upstream); } };
-}
+  const upstreamUrl = `http://127.0.0.1:${await listen(upstream)}`;
+  t.after(() => close(upstream));
 
-async function mac(cloudPort, { queue = { enabled: true, pollMs: 50, heartbeatMs: 200, capacityMaxWaitMs: 4000 } } = {}) {
-  const am = new AccountManager([], 0.9, { routingMode: 'prefer-claude', crossProviderFallbackPolicy: 'when-exhausted' });
-  const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${cloudPort}`, key: 'mp-max' });
+  // The native Codex endpoint is overridden to the fixture on every account.
+  const rows = accounts.map(name => ({ name, type: 'oauth', accountUuid: `fixture-${name}`, accessToken: token(name),
+    expiresAt: Date.now() + 3_600_000, provider: 'codex', codexAuth: 'native', codexAccountId: `workspace-${token(name)}`,
+    codexModels: [{ slug: 'gpt-6.2-astra', efforts: ['low', 'high'] }], upstream: `${upstreamUrl}/responses` }));
+  const options = { routingMode: 'sticky', providers: {} };
+  const cloud = new AccountManager(rows, 0.9, options);
+  const cloudServer = createProxyServer(cloud, {
+    upstream: upstreamUrl, accounts: rows, queue: { enabled: false }, routing: { perPerson: { enabled: true } },
+    proxy: { clients: [{ name: 'edge', key: 'mp-edge' }] }, ...(cloudRetry ? { retry: cloudRetry } : {}),
+  });
+  // Record what the cloud receives; `gate` may refuse a request before the pool sees it.
+  const seen = [];
+  const wire = [];
+  const optIns = [];
+  const handler = cloudServer.listeners('request')[0];
+  cloudServer.removeAllListeners('request');
+  cloudServer.on('request', (req, res) => {
+    if (req.url.startsWith('/v1/messages')) {
+      seen.push(req.headers['x-maxpool-pin-account']);
+      wire.push(req.headers['content-encoding'] || null);
+      optIns.push(req.headers[REPLAY_HEADER] ?? null);
+      if (gate?.(req, res)) return;
+    }
+    handler(req, res);
+  });
+  const cloudPort = await listen(cloudServer);
+  t.after(() => close(cloudServer));
+
+  const mac = new AccountManager([], 0.9, options);
+  const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${cloudPort}`, key: 'mp-edge' });
   await link.poll();
-  am.setPoolLinks([link]);
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', queue, routing: { perPerson: { enabled: true } } });
-  const port = await listen(proxy);
-  return { am, link, port, cleanup: async () => { am.setPoolLinks([]); await close(proxy); } };
+  const firstAutomaticPoll = new Promise(resolve => mac.setPoolLinks([link], resolve));
+  t.after(() => mac.setPoolLinks([]));
+  await firstAutomaticPoll;
+  const macServer = createProxyServer(mac, { upstream: 'http://127.0.0.1:9', proxy: { apiKey: 'tc-test' },
+    queue: { enabled: true, pollMs: 600, heartbeatMs: 1000, maxWaitMs: 12_000, ...macQueue },
+    ...(macRetry ? { retry: macRetry } : {}) });
+  const port = await listen(macServer);
+  t.after(() => close(macServer));
+  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, bodies, seen, wire, optIns };
 }
 
-const turnBody = (session, text) => JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 64,
-  metadata: { user_id: JSON.stringify({ session_id: session }) },
-  system: 'You are Claude Code, Anthropic\'s official CLI for Claude.', messages: [{ role: 'user', content: text }] });
-
-async function post(port, session, text) {
-  const r = await fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, { method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': session, 'x-claude-code-session-id': session,
-      'anthropic-beta': 'claude-code-20250219' }, body: turnBody(session, text) });
-  return { status: r.status, text: await r.text() };
+async function turn(port, { session = 'sess-codex', body = BODY, signal } = {}) {
+  const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', signal, body,
+    headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': session, ...ALL } });
+  return { status: r.status, headers: r.headers, text: await r.text() };
 }
 
-const sse = (res, text) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(text); };
+const count = (text, needle) => text.split(needle).length - 1;
+const moves = (lines, kind = '(?:remote-502|upstream_502)') => lines.filter(line => new RegExp(`\\(${kind}\\).*→ moved$`).test(line)).length;
 
-async function servedOnCodex(c, m, session) {
-  // Warm the conversation on a Codex account: Claude is busy for this turn.
-  let claudeBusy = true;
-  c.claudeBusy = () => claudeBusy;
-  const first = await post(m.port, session, 'first');
-  assert.ok(first.text.includes('codex answered'), `first turn served by Codex:\n${first.text.slice(0, 400)}`);
-  claudeBusy = false;
+// A first turn served on one Codex account: the next turn is that account's warm, plain pin,
+// which the cloud may not move itself (the reported case).
+async function warmUp(h) {
+  const first = await turn(h.port);
+  assert.equal(first.status, 200, 'the first turn warms one Codex account');
+  assert.equal(count(first.text, ANSWER), 1);
+  return h.hits.length;
 }
 
-for (const [label, reply] of [['error event', () => CODEX_ERROR], ['response.failed', () => FAILED], ['empty stream', () => '']]) {
-  test(`Mac→cloud: a Codex ${label} before content moves the pinned turn instead of surfacing 502`, async () => {
-    let claudePlan = () => {};
-    const c = await cloud({
-      claudePlan: (tok, res) => (claudePlan(tok, res)),
-      codexPlan: async (tok, res) => {
-        if (tok === 'grant-codex-b') return sse(res, CODEX_DONE);
-        return sse(res, reply());
-      },
+async function until(predicate, message, timeout = 3_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  assert.fail(message);
+}
+
+const released = h => until(() => [...h.cloud.accounts, ...h.mac.accounts].every(a => a.inFlight === 0 && a.activeWeight === 0)
+  && h.mac.queueState.waiting.length === 0, 'every cloud and Mac lease and queue ticket is released');
+
+// The turn was answered once, by the account that did not fail, and nothing internal leaked.
+function answeredOnce(h, out, hitsExpected = 2) {
+  assert.equal(out.status, 200, `the turn is answered:\n${out.text.slice(0, 400)}`);
+  assert.equal(count(out.text, ANSWER), 1, 'exactly one answer reaches the client');
+  assert.equal(count(out.text, 'event: message_start'), 1, 'a single message');
+  assert.equal(count(out.text, 'event: message_stop'), 1, 'a single completed message');
+  assert.doesNotMatch(out.text, /event: error|original-fixture-failure/, 'the first account\'s error is never shown');
+  assert.equal(h.hits.length, hitsExpected, 'one failed hit and one successful hit');
+  assert.notEqual(h.hits[0], h.hits[1], 'the failed row and the success row differ');
+  assert.ok(h.optIns.some(Boolean), 'the Mac sent the internal opt-in to the cloud');
+  assert.ok(h.upstreamHeaders.every(headers => !(REPLAY_HEADER in headers)), 'the opt-in never reaches Codex');
+  assert.equal(out.headers.get(REPLAY_HEADER), null, 'the opt-in never reaches the client');
+}
+
+for (const label of Object.keys(FAILURES)) {
+  for (const warm of [false, true]) {
+    test(`a ${warm ? 'warm' : 'fresh'} pinned turn whose first Codex hit ends in ${label} moves to the other account and answers once`, TIMEOUT, async t => {
+      const h = await pools(t, { script: warm ? ['ok', label, 'ok'] : [label, 'ok'] });
+      if (warm) await warmUp(h);
+      const lines = await captureLog(async () => {
+        const out = await turn(h.port);
+        if (warm) {
+          assert.equal(h.hits[1], h.hits[0], 'the second turn is pinned to the account that served the first');
+          assert.equal(h.seen.at(-1), h.hits[0], 'the Mac negotiated that warm pin with the cloud');
+          answeredOnce({ ...h, hits: h.hits.slice(1) }, out);
+          assert.equal(h.hits.length, 3);
+        } else answeredOnce(h, out);
+      });
+      assert.equal(moves(lines), 1, `exactly one move:\n${lines.filter(l => /attempt failed|codex_502/.test(l)).join('\n')}`);
+      if (warm) assert.equal(moves(lines, 'remote-502'), 1, 'the Mac moved the warm pin the cloud could not');
+      await released(h);
     });
-    claudePlan = (_tok, res) => (c.claudeBusy ? res.writeHead(529, { 'retry-after': '1' }) && res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'busy' } })) : sse(res, CLAUDE_SSE));
-    const m = await mac(c.port);
-    try {
-      const session = `sess-${label.replace(/\W/g, '')}`;
-      await servedOnCodex(c, m, session);
-      const lines = [];
+  }
+}
+
+// The Mac may already have told the client the stream is alive (a ping) when the failure
+// lands. A ping is not content, so the turn is still moved.
+for (const label of Object.keys(FAILURES)) {
+  for (const [when, graceMs, after] of [['before', 5_000, 0], ['after', 100, 700]]) {
+    test(`${label} ${when} the Mac's first ping is moved, and the client sees one answer`, TIMEOUT, async t => {
+      const h = await pools(t, { script: ['ok', { after, mode: label }, 'ok'], macQueue: { streamForwardGraceMs: graceMs } });
+      await warmUp(h);
       let out;
-      await captureLog(async () => { out = await post(m.port, session, 'second'); });
-      assert.ok(/(claude|codex) answered/.test(out.text), `second turn answered:\n${out.text.slice(0, 500)}\n${lines.filter(l => /attempt failed|queueing|No route|held stream/.test(l)).join('\n')}`);
-      assert.equal(lines.filter(l => /\(remote-502\)/.test(l)).length, 0, lines.filter(l => /attempt failed/.test(l)).join('\n'));
-    } finally { await m.cleanup(); await c.cleanup(); }
+      const lines = await captureLog(async () => { out = await turn(h.port); });
+      answeredOnce({ ...h, hits: h.hits.slice(1) }, out);
+      assert.equal(moves(lines, 'remote-502'), 1, 'the Mac moved the turn');
+      if (when === 'after') {
+        const ping = out.text.indexOf('event: ping');
+        assert.ok(ping >= 0 && ping < out.text.indexOf('event: message_start'), 'the client saw a ping before the answer');
+      }
+      await released(h);
+    });
+  }
+}
+
+const sourceCases = {
+  'maxAttempts reached on the Mac': { macRetry: { maxAttemptsPerRequest: 1 } },
+  'a body too large to replay on the cloud': { cloudRetry: { maxRetryBufferBytes: 100_000 } },
+  'a body too large to replay on the Mac': { macRetry: { maxRetryBufferBytes: 100_000 } },
+  'no other Codex route': { accounts: ['codex a'] },
+};
+for (const [label, setup] of Object.entries(sourceCases)) {
+  test(`the original error reaches the client when ${label}`, TIMEOUT, async t => {
+    const h = await pools(t, { script: ['ok', '502', 'ok'], ...setup });
+    const before = await warmUp(h);
+    const out = await turn(h.port);
+    assert.ok(out.status >= 400 || /event: error/.test(out.text), `the turn fails: ${out.status}`);
+    assert.match(out.text, /Upstream returned 502/, 'the cloud\'s original error is shown');
+    assert.doesNotMatch(out.text, new RegExp(ANSWER));
+    assert.equal(h.hits.length - before, 1, 'nothing is resent');
+    await released(h);
   });
 }
+
+test('a cloud that may not retry itself still lets the Mac move the warm turn', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['ok', '502', 'ok'], cloudRetry: { maxAttemptsPerRequest: 1 } });
+  await warmUp(h);
+  const out = await turn(h.port);
+  answeredOnce({ ...h, hits: h.hits.slice(1) }, out);
+  await released(h);
+});
+
+test('a 400 from Codex is the answer: it is never replayed on another account', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['bad', 'ok'] });
+  const out = await turn(h.port);
+  assert.equal(out.status, 400);
+  assert.match(out.text, new RegExp(ORIGINAL));
+  assert.equal(h.hits.length, 1);
+  await released(h);
+});
+
+test('without the internal opt-in the cloud keeps its own behavior for a direct client', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['502', 'ok'] });
+  const out = await fetch(`http://127.0.0.1:${h.cloudPort}/v1/messages`, { method: 'POST', signal: AbortSignal.timeout(10_000), body: BODY,
+    headers: { 'content-type': 'application/json', 'x-api-key': 'mp-edge', ...ALL } });
+  await out.text();
+  assert.equal(out.headers.get(REPLAY_HEADER), null, 'the opt-in header is never exposed');
+  assert.ok(h.upstreamHeaders.every(headers => !(REPLAY_HEADER in headers)));
+  assert.equal(h.optIns[0], null, 'this client sent no opt-in');
+  assert.equal(h.hits.length, 1, 'no opt-in, no cloud replay');
+  assert.ok(out.status >= 400, 'the direct client sees the failure');
+});
+
+test('a hosted web search turn is not resent after a Codex failure', TIMEOUT, async t => {
+  const body = JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 64,
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
+    messages: [{ role: 'user', content: `search for something ${'x'.repeat(40_000)}` }] });
+  const h = await pools(t, { script: ['ok', '502', 'ok'] });
+  const first = await turn(h.port, { body });
+  assert.equal(first.status, 200, 'the first search turn warms one Codex account');
+  const before = h.hits.length;
+  const out = await turn(h.port, { body });
+  assert.ok(out.status >= 400 || /event: error/.test(out.text), 'the failure is shown');
+  assert.match(out.text, /Upstream returned 502/);
+  assert.equal(h.hits.length - before, 1, 'a turn that may have searched is never repeated');
+  assert.equal(out.headers.get(REPLAY_HEADER), null);
+  await released(h);
+});
+
+test('output already streamed to the client is never resent on another account', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['started', 'ok'] });
+  const out = await turn(h.port);
+  assert.match(out.text, /partial-output/, 'the client got the started output');
+  assert.doesNotMatch(out.text, new RegExp(ANSWER), 'no second answer is appended');
+  assert.equal(count(out.text, 'event: message_start'), 1);
+  assert.equal(h.hits.length, 1);
+  await released(h);
+});
+
+test('a client that cancels before the failure lands is never replayed and releases every lease', TIMEOUT, async t => {
+  const h = await pools(t, { script: [{ after: 600, mode: '502' }, 'ok'] });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const pending = turn(h.port, { signal: controller.signal }).catch(err => err);
+  await until(() => h.hits.length === 1, 'the first hit reaches Codex');
+  controller.abort();
+  assert.equal((await pending).name, 'AbortError');
+  await delay(1_000);
+  assert.equal(h.hits.length, 1, 'the cancelled turn is not sent to another account');
+  await released(h);
+});
+
+test('a gzip upload refused during a rollback is resent plain, and the Codex failure is moved once', TIMEOUT, async t => {
+  let rolledBack = false;
+  // A rolled-back pool cannot read gzip: it refuses the body and no longer says it reads it.
+  const gate = (req, res) => {
+    if (!rolledBack || req.headers['content-encoding'] !== 'gzip') return false;
+    req.resume();
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'bad body' } }));
+    return true;
+  };
+  const h = await pools(t, { script: ['ok', '502', 'ok'], gate });
+  assert.equal((await turn(h.port)).status, 200, 'the first turn is plain and teaches the Mac the pool reads gzip');
+  rolledBack = true;
+  const out = await turn(h.port);
+  assert.deepEqual(h.wire, [null, 'gzip', null, null], 'one refused gzip upload, the same turn plain, then the moved turn plain');
+  assert.equal(out.status, 200, `the turn still answers:\n${out.text.slice(0, 300)}`);
+  assert.equal(count(out.text, ANSWER), 1, 'one answer');
+  assert.doesNotMatch(out.text, /bad body|event: error|original-fixture-failure/);
+  assert.equal(h.hits.length, 3, 'the refusal never reached Codex: warm turn, one failed hit, one replay');
+  assert.equal(h.hits[1], h.hits[0], 'the resent turn is still pinned to the warm account');
+  assert.notEqual(h.hits[1], h.hits[2], 'the failed row and the success row differ');
+  assert.equal(mirror(h.mac, h.hits[1])?.cooldownUntil || 0, 0, 'the refusal does not cool the Mac mirror');
+  await released(h);
+});
