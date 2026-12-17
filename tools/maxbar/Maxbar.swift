@@ -170,7 +170,9 @@ func wifiPath() -> WiFiPath? {
     let (_, route) = run("/sbin/route", ["-n", "get", "1.1.1.1"], timeout: 5)
     var path = WiFiPath.parse(summary: summary, route: route)
     if path.associated {
-        path.channel = CWWiFiClient.shared().interface()?.wlanChannel()?.channelNumber
+        let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice)
+        path.channel = iface?.wlanChannel()?.channelNumber
+        path.networkName = currentWiFiName(onPhone: path.isPhone, associatedName: iface?.ssid())
         path.wifiAddresses = wifiAddresses()
         if path.viaTunnel { return path }
         let (status, services) = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 5)
@@ -215,13 +217,12 @@ func preferredWiFiNetworks() -> [String]? {
 
 struct WiFiSurvey: Sendable {
     let inRange: [String]
-    let current: String?
     let detail: String
     var problem: String? = nil
     var incomplete = false
 
     static func unavailable(_ reason: String) -> Self {
-        Self(inRange: [], current: nil, detail: "scan not attempted", problem: reason)
+        Self(inRange: [], detail: "scan not attempted", problem: reason)
     }
 }
 
@@ -229,17 +230,15 @@ let kSurveyBudgetSeconds = 25.0   // locked-screen scans measured ~70s for all 2
 
 /// CoreWLAN requires Location access for names. Never prompt from a poll or diagnostic.
 /// Use the same scanner for the menu, watchdog and CLI. Blocking: run off the main thread.
-func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
+func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
     if let reason = discoveryBlock(servicesEnabled: CLLocationManager.locationServicesEnabled(), authorized: authorized) {
         return .unavailable(reason)
     }
     guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice), iface.powerOn() else {
         return .unavailable("Wi-Fi is unavailable")
     }
-    let current = currentWiFiName(onPhone: onPhone, associatedName: iface.ssid())
     guard let saved = preferredWiFiNetworks() else {
-        return WiFiSurvey(inRange: [], current: current, detail: "scan not attempted",
-                          problem: "Couldn’t read saved Wi-Fi networks")
+        return .unavailable("Couldn’t read saved Wi-Fi networks")
     }
     let scan = try? iface.scanForNetworks(withName: nil)
     var discovery = WiFiDiscovery(names: scan?.map { $0.ssid })
@@ -260,7 +259,7 @@ func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
     var problem: String?
     if discovery.namesUnavailable(matches: inRange) { problem = "Some Wi-Fi names are unavailable. No saved match confirmed" }
     else if inRange.isEmpty && incomplete { problem = "Wi-Fi search incomplete. Try again" }
-    return WiFiSurvey(inRange: inRange, current: current, detail: detail, problem: problem, incomplete: incomplete)
+    return WiFiSurvey(inRange: inRange, detail: detail, problem: problem, incomplete: incomplete)
 }
 
 /// Join a remembered network with its saved password. nil = joined.
@@ -794,7 +793,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             case .denied:
                 showInfo("Wi-Fi names are unavailable", "To use automatic return, allow Maxbar in System Settings → Privacy & Security → Location Services")
             case .authorizedAlways:
-                let survey = await offMain { surveyKnownWiFi(onPhone: onPhoneHotspot(), authorized: true) }
+                let survey = await offMain { surveyKnownWiFi(authorized: true) }
                 discoveryProblem = survey.problem
                 let result = survey.problem ?? discoveryCount(survey.inRange.count, incomplete: survey.incomplete)
                 log("Wi-Fi discovery check: \(result); \(survey.detail)")
@@ -1029,9 +1028,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     @discardableResult
     private func tryKnownWiFi(reason: String, fromPhone: Bool, benchCurrent: Bool = false,
                               path: WiFiPath) async -> Bool {
-        let onPhone = fromPhone || onHotspotNow   // on the phone, our channel is the phone's
         let authorized = canReadWiFiNames
-        let survey = await offMain { surveyKnownWiFi(onPhone: onPhone, authorized: authorized) }
+        let survey = await offMain { surveyKnownWiFi(authorized: authorized) }
         let recovered = benchCurrent ? await offMain { internetReachable() } : false
         let latest = await offMain { wifiPath() }
         guard autoJoin, !manualJoining, !handJoined, latest == path, !recovered else {
@@ -1040,7 +1038,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             return false
         }
         // A failed search for alternatives doesn't clear the current network's outage.
-        if benchCurrent, let current = survey.current, !current.isEmpty, wifiCooldown[current] == nil {
+        if benchCurrent, let current = path.networkName, wifiCooldown[current] == nil {
             bench(current, now: Date())
             benchedCurrent = current
         }
@@ -1049,7 +1047,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             log("Wi-Fi search (\(reason)) unavailable: \(problem); \(survey.detail)")
             return false
         }
-        guard path.canTrySavedWiFi(current: survey.current) else {
+        guard path.canTrySavedWiFi else {
             log("Wi-Fi search (\(reason)): current name unavailable; skipping possible retry of failed link")
             return false
         }
@@ -1057,7 +1055,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         if stored.dropped > 0 { log("Wi-Fi exclusion list: \(stored.dropped) unreadable entr(ies) ignored") }
         let excluded = stored.names
         let candidates = eligibleWiFiCandidates(
-            inRange: survey.inRange, current: survey.current,
+            inRange: survey.inRange, current: path.networkName,
             cooldown: Set(wifiCooldown.keys), excluded: excluded)
         let heldBack = excludedInRange(inRange: survey.inRange, excluded: excluded)
         let cooling = survey.inRange.filter { wifiCooldown[$0] != nil }.count
@@ -1461,11 +1459,11 @@ enum MaxbarApp {
         if CommandLine.arguments.contains("--survey") {
             let t0 = Date()
             let authorized = CLLocationManager().authorizationStatus == .authorizedAlways
-            let s = surveyKnownWiFi(onPhone: onPhoneHotspot(), authorized: authorized)
+            let s = surveyKnownWiFi(authorized: authorized)
             if let problem = s.problem { print("discovery unavailable: \(problem)") }
             else { print("in range (best first): \(s.inRange)") }
             print("search: \(s.detail)")
-            print("on now: \(s.current ?? "unknown")")
+            print("on now: \(wifiPath()?.networkName ?? "unknown")")
             print(String(format: "took %.1fs", Date().timeIntervalSince(t0)))
             return
         }

@@ -30,8 +30,9 @@ struct WiFiPath: Equatable, Sendable {
 
     // A named candidate might be the failed link itself. This does not apply
     // when leaving the phone or when there is no association to retry.
-    func canTrySavedWiFi(current: String?) -> Bool {
-        !associated || isPhone || current?.isEmpty == false
+    var networkName: String? = nil  // local only; part of the path equality checks
+    var canTrySavedWiFi: Bool {
+        !associated || isPhone || networkName?.isEmpty == false
     }
 
     var viaTunnel: Bool {
