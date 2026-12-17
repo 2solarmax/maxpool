@@ -1,5 +1,5 @@
-/** Terminal reporting only. Never change placement estimates, stored cycles or link payloads. */
-import { tankStatsFromCycles, TANK_MIN_UTIL } from './capacity-ledger.js';
+/** Terminal reporting only. Never change placement estimates, stored cycles or subscription settings. */
+import { median, TANK_MIN_UTIL } from './capacity-ledger.js';
 import { subscriptionTermsFor, isRenewalQuote } from './subscription-terms.js';
 
 const duration = { wk: 7 * 86400e3, ses: 5 * 3600e3 };
@@ -25,41 +25,46 @@ function observed(c, win, closed) {
   if (closed && c.endedAt - c.startedAt > duration[win] * 1.25) {
     if (!refill || !paired || span < 0.2 - 1e-9 || !(first.t >= c.endedAt - duration[win] - 60_000 && last.t <= c.endedAt)) return null;
   }
+  const completeLegacy = c.complete && c.windowStartedAt == null && !first;
   if (closed && !refill && positive(total) && used >= 0.5 && used <= 1
-    && (fromStart || (first?.util <= 0.01 && first.tokens <= total * 0.02))) return total / used;
+    && (fromStart || completeLegacy || (first?.util <= 0.01 && first.tokens <= total * 0.02))) return total / used;
   if (paired) return delta / span;
   if (!closed && !refill && fromStart && positive(total) && used >= TANK_MIN_UTIL && used < 1
-    && (!first || (first.util > 0 && first.t - c.startedAt <= 60_000 && first.t >= c.startedAt))) return total / used;
+    && first?.util > 0 && first.t - c.startedAt <= 60_000 && first.t >= c.startedAt) return total / used;
   // Older exports have only an aggregate. Never divide an unobserved reset tail.
   return positive(c.est) && !c.samples?.length ? c.est : null;
 }
 
-function reportCycle(c, win) {
-  if (c.partialReason === 'repaired-future-endedAt' || !(c.endedAt > c.startedAt)
-    || !positive(c.tokens) || c.finalUtilization > 1) return [];
-  const est = observed(c, win, true);
-  const first = c.samples?.[0], last = c.samples?.at(-1);
-  if (c.spansRefill && c.endedAt - c.startedAt > duration[win] * 1.25) {
-    return est ? [{ ...c, startedAt: first.t, est }] : [];
+// A rejected measurement must not fall through to the placement estimator.
+function reportStats(history, win) {
+  const values = [];
+  let mergedCount = 0;
+  for (const c of history) {
+    if (c.axis !== 'all' || c.disabledDuring || !(c.endedAt > c.startedAt) || !positive(c.tokens)
+      || ['pre-v3-unverified', 'no-weekly-plan', 'repaired-future-endedAt'].includes(c.partialReason)
+      || c.finalUtilization > 1) continue;
+    const short = c.endedAt - c.startedAt < (win === 'wk' ? 120 : 4) * 3600e3 - 1000;
+    const span = c.samples?.at(-1)?.util - c.samples?.[0]?.util;
+    if (short && !(span >= 0.2 - 1e-9 && c.finalUtilization >= 0.5)) continue;
+    const estimate = observed(c, win, true);
+    if (!positive(estimate)) continue;
+    values.push(estimate);
+    if (c.merged) mergedCount++;
   }
-  // Let the ledger apply its usual axis, disabled, short-window and close guards.
-  // A short export with retained samples must pass the same strength check as local.
-  const short = c.endedAt - c.startedAt < (win === 'wk' ? 120 : 4) * 3600e3 - 1000;
-  if (short && c.samples?.length && !(last?.util - first?.util >= 0.2 - 1e-9)) return [{ ...c, est: null }];
-  return [{ ...c, est }];
+  return values.length ? { avg: median(values), recent: median(values.slice(-3)),
+    last: values.at(-1), n: values.length, mergedCount } : null;
 }
 
 function reading(am, row, win) {
   const a = am.accounts[row.index];
   const history = am.capacityHistory(a, win, { report: true });
-  const stats = tankStatsFromCycles(history.flatMap(c => reportCycle(c, win)), win);
+  const stats = reportStats(history, win);
   const open = a.remote ? a.remoteOpen?.[win] : am.capacity.openCycle(a.name, win);
   const used = am._windowUtilization(a, win);
-  let current = open ? observed(open, win, false) : null;
-  if (!current && open && !a.remote && !open.disabledDuring && open.axis === 'all' && !open.peakReset && !open.samples?.length) {
-    const live = am.capacityEstimate(a.index, win);
-    if (live?.fresh && live.utilization >= TANK_MIN_UTIL && (!live.lowerBound || (!stats && open.windowStartedAt == null))) current = live.tokens;
-  }
+  // Older linked pools omit these flags, so their live window cannot be shown eligible.
+  const eligible = open && a.enabled !== false
+    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean'));
+  const current = eligible ? observed(open, win, false) : null;
   return { current, used, stats, open, history };
 }
 
@@ -87,17 +92,17 @@ export function capacityBilling(config, am, row) {
   if (active.length > 1) return { plan: 'Multiple plans' };
   if (terms.length && !active.length) return { plan: 'Ended' };
   if (active.length) {
-    const { price, cadence, currency } = active[0];
-    const period = periods[cadence];
+    const { price, cadence, currency, billingMonths } = active[0];
+    const period = periods[cadence] || (billingMonths > 0 && [billingMonths, `${billingMonths}mo`]);
     if (!period || !currency || price == null) return { plan: (cadence || 'Plan') + ' ?' };
     const mark = currencyMark(currency);
-    const tier = currency === 'USD' && local?.plan?.tier && local.plan.priceUsd === price && local.plan.billingMonths === period[0]
+    const tier = cadence && currency === 'USD' && local?.plan?.tier && local.plan.priceUsd === price && local.plan.billingMonths === period[0]
       ? `${local.plan.tier} ${cadence[0].toUpperCase()} ` : '';
     const quote = isRenewalQuote(active[0]) ? 'quote ' : '';
-    return { plan: `${tier}${quote}${mark}${price}/${period[1]}`, monthly: price / period[0], mark };
+    return { plan: `${tier}${quote}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, quote: !!quote };
   }
   // Legacy local settings are monthly estimates, not evidence of a linked invoice.
-  if (a.remote || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
+  if (a.remote || a.type !== 'oauth' || a.provider !== 'anthropic' || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
   const monthly = am.monthlyPriceFor(row.priceAccount);
   return monthly == null ? { plan: '--' } : { plan: `est $${monthly}/mo`, monthly, mark: '$' };
 }

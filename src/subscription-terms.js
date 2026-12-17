@@ -179,5 +179,10 @@ export function subscriptionTermsFor(config, account) {
   const plan = account.plan;
   if (!plan) return uncertain ?? past;
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
+  if (row && Number.isFinite(plan.billingMonths) && plan.billingMonths > 0) {
+    const cadence = { 1: 'monthly', 3: 'quarterly', 12: 'annual' }[plan.billingMonths];
+    row.cadence = cadence ?? null;
+    if (!cadence) row.billingMonths = plan.billingMonths;
+  }
   return row && hasDetails(row) ? [row] : uncertain ?? past;
 }

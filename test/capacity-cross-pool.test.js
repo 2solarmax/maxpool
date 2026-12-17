@@ -39,7 +39,7 @@ test('F2: a mirror with admitted history still shows the exported live week as C
     complete: true, disabledDuring: false, finalUtilization: 0.5, samples: [],
   }] };
   a.remoteOpen = { wk: { startedAt: Date.now() - 2 * 86400_000, windowStartedAt: Date.now() - 2 * 86400_000,
-    tokensSoFar: 21_000_000, peakUtilization: 0.7, est: 30_000_000, samples: [] } };
+    tokensSoFar: 21_000_000, peakUtilization: 0.7, est: 30_000_000, samples: [], disabledDuring: false, peakReset: false } };
   const t = am.capacityTank(a.index, 'wk');
   assert.equal(t.source, 'cycles', 'precondition: history exists and is used for the Med columns');
   const { TUI } = await import('../src/tui.js');

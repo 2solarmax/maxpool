@@ -23,6 +23,9 @@ Keep the recent median for cost, show first-window pricing as live, and project
 5h-only plans at 168/5 in every weekly column. Use the operator's own terms in
 their currency. Never attach a namesake's history across identities. Reporting
 is separate from placement; no ledger migration or commercial data on the link.
+Only identity-matched local rows contribute history. A linked live window needs
+the exported disabled and refill flags; older pools show only their %. Weekly
+plans no longer price from 5h × 5.5. Provider amounts need currency and period.
 
 ## 2026-12-16 — distinguish a known end date from missing billing data
 

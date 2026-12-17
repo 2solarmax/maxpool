@@ -143,11 +143,11 @@ test('D11/D12: with no live estimate project the median and identify the 5h basi
   const txt = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = txt.split('\n').find(l => l.includes('glm max'));
   assert.ok(row, 'row present');
-  assert.match(row, /18\.7B est\s+22\.4B\s+18\.7B\s+18\.7B\s+2\s+--\s+5h only/);
+  assert.match(row, /18\.7B est\s+22\.4B\s+18\.7B\s+18\.7B\s+2×5h\s+--\s+5h only/);
 });
 
 // ── D13: the Plan column shows the live z.ai price when no plan object exists ──
-test('D13: a provider row with a live monthly price shows it in the Plan cell', () => {
+test('D13: do not infer USD from a provider amount without terms', () => {
   const am = new AccountManager([{
     name: 'glm priced', type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://x', profiles: ['all'],
   }], 0.95);
@@ -156,7 +156,7 @@ test('D13: a provider row with a live monthly price shows it in the Plan cell', 
   tui.capacityWindow = 'wk';
   const txt = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = txt.split('\n').find(l => l.includes('glm priced'));
-  assert.match(row, /\$111\/mo/, `live z.ai price in the Plan cell, row: ${row}`);
+  assert.doesNotMatch(row, /\$111/, `no known currency, row: ${row}`);
 });
 
 // ── Red team 2026-11-18 (F1-F4): the live Current must respect the same floors the

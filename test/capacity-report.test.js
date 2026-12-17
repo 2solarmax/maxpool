@@ -13,7 +13,7 @@ function mirror(weekly, open, accounts = []) {
   const am = new AccountManager(accounts, 0.9);
   am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
     type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'other', enabled: true,
-    quota: { unified7d: 0.5 }, cycles: { wk: weekly }, open: { wk: open },
+    quota: { unified7d: 0.5 }, cycles: { wk: weekly }, open: { wk: open && { disabledDuring: false, peakReset: false, ...open } },
   }] } });
   return am;
 }
@@ -40,6 +40,16 @@ test('provider namesakes never share a capacity history or location', () => {
   assert.match(row, /cloud.*6\.0B\s+@50%\s+1st wk/);
   assert.doesNotMatch(row, /9\.0B|both/);
   assert.match(page(am).find(l => l.includes('Anthropic')), /9\.0B/);
+  am.removeAccount(0);
+  assert.doesNotMatch(codex(page(am)), /9\.0B|both/, 'retired local alias is not ownership evidence');
+});
+
+test('a linked live window counts only when the pool proves it is eligible', () => {
+  const open = { startedAt: now, windowStartedAt: now, tokensSoFar: 3e9, peakUtilization: 0.5, samples: [] };
+  for (const flags of [{ disabledDuring: undefined }, { peakReset: undefined }, { disabledDuring: true }]) {
+    assert.match(codex(page(mirror([], { ...open, ...flags }))), /--\s+@50%\s+1st wk/);
+  }
+  assert.match(codex(page(mirror([], open))), /6\.0B\s+@50%\s+1st wk/);
 });
 
 test('whole-window observation beats an unrepresentative segment median', () => {
@@ -110,7 +120,7 @@ test('5h-only row scales live, last, recent and all independently, leaving the s
   am.capacity.openCycle(a.name, 'ses').windowStartedAt = now;
   am.capacity.noteUtilizationObserved(now, [{ name: a.name, window: 'ses', utilization: 0.5 }]);
   const row = page(am).find(l => l.includes('short '));
-  assert.match(row, /168M\s+@50%\s+134M\s+101M\s+84M\s+4.*5h only/);
+  assert.match(row, /168M\s+@50%\/5h\s+134M\s+101M\s+84M\s+4×5h.*5h only/);
   const narrow = page(am, {}, 80).find(l => l.includes('short '));
   assert.ok(narrow.length <= 80 && narrow.includes('5h only'), narrow);
 });

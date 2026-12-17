@@ -925,12 +925,13 @@ function protectedNoteWidth(am, accounts) {
  *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
  *  provider past its reset stamp is still refused and must not read "active". */
 /** Capacity cost in the plan currency, not a usage charge or currency conversion. */
-function pricePerMTokens({ monthly, mark }, { weeklyTokens, livePrice }) {
-  if (!Number.isFinite(monthly) || monthly < 0 || !(weeklyTokens > 0)) return '--';
+function pricePerMTokens({ monthly, mark, quote }, { weeklyTokens, livePrice }) {
+  if (!Number.isFinite(monthly) || monthly < 0) return '--';
+  if (!(weeklyTokens > 0)) return 'no data';
   const perM = monthly / (weeklyTokens * (30.44 / 7) / 1e6);
   if (!Number.isFinite(perM)) return '--';
   const amount = perM >= 0.1 ? perM.toFixed(2) : Number(perM.toPrecision(2)).toString();
-  return mark + amount + (livePrice ? ' live' : '');
+  return mark + amount + (livePrice ? ' live' : '') + (quote ? ' quote' : '');
 }
 
 function historyReason({ history, open }, win) {
@@ -4700,7 +4701,7 @@ export class TUI {
       const { current, used, stats, scale, only5h } = report;
       const billing = capacityBilling(this.config, this.am, row);
       const tokens = n => n == null ? '--' : formatTokens(n * scale);
-      const pct = used != null && used <= 1 ? dim(` @${Math.round(used * 100)}%`) : '';
+      const pct = used != null && used <= 1 ? dim(` @${Math.round(used * 100)}%${only5h && win === 'wk' ? '/5h' : ''}`) : '';
       const cost = gray(pricePerMTokens(billing, report));
       const note = only5h && win === 'wk';
       const forecast = note && current == null && stats;
@@ -4711,7 +4712,7 @@ export class TUI {
         Plan: gray(billing.plan), Current: cyan(value) + pct,
         Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),
         'Med-3': tokens(stats?.recent), 'Med-all': tokens(stats?.avg),
-        N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') : '--',
+        N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') + (note ? '×5h' : '') : '--',
         '$/1M': cost, 'Cost/1M': cost, foreign: billing.mark && billing.mark !== '$', note,
       };
     });
@@ -4727,7 +4728,7 @@ export class TUI {
       'Different tokenizers and workloads make provider comparisons approximate',
       'Cost/1M = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)',
       'Live = first estimate. Quote = renewal price only. No currency conversion',
-      'Plan = renewal price if known, else recorded price. ? = missing details',
+      'Plan = renewal or recorded price. ? = missing terms. No data = no weekly basis',
     ];
     if (rows.some(r => r.note)) legend.push('5h only: weekly = 5h × 33.6. N and % are 5h. Est uses Med-3. Peaks vary');
     for (const text of legend) out.push(' ' + dim(text));

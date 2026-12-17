@@ -6935,11 +6935,10 @@ export class AccountManager {
    *  linked pool's exported cycles. */
   capacityHistory(a, window, { report = false } = {}) {
     const group = this.capacityGroupOf(a);
-    const names = new Set();
-    for (const x of group) {
-      if (report && x.remote && !this._capacityAliasAvailable(x, group)) continue;
-      names.add(x.remote ? (x.remote.remoteName || x.name) : x.name);
-    }
+    // Only an identity-matched local member supplies local history for a report.
+    // Placement retains its legacy alias lookup during this reporting change.
+    const names = new Set(group.filter(x => !report || !x.remote)
+      .map(x => x.remote?.remoteName || x.name));
     let local = [];
     for (const n of names) local = mergeCycles(local, this.capacity.closedCycles(n, window));
     let remote = [];
@@ -6947,13 +6946,6 @@ export class AccountManager {
       if (x.remote && Array.isArray(x.remoteCycles?.[window])) remote = mergeCycles(remote, x.remoteCycles[window]);
     }
     return mergeCycles(local, remote);
-  }
-
-  // Legacy ledgers have bare names. A mirror must not borrow a different
-  // subscription's local measurements just because it has the same label.
-  _capacityAliasAvailable(x, group) {
-    const alias = x.remote.remoteName || x.name;
-    return !this.accounts.some(y => !group.includes(y) && (y.remote?.remoteName || y.name) === alias);
   }
 
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with
@@ -6967,8 +6959,6 @@ export class AccountManager {
       if (x.remote) {
         const rc = x.remoteCycles || {};
         if ([...(rc.ses || []), ...(rc.wk || [])].some(c => c.endedAt >= cutoff)) cloud = true;
-        const n = x.remote.remoteName || x.name;
-        if (this._capacityAliasAvailable(x, group) && this._ledgerActiveSince(n, cutoff)) laptop = true;
       } else if (this._ledgerActiveSince(x.name, cutoff)) laptop = true;
     }
     if (hasMirror) cloud = true;           // the live row routes through the cloud

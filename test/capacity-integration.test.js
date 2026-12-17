@@ -781,7 +781,9 @@ test('M2: the page shows the LIVE ESTIMATE where no cycle has completed (real TU
   const am = amWithOauth();
   am.accrueCapacity(0, { input: 576_708, output: 0 });
   am.accounts[0].quota.unified5h = 0.95;               // the probe path sets this
-  am.capacity.noteUtilizationObserved();               // reading arrived after the cycle began
+  const open = am.capacity.openCycle('claude1', 'ses');
+  open.windowStartedAt = open.startedAt;
+  am.capacity.noteUtilizationObserved(open.startedAt, [{ name: 'claude1', window: 'ses', utilization: 0.95 }]);
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(140).join('\n').replace(/\x1b\[[0-9;]*m/g, '');

@@ -109,7 +109,7 @@ export function capacityModelFamily(model) {
   return 'other';
 }
 
-function median(arr) {
+export function median(arr) {
   if (!arr.length) return null;
   const a = arr.slice().sort((x, y) => x - y);
   const m = a.length >> 1;
@@ -841,6 +841,7 @@ export class CapacityLedger {
     const est = segmentSlopes(o.samples || []);
     return {
       startedAt: o.startedAt,
+      disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset),
       ...(o.windowStartedAt != null ? { windowStartedAt: o.windowStartedAt } : {}),
       tokensSoFar: o.tokensSoFar,
       ...(Number.isFinite(o.peakUtilization) ? { peakUtilization: o.peakUtilization } : {}),
