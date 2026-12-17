@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { stripVTControlCharacters as strip } from 'node:util';
+import { AccountManager } from '../src/account-manager.js';
+import { TUI } from '../src/tui.js';
+
+const week = 7 * 86400e3, now = Date.now();
+const cycle = { axis: 'all', startedAt: now - week, endedAt: now, complete: true, tokens: 4e9, finalUtilization: 1 };
+function mirror(weekly, open, accounts = []) {
+  const am = new AccountManager(accounts, 0.9);
+  am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'other', enabled: true,
+    quota: { unified7d: 0.5 }, cycles: { wk: weekly }, open: { wk: open },
+  }] } });
+  return am;
+}
+function page(am, config = {}, width = 180, window = 'wk') {
+  const tui = new TUI({ accountManager: am, config });
+  tui.capacityWindow = window;
+  return tui._renderCapacityPage(width).map(strip);
+}
+function registry(t, subscriptions, pool = 'link') {
+  const dir = mkdtempSync(join(tmpdir(), 'capacity-report-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'terms.json');
+  writeFileSync(file, JSON.stringify([{ vendor: 'codex', account: 'shared', subscriptions }]), { mode: 0o600 });
+  return { ui: { subscriptionRegistries: [{ file, pool }] } };
+}
+const codex = lines => lines.find(line => line.includes('Codex'));
+
+test('provider namesakes never share a capacity history or location', () => {
+  const am = mirror([], { startedAt: now, windowStartedAt: now, est: 6e9 },
+    [{ name: 'shared', type: 'oauth', accountUuid: 'first' }]);
+  am.capacity.accrue('shared', { input: 9e9 }, now - week);
+  am.capacity.closeCycle('shared', 'wk', now, { finalUtilization: 1 });
+  const row = codex(page(am));
+  assert.match(row, /cloud.*6\.0B\s+@50%\s+1st wk/);
+  assert.doesNotMatch(row, /9\.0B|both/);
+  assert.match(page(am).find(l => l.includes('Anthropic')), /9\.0B/);
+});
+
+test('whole-window observation beats an unrepresentative segment median', () => {
+  const am = mirror([{ ...cycle, est: 1e9, samples: [
+    { t: now - week, tokens: 0, util: 0 }, { t: now - 5000, tokens: 3.5e9, util: 0.5 },
+    { t: now - 3000, tokens: 3.7e9, util: 0.7 }, { t: now - 1000, tokens: 3.99e9, util: 0.99 },
+  ] }]);
+  assert.match(codex(page(am)), /4\.0B\s+4\.0B\s+4\.0B\s+1/);
+  assert.equal(am.capacityTank(0, 'wk').avg, 1e9, 'reporting cannot change placement');
+});
+
+test('one long record with one measured reset tail counts once, never across the refill', () => {
+  const samples = [{ t: now - week, tokens: 8e9, util: 0 }, { t: now - 60000, tokens: 11e9, util: 0.75 }];
+  const tail = { ...cycle, startedAt: now - 2 * week, tokens: 11e9, samples, spansRefill: true, finalUtilization: 0.75 };
+  const am = mirror([tail], { startedAt: now - week, tokensSoFar: 11e9, samples, peakUtilization: 0.75 });
+  assert.match(codex(page(am)), /4\.0B\s+@50%\s+4\.0B\s+4\.0B\s+4\.0B\s+1/);
+  for (const bad of [{ spansRefill: false }, { samples: [] }, { axis: 'io' }, { disabledDuring: true },
+    { samples: [{ ...samples[0], t: now - 2 * week }, samples[1]] }, { startedAt: now, partialReason: 'repaired-future-endedAt' }]) {
+    assert.doesNotMatch(codex(page(mirror([{ ...tail, ...bad }]))), /4\.0B|14\.7B/);
+  }
+});
+
+test('private cadence and currency determine cost, including first-week accounts in either view', t => {
+  const am = mirror([], { startedAt: now, windowStartedAt: now, est: 1e9 });
+  for (const [cycle, price, label] of [['monthly', 100, '$100/mo'], ['quarterly', 300, '$300/qtr'], ['annually', 1200, '$1200/yr']]) {
+    const cfg = registry(t, [{ cycle, price, currency: 'USD' }]);
+    for (const view of ['wk', 'ses']) {
+      const row = codex(page(am, cfg, 180, view));
+      assert.ok(row.includes(label), row);
+      assert.match(row, /\$0\.023/);
+    }
+  }
+  const euro = { cycle: 'annual', currency: 'EUR', price: 1200 };
+  assert.match(codex(page(am, registry(t, [euro]))), /€1200\/yr.*€0\.023/);
+  assert.doesNotMatch(codex(page(am, registry(t, [euro], 'another'))), /€|\$/);
+  for (const subs of [[{ ...euro, currency: null }], [euro, { ...euro, currency: 'USD' }],
+    [{ ...euro, auto_renew: false, paid_through: '2000-01-01' }], [{ ...euro, price: null }]]) {
+    assert.doesNotMatch(codex(page(am, registry(t, subs))), /0\.023/);
+  }
+  assert.doesNotMatch(JSON.stringify(am.getStatus()), /1200\/yr|subscriptionRegistries|monthlyPriceUSD/);
+  for (const width of [60, 80, 120, 180]) {
+    const row = codex(page(am, {}, width));
+    assert.ok(row.length <= width, row);
+    assert.match(row, /1\.0B\s+@50%\s+1st wk/);
+  }
+});
+
+test('5h-only row scales live, last, recent and all independently, leaving the sample count alone', () => {
+  const am = new AccountManager([{ type: 'provider', name: 'short', provider: 'zai', profiles: ['all'] }], 0.9);
+  const a = am.accounts[0]; a.quota.weeklyAbsent = true; a.quota.providerSes = 0.5;
+  const session = 5 * 3600e3;
+  for (let i = 1; i <= 4; i++) {
+    const end = now - (4 - i) * session;
+    am.capacity.accrue(a.name, { input: i * 1e6 }, end - session, ['ses']);
+    am.capacity.closeCycle(a.name, 'ses', end, { finalUtilization: 1 });
+  }
+  am.capacity.accrue(a.name, { input: 2.5e6 }, now, ['ses']);
+  am.capacity.openCycle(a.name, 'ses').windowStartedAt = now;
+  am.capacity.noteUtilizationObserved(now, [{ name: a.name, window: 'ses', utilization: 0.5 }]);
+  const row = page(am).find(l => l.includes('short '));
+  assert.match(row, /168M\s+@50%\s+134M\s+101M\s+84M\s+4.*5h only/);
+  const narrow = page(am, {}, 80).find(l => l.includes('short '));
+  assert.ok(narrow.length <= 80 && narrow.includes('5h only'), narrow);
+});
