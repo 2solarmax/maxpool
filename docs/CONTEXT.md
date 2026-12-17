@@ -16,6 +16,16 @@
 
 ---
 
+## 2026-12-17 — one move after a linked Codex 502
+
+The edge can try another eligible account if the serving pool explicitly confirms
+that the pinned Messages attempt failed safely. A ping sent by the edge is not
+answer content. Once the cloud commits its own stream, it cannot grant a move
+by header; keep the existing streamed error. A moved turn uses one pin, not a
+new set of candidates. A search that ran or could have run rules out replay.
+Use `codex_502_http` and `codex_502_translated` to distinguish a gateway status
+from a failure converted by the Responses adapter.
+
 ## 2026-12-16 — GLM five-hour reset checks
 
 A five-hour refusal used to wait for the next sweep. A dated 1308 now triggers a

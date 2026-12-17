@@ -416,3 +416,37 @@ test('a cloud that already committed its own stream leaves the error in-band', T
   assert.equal(h.hits.length, 1);
   await released(h);
 });
+
+for (const failure of ['busy', 'disconnect']) {
+  test(`a ${failure} on the alternate cannot start a queue or a third attempt`, TIMEOUT, async t => {
+    let attempts = 0;
+    const h = await pools(t, { accounts: [...ROWS, 'codex c'], script: ['502', 'ok'], gate(req, res) {
+      if (++attempts !== 2) return false;
+      if (failure === 'disconnect') req.socket.destroy();
+      else {
+        req.resume();
+        res.writeHead(503, { 'x-maxpool-pin-refusal': 'busy', 'retry-after': '1' });
+        res.end('{}');
+      }
+      return true;
+    } });
+    const out = await turn(h.port);
+    assert.equal(out.status, failure === 'busy' ? 503 : 502);
+    assert.equal(h.seen.length, 2);
+    assert.equal(h.hits.length, 1);
+    await released(h);
+  });
+}
+
+for (const options of [{ maxAttemptsPerRequest: 1 }, { maxRetryBufferBytes: 100_000 }]) {
+  test(`negotiated cloud honors the edge limit: ${Object.keys(options)[0]}`, TIMEOUT, async t => {
+    const h = await pools(t, { script: ['ok', '502', 'ok'], macRetry: options });
+    await warmUp(h);
+    const out = await turn(h.port, { body: bigBody(265_000, true), session: 'new-session' });
+    assert.equal(h.offers[1].length, 2);
+    assert.equal(out.status, 502);
+    assert.equal(out.headers.get(REPLAY_HEADER), null);
+    assert.equal(h.hits.length, 2);
+    await released(h);
+  });
+}

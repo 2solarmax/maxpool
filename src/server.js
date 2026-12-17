@@ -1347,7 +1347,7 @@ function formatHeaders(headers) {
 }
 
 async function redeemCodexForRequest(req, res, requestInfo, hooks) {
-  if (!hooks.redeemCodexForRequest || !requestInfo.codexCompatible || requestInfo.pinAccount
+  if (!hooks.redeemCodexForRequest || !requestInfo.codexCompatible || requestInfo.pinAccount || requestInfo.codexReplayUsed
     || requestInfo._codexResetConsidered || req.aborted || res.destroyed || clientHasRealBytes(res, requestInfo)) return false;
   if (requestInfo.deadlineAt != null && requestInfo.deadlineAt - Date.now() < 10_000) return false;
   requestInfo._codexResetConsidered = true;
@@ -1363,7 +1363,13 @@ async function forwardRequest(
   retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
 ) {
   const configuredAttempts = Number(retryConfig.maxAttemptsPerRequest) || accountManager.accounts.length;
-  const maxAttempts = Math.max(1, configuredAttempts);
+  // A Codex 502 move consumes the last replay across both pools. No queue reset,
+  // retry-same or follow-on account selection may extend it.
+  if (requestInfo.codexReplayUsed) {
+    canRetryBufferedBody = false;
+    canQueueBufferedBody = false;
+  }
+  const maxAttempts = requestInfo.codexReplayUsed ? 1 : Math.max(1, configuredAttempts);
   // Which attempt of this request this step is. A step is judged on what ITS OWN
   // attempt delivered to the client, never on an earlier one's.
   const attempt = requestInfo._attemptSeq = (requestInfo._attemptSeq ?? 0) + 1;
@@ -1679,7 +1685,8 @@ async function forwardRequest(
       // locally went live remotely). The remote pool owns its own accounts.
       if (/^x-maxpool-(zai|kimi)-/.test(lk)) continue;
       if (lk === 'x-maxpool-pin-account') continue;   // M4: only this pool sets a pin
-      if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER) continue;   // same: only this pool sets them
+      if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER
+        || lk === 'x-teamclaude-pin-eligible' || lk === 'x-teamclaude-pin-warm') continue; // only this pool offers rows
       if (lk === 'x-maxpool-deadline-ms') continue;   // B4: ONE number — this hop computes its own below
       if (lk === CODEX_REPLAY_HEADER || lk === 'x-teamclaude-codex-replay') continue;   // hop-specific: only this pool sets it, below
       linkHeaders[k] = v;
@@ -1695,7 +1702,8 @@ async function forwardRequest(
     // the pick is the conversation's warm holder. The cloud picks per person and names the
     // account it served. The plain pin stays in the request, so a cloud rolled back to an
     // older version serves it exactly as before.
-    if (account.remote && linkPerPersonCapable.get(linkBase)) {
+    // A replay is a single pin. Offering a set would let the cloud try a third account.
+    if (account.remote && !requestInfo.codexReplayUsed && linkPerPersonCapable.get(linkBase)) {
       const names = accountManager.linkEligibleNames?.(account, requestInfo, excludedIndexes);
       if (names && names.length) {
         linkHeaders[PIN_ELIGIBLE_HEADER] = encodeEligibleNames(names);
@@ -1704,7 +1712,9 @@ async function forwardRequest(
     }
     const linkedCodex = account.remote && account.provider === 'codex' && account.codexAuth === 'native'
       && requestInfo.codexCompatible;
-    if (linkedCodex && canRetryBufferedBody && !requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = '1';
+    // Opt in even for an oversized body: the cloud must not independently
+    // retry it by negotiating another row. The edge still enforces its own buffer.
+    if (linkedCodex && !requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = '1';
     const linkUrl = `${linkBase}${req.url}`;
     ctx.account = account.name;
     // The client-gone listener from the pre-response window would release the
@@ -1958,7 +1968,7 @@ async function forwardRequest(
       }
       // Decide before either error relay. Keep edge pings running through the next hop.
       // A linked 502 is not a tunnel failure. Only exclude the mirror that actually failed.
-      if (upRes.status === 502 && linkHeaders[CODEX_REPLAY_HEADER] === '1'
+      if (upRes.status === 502 && canRetryBufferedBody && linkHeaders[CODEX_REPLAY_HEADER] === '1'
         && upRes.headers.get(CODEX_REPLAY_HEADER) === '1'
         && upRes.headers.get(LINK_PER_PERSON_HEADER) === `v1; hop=${hop}`
         && !upRes.headers.has('x-maxpool-pin-refusal')
@@ -2416,7 +2426,11 @@ async function forwardRequest(
       });
     } finally {
       clearTimeout(ttfbTimer);
-      if (openAIRequest?.boundedSearch && requestInfo.codexSearchBudget?.used > 0) {
+      // A hosted search can have executed before a wire or translated 502. Block
+      // replay before the cloud's own retry, not only when granting the edge a move.
+      const uncertainSearch = nativeCodex && upstreamRes?.status === 502
+        && openAIRequest?.webSearch && !openAIRequest.boundedSearch;
+      if (uncertainSearch || (openAIRequest?.boundedSearch && requestInfo.codexSearchBudget?.used > 0)) {
         // The search may have already run even though its answer is not visible.
         // Another pool has no copy of this request's remaining search budget.
         canRetryBufferedBody = false;
@@ -2876,9 +2890,16 @@ async function forwardRequest(
         logSections.push(`=== RESPONSE ${upstreamRes.status} — "${account.name}" cooling down, failing over ===\n${formatHeaders(upstreamRes.headers)}`);
       }
 
-      if (canRetryBufferedBody && retryCount + 1 < maxAttempts && !clientHasRealBytes(res, requestInfo)
+      // One owner for a negotiated retry: the edge knows the original request's
+      // budget and all eligible routes. Direct and legacy requests keep local failover.
+      // If this pool already committed HTTP 200, preserve its own pre-answer
+      // recovery: no 502 header can reach the edge in that case.
+      const linked502 = nativeCodex && upstreamRes.status === 502 && requestInfo.codexReplayOptIn;
+      const edgeDecides = linked502 && !res.headersSent;
+      if (!edgeDecides && canRetryBufferedBody && retryCount + 1 < maxAttempts && !clientHasRealBytes(res, requestInfo)
         && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
         requestInfo._moveCause = 'link';
+        if (linked502) requestInfo.codexReplayUsed = true;
         logFailedAttempt(account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status, cooling down', 'moved');
         return forwardRequest(
           req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
@@ -2895,12 +2916,9 @@ async function forwardRequest(
       if (queued) return;
 
       if (nativeCodex && upstreamRes.status === 502) {
-        // Bounded searches are executed here, not by the model. A declaration alone
-        // is safe; after a lookup the other worker cannot reconstruct its budget.
-        const hosted = (openAIRequest.webSearch && !openAIRequest.boundedSearch) || requestInfo.codexSearchBudget?.used > 0;
-        const allow = requestInfo.codexReplayOptIn && attempt === 1 && !repairCount && canRetryBufferedBody
-          && !res.headersSent && !res.writableEnded && !clientAlreadyGone(requestInfo)
-          && !isThreadedIntent(threadIntent) && !hosted;
+        const allow = edgeDecides && attempt === 1 && !repairCount && canRetryBufferedBody
+          && !res.writableEnded && !clientAlreadyGone(requestInfo)
+          && !isThreadedIntent(threadIntent);
         if (allow) res.setHeader(CODEX_REPLAY_HEADER, '1');
         const origin = codexWireStatus === 502 ? 'http' : 'translated';
         console.log(`[Maxpool] codex_502_${origin} replay=${allow ? 'allowed' : 'blocked'}`);
@@ -3844,7 +3862,7 @@ function nextStickyBusyWaitMs(attempt, retryAfterMs, spentMs, budgetMs, rand = M
  *  Claude conversation (its cache is on this row), a big prompt, nothing sent yet, and
  *  inside the client's patience (the attempt cap and the live budget: nextStickyBusyWaitMs). */
 function stickyBusyWaitEligible(account, requestInfo, res, queueConfig, accountManager, waitMs) {
-  if (requestInfo.isCountTokens || clientHasRealBytes(res, requestInfo)) return false;
+  if (requestInfo.codexReplayUsed || requestInfo.isCountTokens || clientHasRealBytes(res, requestInfo)) return false;
   if ((requestInfo.bodyBytes || 0) < STICKY_BUSY_MIN_BYTES) return false;
   // Non-streaming waits only with a real deadline that still leaves time to move after.
   if (!requestInfo.stream && (requestInfo.deadlineAt == null
@@ -3947,6 +3965,7 @@ function isProviderAuthStatus(status) {
  *  B10 — never re-send for a client that left; B6 — a non-streaming request with under the minimum
  *  time left is not re-sent (a fresh hop cannot finish). */
 function resendAllowed(requestInfo = {}) {
+  if (requestInfo.codexReplayUsed) return false;
   if (clientAlreadyGone(requestInfo)) {
     if (!requestInfo._clientGoneLogged) {
       requestInfo._clientGoneLogged = true;
