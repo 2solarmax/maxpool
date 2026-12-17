@@ -58,17 +58,23 @@ function reply(res, mode) {
 // script[n] names what the nth upstream hit does ('ok' once the script runs out); a script
 // entry may be {after: ms, mode} to answer late. Any account can take any hit: the failing
 // row is whichever the pool actually used first.
-async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueue = {}, gate } = {}) {
+async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueue = {}, cloudQueue = {}, gate } = {}) {
   const hits = [];
   const upstreamHeaders = [];
-  const bodies = [];
+  const searches = [];
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    if (req.url === '/alpha/search') {
+      searches.push(JSON.parse(Buffer.concat(chunks).toString()).commands);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ output: 'fixture search result', results: [] }));
+      return;
+    }
     const n = hits.length;
     hits.push(String(req.headers.authorization).slice('Bearer fixture-'.length).replaceAll('-', ' '));
     upstreamHeaders.push(req.headers);
-    bodies.push(Buffer.concat(chunks).toString('utf8'));
+    // Count only Responses requests; standalone searches are recorded separately.
     const step = script[n] ?? 'ok';
     const { after = 0, mode = step } = typeof step === 'object' ? step : {};
     if (after) {
@@ -88,13 +94,14 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
   const options = { routingMode: 'sticky', providers: {} };
   const cloud = new AccountManager(rows, 0.9, options);
   const cloudServer = createProxyServer(cloud, {
-    upstream: upstreamUrl, accounts: rows, queue: { enabled: false }, routing: { perPerson: { enabled: true } },
+    upstream: upstreamUrl, accounts: rows, queue: { enabled: false, ...cloudQueue }, routing: { perPerson: { enabled: true } },
     proxy: { clients: [{ name: 'edge', key: 'mp-edge' }] }, ...(cloudRetry ? { retry: cloudRetry } : {}),
   });
   // Record what the cloud receives; `gate` may refuse a request before the pool sees it.
   const seen = [];
   const wire = [];
   const optIns = [];
+  const offers = [];
   const handler = cloudServer.listeners('request')[0];
   cloudServer.removeAllListeners('request');
   cloudServer.on('request', (req, res) => {
@@ -102,6 +109,7 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
       seen.push(req.headers['x-maxpool-pin-account']);
       wire.push(req.headers['content-encoding'] || null);
       optIns.push(req.headers[REPLAY_HEADER] ?? null);
+      offers.push(req.headers['x-maxpool-pin-eligible']?.split(',').map(decodeURIComponent) ?? []);
       if (gate?.(req, res)) return;
     }
     handler(req, res);
@@ -120,7 +128,7 @@ async function pools(t, { script, accounts = ROWS, cloudRetry, macRetry, macQueu
     ...(macRetry ? { retry: macRetry } : {}) });
   const port = await listen(macServer);
   t.after(() => close(macServer));
-  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, bodies, seen, wire, optIns };
+  return { cloud, cloudPort, mac, port, hits, upstreamHeaders, searches, seen, wire, optIns, offers };
 }
 
 async function turn(port, { session = 'sess-codex', body = BODY, signal } = {}) {
@@ -176,11 +184,13 @@ for (const label of Object.keys(FAILURES)) {
         const out = await turn(h.port);
         if (warm) {
           assert.equal(h.hits[1], h.hits[0], 'the second turn is pinned to the account that served the first');
-          assert.equal(h.seen.at(-1), h.hits[0], 'the Mac negotiated that warm pin with the cloud');
+          assert.deepEqual(h.seen, h.hits, 'warm-up, failed warm pin, then the new pin');
           answeredOnce({ ...h, hits: h.hits.slice(1) }, out);
           assert.equal(h.hits.length, 3);
         } else answeredOnce(h, out);
       });
+      const origin = label === '502' ? 'http' : 'translated';
+      assert.ok(lines.includes(`[Maxpool] codex_502_${origin} replay=allowed`));
       assert.equal(moves(lines), 1, `exactly one move:\n${lines.filter(l => /attempt failed|codex_502/.test(l)).join('\n')}`);
       if (warm) assert.equal(moves(lines, 'remote-502'), 1, 'the Mac moved the warm pin the cloud could not');
       await released(h);
@@ -248,12 +258,13 @@ test('without the internal opt-in the cloud keeps its own behavior for a direct 
   const h = await pools(t, { script: ['502', 'ok'] });
   const out = await fetch(`http://127.0.0.1:${h.cloudPort}/v1/messages`, { method: 'POST', signal: AbortSignal.timeout(10_000), body: BODY,
     headers: { 'content-type': 'application/json', 'x-api-key': 'mp-edge', ...ALL } });
-  await out.text();
+  assert.equal(out.status, 200);
+  assert.equal(count(await out.text(), ANSWER), 1);
   assert.equal(out.headers.get(REPLAY_HEADER), null, 'the opt-in header is never exposed');
   assert.ok(h.upstreamHeaders.every(headers => !(REPLAY_HEADER in headers)));
   assert.equal(h.optIns[0], null, 'this client sent no opt-in');
-  assert.equal(h.hits.length, 1, 'no opt-in, no cloud replay');
-  assert.ok(out.status >= 400, 'the direct client sees the failure');
+  assert.equal(new Set(h.hits).size, 2, 'ordinary direct failover is unchanged');
+  await released(h);
 });
 
 test('a turn with an OpenAI-hosted web search is not resent after a Codex failure', TIMEOUT, async t => {
@@ -284,6 +295,8 @@ test('a second Codex failure after the move is shown once and never tried on a t
   assert.equal(h.hits.length - before, 2, 'one move only');
   assert.equal(moves(lines, 'remote-502'), 1);
   assert.equal(h.optIns.at(-1), null, 'the moved attempt carries no second opt-in');
+  assert.deepEqual(h.offers.at(-1), [], 'the alternate is a single pin');
+  assert.notEqual(h.hits[1], h.hits[2]);
   await released(h);
 });
 
@@ -324,7 +337,7 @@ test('a gzip upload refused during a rollback is resent plain, and the Codex fai
   assert.equal((await turn(h.port)).status, 200, 'the first turn is plain and teaches the Mac the pool reads gzip');
   rolledBack = true;
   const out = await turn(h.port);
-  assert.deepEqual(h.wire, [null, 'gzip', null, null], 'one refused gzip upload, the same turn plain, then the moved turn plain');
+  assert.deepEqual(h.wire, [null, 'gzip', null, 'gzip', null], 'plain reply re-advertises gzip; both compressed attempts are refused before execution');
   assert.equal(out.status, 200, `the turn still answers:\n${out.text.slice(0, 300)}`);
   assert.equal(count(out.text, ANSWER), 1, 'one answer');
   assert.doesNotMatch(out.text, /bad body|event: error|original-fixture-failure/);
@@ -332,5 +345,74 @@ test('a gzip upload refused during a rollback is resent plain, and the Codex fai
   assert.equal(h.hits[1], h.hits[0], 'the resent turn is still pinned to the warm account');
   assert.notEqual(h.hits[1], h.hits[2], 'the failed row and the success row differ');
   assert.equal(mirror(h.mac, h.hits[1])?.cooldownUntil || 0, 0, 'the refusal does not cool the Mac mirror');
+  await released(h);
+});
+
+
+test('an old edge with a plain pin gets the original error and no permission', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['502', 'ok'] });
+  const out = await fetch(`http://127.0.0.1:${h.cloudPort}/v1/messages`, { method: 'POST', body: BODY,
+    headers: { ...ALL, 'x-api-key': 'mp-edge', 'x-maxpool-hops': '1', 'x-maxpool-pin-account': ROWS[0] } });
+  assert.equal(out.status, 502);
+  assert.match(await out.text(), /Upstream returned 502/);
+  assert.equal(out.headers.get(REPLAY_HEADER), null);
+  assert.deepEqual(h.hits, [ROWS[0]]);
+  await released(h);
+});
+
+for (const oversized of [false, true]) {
+  test(`an ambiguous gzip 502 is not resent plain (oversized: ${oversized})`, TIMEOUT, async t => {
+    const h = await pools(t, { script: ['ok'], macRetry: oversized ? { maxRetryBufferBytes: 100_000 } : {},
+      gate(req, res) {
+        if (!req.headers['content-encoding']) return false;
+        req.resume();
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end('{"error":{"message":"ambiguous"}}');
+        return true;
+      } });
+    await warmUp(h);
+    const out = await turn(h.port);
+    assert.equal(out.status, 502);
+    assert.match(out.text, /ambiguous/);
+    assert.deepEqual(h.wire, [null, 'gzip']);
+    assert.equal(h.hits.length, 1);
+    await released(h);
+  });
+}
+
+test('a cold negotiated turn cannot repeat an unbounded hosted search inside the cloud', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['ok', '502', 'ok'] });
+  await warmUp(h);
+  const body = JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 64,
+    tools: [{ type: 'web_search_20250305', name: 'web_search' }], messages: [{ role: 'user', content: 'new conversation' }] });
+  const out = await turn(h.port, { body, session: 'fresh-search' });
+  assert.equal(h.offers[1].length, 2, 'the cloud really had an alternative');
+  assert.equal(out.status, 502);
+  assert.match(out.text, /Upstream returned 502/);
+  assert.equal(h.hits.length, 2, 'warm-up and one failed search turn');
+  await released(h);
+});
+
+test('bounded search performed before the model failed is not repeated', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['502', 'ok'] });
+  const body = JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 64,
+    system: 'You run a web search for another Claude model. Search once, then reply.',
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
+    messages: [{ role: 'user', content: 'Perform a web search for the query: example' }] });
+  const out = await turn(h.port, { body });
+  assert.equal(out.status, 502);
+  assert.match(out.text, /Upstream returned 502/);
+  assert.equal(h.hits.length, 1);
+  assert.equal(h.searches.length, 1);
+  await released(h);
+});
+
+test('a cloud that already committed its own stream leaves the error in-band', TIMEOUT, async t => {
+  const h = await pools(t, { script: [{ after: 500, mode: '502' }, 'ok'], cloudQueue: { streamForwardGraceMs: 20 } });
+  const out = await turn(h.port);
+  assert.equal(out.status, 200);
+  assert.match(out.text, /event: ping[\s\S]*event: error[\s\S]*Upstream returned 502/);
+  assert.equal(out.headers.get(REPLAY_HEADER), null);
+  assert.equal(h.hits.length, 1);
   await released(h);
 });
