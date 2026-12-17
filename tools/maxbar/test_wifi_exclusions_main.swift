@@ -185,12 +185,12 @@ do {
     check(discoveryBlock(servicesEnabled: true, authorized: true) == nil, "both grants allow scanning")
     let anonymous: [String?] = [nil, "", nil, nil, nil, nil]
     let blocked = WiFiDiscovery(names: anonymous)
-    check(blocked.namesUnavailable, "all unnamed is not a negative result")
+    check(blocked.namesUnavailable(matches: []), "all unnamed is not a negative result")
     check(blocked.seen.isEmpty, "anonymous access points are never candidates")
-    check(!WiFiDiscovery(names: []).namesUnavailable, "empty radio scan is distinct from hidden names")
-    check(!WiFiDiscovery(names: nil).namesUnavailable, "failed scan is not evidence that names were withheld")
+    check(!WiFiDiscovery(names: []).namesUnavailable(matches: []), "empty radio scan is distinct from hidden names")
+    check(!WiFiDiscovery(names: nil).namesUnavailable(matches: []), "failed scan is not evidence that names were withheld")
     var mixed = WiFiDiscovery(names: [nil, home, "", home, "Unknown"])
-    check(!mixed.namesUnavailable && mixed.seen == [home, "Unknown"], "keep named hits in a partial scan")
+    check(!mixed.namesUnavailable(matches: [home]) && mixed.seen == [home, "Unknown"], "keep named hits in a partial scan")
     check(!mixed.recordDirected(nil, requested: car), "anonymous directed hit cannot prove a saved name")
     check(!mixed.recordDirected("", requested: car), "reject empty directed names")
     check(!mixed.recordDirected(home, requested: car), "ignore unrelated directed hit")
@@ -198,9 +198,15 @@ do {
     check(mixed.recordDirected(car, requested: car), "accept exact directed match")
     check(rememberedMatches(saved: [car, home], seen: mixed.seen) == [car, home], "keep full and directed results")
     var directedOnly = WiFiDiscovery(names: [])
-    check(!directedOnly.recordDirected(nil, requested: home) && directedOnly.namesUnavailable, "anonymous directed-only result is not an empty scan")
+    check(!directedOnly.recordDirected(nil, requested: home) && directedOnly.namesUnavailable(matches: []), "anonymous directed-only result is not an empty scan")
+    var unrelated = WiFiDiscovery(names: ["Other"])
+    check(!unrelated.namesUnavailable(matches: []), "a named nonmatch is a valid negative result")
+    check(!unrelated.recordDirected(nil, requested: home) && unrelated.namesUnavailable(matches: []),
+          "unrelated named hits cannot hide an unresolved saved lookup")
+    check(unrelated.recordDirected(car, requested: car) && !unrelated.namesUnavailable(matches: [car]),
+          "an unresolved lookup never blocks a confirmed match")
     var hidden = blocked
-    check(hidden.recordDirected(home, requested: home) && !hidden.namesUnavailable, "a named directed result resolves an anonymous full scan")
+    check(hidden.recordDirected(home, requested: home) && !hidden.namesUnavailable(matches: [home]), "a named directed result resolves an anonymous full scan")
 }
 // Reading the Wi-Fi link and the internet route apart (real ipconfig/route shapes).
 do {

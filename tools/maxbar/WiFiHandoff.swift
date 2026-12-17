@@ -93,7 +93,9 @@ struct WiFiDiscovery {
     private(set) var seen: Set<String>
     let unnamed: Int
     private var unnamedDirected = false
-    var namesUnavailable: Bool { (unnamed > 0 || unnamedDirected) && seen.isEmpty }
+    func namesUnavailable(matches: [String]) -> Bool {
+        matches.isEmpty && (unnamed > 0 || unnamedDirected)
+    }
 
     init(names: [String?]?) {
         let named = (names ?? []).compactMap { $0 }.filter { !$0.isEmpty }

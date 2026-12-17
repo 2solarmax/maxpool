@@ -236,7 +236,8 @@ func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
         return .unavailable("Wi-Fi is unavailable")
     }
     guard let saved = preferredWiFiNetworks() else {
-        return .unavailable("Couldn’t read saved Wi-Fi networks")
+        return WiFiSurvey(inRange: [], current: onPhone ? nil : iface.ssid(), detail: "scan not attempted",
+                          problem: "Couldn’t read saved Wi-Fi networks")
     }
     let scan = try? iface.scanForNetworks(withName: nil)
     var discovery = WiFiDiscovery(names: scan?.map { $0.ssid })
@@ -270,7 +271,7 @@ func surveyKnownWiFi(onPhone: Bool, authorized: Bool) -> WiFiSurvey {
     let detail = "heard \(scan?.count ?? 0) network(s)\(scan == nil ? " (scan failed)" : ""), \(discovery.unnamed) unnamed; " +
         "looked up \(looked) of \(saved.count) saved by name, \(errors) errors\(cutShort ? " (cut at \(Int(kSurveyBudgetSeconds))s)" : "")"
     var problem: String?
-    if discovery.namesUnavailable { problem = "Wi-Fi networks detected, but their names are unavailable" }
+    if discovery.namesUnavailable(matches: inRange) { problem = "Some Wi-Fi names are unavailable. No saved match confirmed" }
     else if inRange.isEmpty && (scan == nil || cutShort || errors > 0) { problem = "Wi-Fi search incomplete. Try again" }
     return WiFiSurvey(inRange: inRange, current: current, detail: detail, problem: problem)
 }
@@ -1051,15 +1052,15 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             outage = OutageGate()
             return false
         }
+        // A failed search for alternatives doesn't clear the current network's outage.
+        if benchCurrent, let current = survey.current, !current.isEmpty, wifiCooldown[current] == nil {
+            bench(current, now: Date())
+            benchedCurrent = current
+        }
         discoveryProblem = survey.problem
         if let problem = survey.problem {
             log("Wi-Fi search (\(reason)) unavailable: \(problem); \(survey.detail)")
             return false
-        }
-        // The Wi-Fi we're on just failed: bench it once so it isn't picked again.
-        if benchCurrent, let current = survey.current, wifiCooldown[current] == nil {
-            bench(current, now: Date())
-            benchedCurrent = current
         }
         let stored = WiFiExclusionStore().read()
         if stored.dropped > 0 { log("Wi-Fi exclusion list: \(stored.dropped) unreadable entr(ies) ignored") }
