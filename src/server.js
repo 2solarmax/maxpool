@@ -1,5 +1,6 @@
 import { LinkedMessageEnvelope, finishInference, capacityDenial, noteMessageBody, noteMessageEvent, noteRoutingUsage } from './routing-service-analytics.js';
 import { createCodexClientRoute, isCodexClientPath } from './codex-client-route.js';
+import { PEER_BASE, codexPeerCaller } from './codex-link.js';
 import { fetchBoundedOpenAIResponse, fromOpenAIResponse, OPENAI_RESPONSES_URL, toOpenAIRequest, UnsupportedOpenAIRequest, webSearchesInTurn } from './openai-responses.js';
 import { nativeCodexHeaders, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexModelFor, validCodexCatalog } from './codex-model-routing.js';
@@ -186,6 +187,7 @@ const MAX_HOPS_SRV = 2;
 // Only the serving pool knows whether the failed request could have run a hosted tool.
 // A linked edge must opt in; older workers give no permission to replay.
 const CODEX_REPLAY_HEADER = 'x-maxpool-codex-replay';
+const CODEX_REPLAY_PATH = `${PEER_BASE}/replay/v1/messages`;
 
 const DEFAULT_RETRY = {
   maxAttemptsPerRequest: 0,
@@ -592,7 +594,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       if (draining) {
         try { res.setHeader('Connection', 'close'); } catch { /* headers may be sent */ }
       }
-      if (isCodexClientPath(req.url)) {
+      const privateReplay = req.url === CODEX_REPLAY_PATH || req.url.startsWith(`${CODEX_REPLAY_PATH}?`);
+      if (!privateReplay && isCodexClientPath(req.url)) {
         await serveNativeCodex(req, res, ++requestCounter);
         return;
       }
@@ -631,6 +634,21 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           error: { type: 'authentication_error', message: strictClients ? 'Invalid or missing pool key' : 'Invalid proxy API key' },
         }));
       };
+
+      if (privateReplay) {
+        const peer = codexPeerCaller(req, config.proxy);
+        if (!peer || !caller.ok || caller.name !== peer || peer === 'legacy-key') {
+          rejectUnauthorized();
+          return;
+        }
+        if (req.method !== 'POST' || !headerValue(req.headers, 'x-maxpool-pin-account')
+          || req.headers[CODEX_REPLAY_HEADER] !== 'spent') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'A pinned Messages replay is required.' } }));
+          return;
+        }
+        req.url = `/v1/messages${req.url.slice(CODEX_REPLAY_PATH.length)}`;
+      }
 
       // Account screen: a static page with NO data in it — it asks the viewer for
       // their pool key and reads /maxpool/status with it (which stays key-gated
@@ -1131,6 +1149,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // once instead (council review 2026-10-31: no warning fired anywhere).
         console.error('[Maxpool] x-maxpool-pin-account dropped: the link authenticated with the remote\'s legacy apiKey — mint a named client key (proxy.clients) so pins and per-person attribution work');
       }
+        if (privateReplay && (!requestInfo.codexCompatible || !requestInfo.codexReplayUsed)) {
+          ctx.status = 400;
+          sendErrorResponse(res, requestInfo, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'A pinned Messages replay is required.' } });
+          return;
+        }
         requestInfo.sessionKey = headerValue(req.headers, 'x-maxpool-session');
         requestInfo.caller = req._caller || null;
         // Affinity key = terminal + conversation. Works without the session header
@@ -1201,8 +1224,13 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (sink?.replyId && sink.account) {
           threadOwners.noteThreadId(sink.replyId, sink.account);
         }
-        finishInference(requestInfo._service, ctx.status,
-          requestInfo._clientCancelled || ctx.status === 499 || (res.destroyed && !res.writableFinished));
+        const cancelled = requestInfo._clientCancelled || ctx.status === 499 || (res.destroyed && !res.writableFinished);
+        if (ctx.codexReplayMoved) {
+          const completed = requestInfo._service?.terminal === 'completed' && !requestInfo._service.denied
+            && ctx.status >= 200 && ctx.status < 300 && res.writableFinished && !cancelled;
+          console.log(`[Maxpool] codex_502_recovery ${completed ? 'completed' : 'not_completed'}`);
+        }
+        finishInference(requestInfo._service, ctx.status, cancelled);
         accountManager.noteClientOutcome?.(requestInfo, ctx.status);
         hooks.onRequestEnd?.(reqId, {
           method: req.method, path: req.url,
@@ -1721,7 +1749,11 @@ async function forwardRequest(
     // the spent budget even if the eligible alternate belongs to another family.
     if (requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = 'spent';
     else if (linkedCodex) linkHeaders[CODEX_REPLAY_HEADER] = '1';
-    const linkUrl = `${linkBase}${req.url}`;
+    // A worker that does not honor spent must refuse the private operation, not
+    // dispatch the body on its ordinary Messages route.
+    const linkedReplay = requestInfo.codexReplayUsed && req.method === 'POST';
+    const linkPath = linkedReplay ? `${CODEX_REPLAY_PATH}${req.url.slice('/v1/messages'.length)}` : req.url;
+    const linkUrl = `${linkBase}${linkPath}`;
     ctx.account = account.name;
     // The client-gone listener from the pre-response window would release the
     // lease a SECOND time when the stream closes normally — remove just the
@@ -1798,7 +1830,8 @@ async function forwardRequest(
         const hasBody = !['GET', 'HEAD'].includes(req.method);
         const upload = hasBody ? await linkUploadBody(body, linkBase, requestInfo) : { body: undefined, gzip: false };
         const sendHeaders = upload.gzip ? { ...linkHeaders, 'content-encoding': 'gzip' } : linkHeaders;
-        upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal });
+        const redirect = linkedReplay ? 'error' : 'follow';
+        upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal, redirect });
         noteLinkPerPersonCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER], upRes.status);
         const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
         // Rollback window: a compressed upload refused by a pool that no longer says it reads
@@ -1809,7 +1842,7 @@ async function forwardRequest(
           && (linkedCodex || requestInfo.codexReplayUsed ? [400, 415].includes(upRes.status) : upRes.status >= 400)) {
           try { await upRes.arrayBuffer(); } catch { /* the refusal body is not needed */ }
           logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
-          upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
+          upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal, redirect });
           noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
           noteLinkPerPersonCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER], upRes.status);
         }
@@ -1829,6 +1862,16 @@ async function forwardRequest(
       if (upRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       linkStatus = upRes.status;
       ctx.status = upRes.status;
+      if (linkedReplay && upRes.status === 404 && !upRes.headers.has(LINK_GZIP_HEADER)
+        && !upRes.headers.has(LINK_PER_PERSON_HEADER) && !upRes.headers.has(CODEX_REPLAY_HEADER)
+        && !upRes.headers.has(SERVED_ACCOUNT_HEADER)) {
+        upRes.body?.cancel().catch(() => {});
+        finishLink({ neutral: true, status: 502, error: 'remote_replay_unsupported' });
+        ctx.status = 502;
+        logFailedAttempt(account.name, 'remote-404', 'linked pool did not accept the private replay operation', 'surfaced');
+        sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
+        return;
+      }
       // The linked pool refused the request's SHAPE (not Claude Code). The cloud
       // subscription accounts are healthy — exclude them (this mirror + every local
       // oauth row) and fail over to routes that CAN serve the shape (apikey/provider);
@@ -1991,6 +2034,7 @@ async function forwardRequest(
           finishLink({ success: false, status: 502, error: 'remote_codex_502', scope: 'request' });
           detachLinkClose();
           requestInfo.codexReplayUsed = true;
+          ctx.codexReplayMoved = true;
           requestInfo._moveCause = 'link';
           logFailedAttempt(account.name, 'remote-502', 'Codex failed before output', 'moved');
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,

@@ -480,6 +480,23 @@ test('a timeout on the alternate cannot cause a second send to that account', TI
   await released(h);
 });
 
+test('a private replay needs an authenticated one-hop pin and a spent Messages request', TIMEOUT, async t => {
+  const h = await pools(t, { script: ['ok'] });
+  const headers = { ...ALL, 'x-api-key': 'mp-edge', 'x-maxpool-hops': '1', 'x-maxpool-pin-account': ROWS[0], [REPLAY_HEADER]: 'spent' };
+  for (const [extra, status, body = BODY] of [
+    [{ 'x-api-key': 'not-the-link' }, 401], [{ 'x-maxpool-hops': '0' }, 401], [{ 'x-maxpool-hops': '2' }, 508],
+    [{ 'x-maxpool-pin-account': '' }, 400], [{ [REPLAY_HEADER]: '1' }, 400], [{}, 400, '{}'],
+  ]) {
+    const r = await fetch(`http://127.0.0.1:${h.cloudPort}${REPLAY_PATH}?beta=true`, {
+      method: 'POST', headers: { ...headers, ...extra }, body,
+    });
+    await r.text();
+    assert.equal(r.status, status);
+  }
+  assert.equal(h.hits.length, 0);
+  await released(h);
+});
+
 for (const legacy of [true, false]) {
   test(`a Codex replay across links ${legacy ? 'never executes on a legacy worker' : 'answers once on an upgraded worker'}`, TIMEOUT, async t => {
     const queue = { streamForwardGraceMs: 20_000 };
@@ -529,9 +546,12 @@ for (const legacy of [true, false]) {
     assert.deepEqual(peer.seen, [alternate]);
     assert.deepEqual(peer.optIns, ['spent']);
     assert.deepEqual(peer.offers, [[]], 'the replay remains a single pin');
+    assert.deepEqual(lines.filter(line => line.includes('codex_502_recovery ')),
+      [`[Maxpool] codex_502_recovery ${legacy ? 'not_completed' : 'completed'}`]);
     if (legacy) {
-      if (out.status >= 400) assert.ok(JSON.parse(out.text).error, 'the client sees one JSON error response');
-      else assert.equal(count(out.text, 'event: error\n'), 1, 'the client sees one SSE error');
+      assert.equal(out.status, 502);
+      assert.match(out.text, /Upstream returned 502/);
+      assert.equal(JSON.parse(out.text).error.type, 'overloaded_error');
       assert.doesNotMatch(out.text, /event: message_start|event: message_stop|codex-fixture-answer/);
     } else {
       answeredOnce({ ...h, hits: [...h.hits.slice(before), ...peer.hits],
