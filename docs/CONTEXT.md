@@ -26,9 +26,9 @@ is separate from placement; no ledger migration or commercial data on the link.
 Only identity-matched local rows contribute history. A linked live window needs
 the exported disabled and refill flags; older pools show only their %. Weekly
 plans no longer price from 5h × 5.5. Provider amounts need currency and period.
-New local windows carry their owner; windows from before this change have none and
-still follow the name. Current stays blank on a linked row while this laptop also
-uses that account. A default Claude price is marked est.
+Local windows record each identity that adds tokens; a window open at upgrade takes
+the first identity seen. Older closed windows have none and still follow the name.
+Current stays blank while the laptop and a linked pool both use that account. A default Claude price is marked est.
 
 ## 2026-12-16 — distinguish a known end date from missing billing data
 

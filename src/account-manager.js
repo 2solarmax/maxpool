@@ -6940,8 +6940,7 @@ export class AccountManager {
     // Unstamped windows predate owner stamps and remain a documented reporting limit.
     let local = [];
     for (const x of group.filter(y => !report || !y.remote)) {
-      const owners = report && new Set(this._localCacheKeys(x));
-      const own = c => !report || (!c.ownerChanged && (!c.owner || owners.has(c.owner)));
+      const own = c => !report || this.capacityOwnedBy(x, c);
       local = mergeCycles(local, this.capacity.closedCycles(x.remote?.remoteName || x.name, window).filter(own));
     }
     let remote = [];
@@ -6949,6 +6948,12 @@ export class AccountManager {
       if (x.remote && Array.isArray(x.remoteCycles?.[window])) remote = mergeCycles(remote, x.remoteCycles[window]);
     }
     return mergeCycles(local, remote);
+  }
+
+  /** Whether every identity that added tokens to a local window is this row's. */
+  capacityOwnedBy(account, cycle) {
+    const keys = new Set(this._localCacheKeys(account));
+    return [cycle.owner, ...(cycle.otherOwners || [])].every(k => k == null || keys.has(k));
   }
 
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with

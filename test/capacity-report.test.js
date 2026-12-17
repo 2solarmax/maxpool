@@ -47,6 +47,21 @@ test('provider namesakes never share a capacity history or location', () => {
   reused.removeAccount(0);
   reused.addAccount({ name: 'reused', type: 'oauth', accountUuid: 'new' });
   assert.doesNotMatch(page(reused).find(l => l.includes('reused ')), /9\.0B/, 'a reused name has its own history');
+  const live = new AccountManager([{ name: 'live', type: 'oauth', accountUuid: 'old' }], 0.9);
+  live.accrueCapacity(0, { input: 3e9 }, now);
+  const window = live.capacity.openCycle('live', 'wk');
+  window.windowStartedAt = window.startedAt;
+  live.capacity.noteUtilizationObserved(now, [{ name: 'live', window: 'wk', utilization: 0.5 }]);
+  assert.match(page(live).find(l => l.includes('live ')), /6\.0B/);
+  live.removeAccount(0);
+  live.addAccount({ name: 'live', type: 'oauth', accountUuid: 'new' });
+  assert.doesNotMatch(page(live).find(l => l.includes('live ')), /6\.0B/, 'an open window keeps its owner');
+  const org = new AccountManager([{ name: 'org', type: 'oauth', accountUuid: 'same' }], 0.9);
+  org.accrueCapacity(0, { input: 1e9 }, now - week);
+  org.accounts[0].organizationUuid = 'learned';
+  org.accrueCapacity(0, { input: 3e9 }, now - week + 1000);
+  org.capacity.closeCycle('org', 'wk', now, { finalUtilization: 1 });
+  assert.match(page(org).find(l => l.includes('org ')), /4\.0B/, 'learning the organization keeps the window');
   assert.doesNotMatch(codex(page(am)), /9\.0B|both/, 'retired local alias is not ownership evidence');
 });
 

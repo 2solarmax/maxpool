@@ -71,11 +71,16 @@ function reading(am, row, win) {
   const eligible = open && a.enabled !== false
     && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean'));
   // A linked percentage includes this laptop's use, but the linked window does not.
-  const laptopUse = a.remote && row.group.some(i => {
-    const x = am.accounts[i], o = !x.remote && am.capacity.openCycle(x.name, win);
-    return o?.tokensSoFar > 0 && o.lastAccrualAt >= open?.startedAt;
+  // The same holds in reverse when this laptop's row is shown and a mirror is active.
+  const sharedUse = row.group.some(i => {
+    const x = am.accounts[i];
+    if (x === a) return false;
+    if (x.remote) return !a.remote && x.remoteOpen?.[win]?.tokensSoFar > 0;
+    const o = am.capacity.openCycle(x.name, win);
+    return a.remote && o?.tokensSoFar > 0 && o.lastAccrualAt >= open?.startedAt;
   });
-  const current = eligible && !laptopUse ? observed(open, win, false) : null;
+  const owned = a.remote || (open && am.capacityOwnedBy(a, open));
+  const current = eligible && owned && !sharedUse ? observed(open, win, false) : null;
   return { current, used, stats, open, history };
 }
 
