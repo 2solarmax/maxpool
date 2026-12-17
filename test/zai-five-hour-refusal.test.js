@@ -27,7 +27,7 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
       state.reads++;
       if (state.beforeRead) await state.beforeRead();
       const limits = [{ type: 'TOKENS_LIMIT', unit: 3, percentage: state.used, nextResetTime: state.reset ?? reset }];
-      if (weekly != null) limits.push({ type: 'CREDIT_LIMIT', unit: 6, percentage: weekly, nextResetTime: reset + 86400_000 });
+      if (weekly != null) limits.push({ type: 'CREDIT_LIMIT', unit: 6, percentage: state.weekly ?? weekly, nextResetTime: reset + 86400_000 });
       return json({ code: 200, data: { limits } });
     }
     if (path.endsWith('/customer-package-reset/list')) {
@@ -36,12 +36,16 @@ async function rig(t, { code = '1308', used = 100, cards = 1, weekly, offset = 0
       const fiveHourResets = Array.from({ length: state.cards }, (_, i) => ({ recordId: i + 1, grantType: 'DIRECT',
         expireTime: expiresIn ? new Date(Date.now() + expiresIn + 8 * 3600_000).toISOString().slice(0, 19) : `2099-12-2${5 - i} 12:00:00`, available: true }));
       fiveHourResets.push({ recordId: 7, grantType: 'DIRECT', expireTime: '2020-01-01 11:30:00', available: false });
-      return json({ code: 200, data: { fiveHourResets, weekResets: [], lastFiveHourResetTime: state.lastUse } });
+      const weekResets = Array.from({ length: state.weekCards ?? 0 }, (_, i) => ({ recordId: i + 10,
+        grantType: 'GLOBAL', expireTime: '2099-12-29 12:00:00', available: true }));
+      return json({ code: 200, data: { fiveHourResets, weekResets, lastFiveHourResetTime: state.lastUse } });
     }
     if (path.endsWith('/customer-package-reset/use') && init.method === 'POST') {
       const post = JSON.parse(init.body);
       state.posts.push(post);
-      state.cards--;
+      state.beforeResponse?.();
+      if (post.resetType === 'WEEK') state.weekCards--;
+      else state.cards--;
       if (!state.lag) {
         state.used = 0;
         state.reset = reset + 3 * 3600_000;
@@ -129,12 +133,18 @@ test('GLM: recover the value of a nearly full five-hour window in the final 25 m
 });
 
 test('GLM: lagging usage cannot spend a second card for the same five-hour window', async t => {
-  const { a, state, prober } = await rig(t, { cards: 2 });
+  const { a, state, prober, send } = await rig(t, { cards: 2 });
   state.lag = true;
   await prober.probeProvider(a);
   assert.equal(state.posts.length, 1);
-  assert.equal(a.quota.providerSes, 1);
+  assert.equal(state.used, 100, 'provider still reports the old window');
+  assert.equal(await send(), 200, 'a successful reset removes the old routing block');
   assert.equal(a.resetCards.fiveHour.length, 1);
+  const expiry = Date.now() + 1000;
+  const item = { id: 'expired', endsAt: expiry, window: '5h' };
+  prober.am.observeResetInventory(a, [item], expiry - 1);
+  prober.am.observeResetInventory(a, [{ ...item, expired: true }], expiry + 1);
+  assert.equal(a.resetOutcomes['5h'].kind, 'expired unused');
   await prober.probeProvider(a);
   assert.equal(state.posts.length, 1);
   const restarted = new AccountManager([], 0.9);
@@ -142,7 +152,7 @@ test('GLM: lagging usage cannot spend a second card for the same five-hour windo
   restarted.restoreQuotaState(prober.am.exportQuotaState());
   const [restored] = restarted.accounts;
   restored._subsCheckedAt = restored._outsideCheckedAt = Date.now();
-  assert.equal(restored.resetOutcomes['5h'].refillAt, a.quota.providerSesReset);
+  assert.equal(restored.quota.zaiSessionRedeemedUntil, a.quota.providerSesReset);
   const after = new Prober(restarted, { log() {} });
   await after.probeProvider(restored);
   assert.equal(state.posts.length, 1, 'same deadline still protected after restart');
@@ -221,4 +231,33 @@ test('GLM: the no-card reason appears once, not on every full reading', async t 
   await prober.probeProvider(a);
   assert.equal(state.lists, 2);
   assert.equal(logs.filter(line => line.includes('no card available')).length, 1);
+});
+
+
+test('GLM: weekly reset protects both old deadlines from queued checks', async t => {
+  const { a, state, prober, reset } = await rig(t, { weekly: 100 });
+  state.lag = true;
+  state.weekCards = 2;
+  await Promise.all([prober.probeProvider(a), prober.redeemWeeklyCardNow(a)]);
+  assert.deepEqual(state.posts.map(p => p.resetType), ['WEEK']);
+  state.weekly = 1;
+  await prober.checkFiveHourNow(a, reset);
+  assert.equal(state.posts.length, 1, 'a weekly reset already cleared this session');
+});
+
+test('GLM: a separate throttle while the reset is in flight survives completion', async t => {
+  const { a, am, state, send } = await rig(t);
+  state.beforeResponse = () => am.markRateLimited(a.index, 60, { status: 429 });
+  assert.equal(await send(), 429);
+  assert.equal(state.posts.length, 1);
+  assert.equal(a.status, 'throttled');
+});
+
+test('GLM: outside usage blocks a full session and logs the reason once', async t => {
+  const { a, logs, prober, state, reset } = await rig(t);
+  a.outsideUsage = { outside: true };
+  await prober.checkFiveHourNow(a, reset);
+  await prober.probeProvider(a);
+  assert.equal(state.posts.length, 0);
+  assert.equal(logs.filter(l => l.includes('card kept (outside usage)')).length, 1);
 });
