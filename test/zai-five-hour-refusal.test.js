@@ -251,6 +251,19 @@ test('GLM: a separate throttle while the reset is in flight survives completion'
   assert.equal(await send(), 429);
   assert.equal(state.posts.length, 1);
   assert.equal(a.status, 'throttled');
+  assert.ok(a.rateLimitedUntil <= Date.now() + 61_000, 'short throttle did not inherit hours');
+});
+
+test('GLM: a second refusal for the redeemed session cannot keep it unavailable', async t => {
+  const { a, am, state, send, reset } = await rig(t);
+  const duplicate = () => am.markRateLimited(a.index, 7200, { status: 429, zaiSessionDeadline: reset });
+  state.beforeResponse = duplicate;
+  assert.equal(await send(), 429);
+  assert.equal(a.status, 'active', 'same refusal during the write');
+  duplicate();
+  assert.equal(a.status, 'active', 'same refusal after the write');
+  assert.equal(await send(), 200);
+  assert.equal(state.posts.length, 1);
 });
 
 test('GLM: outside usage blocks a full session and logs the reason once', async t => {

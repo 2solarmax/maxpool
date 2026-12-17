@@ -7333,6 +7333,11 @@ export class AccountManager {
     // burst — it keeps the bench and does not escalate (red-team 2026-10-21: up to 50
     // in-flight requests per account turned one burst into the 15-min cap). The streak
     // also forgets after an hour with no refusals.
+    const sessionDeadline = options.zaiSessionDeadline;
+    const zai = account.provider === 'zai';
+    // Parallel responses can arrive after this very window was reset. A stale
+    // refusal must neither bench the reopened account nor replace a newer block.
+    if (zai && sameZaiWindow(sessionDeadline, account.quota?.zaiSessionRedeemedUntil)) return;
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
@@ -7347,10 +7352,16 @@ export class AccountManager {
       account.providerRateLimitAt = now;
     }
 
+    if (zai && !(account.status === 'throttled' && account.rateLimitedUntil > Date.now())) account.zaiBench = null;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (benchSeconds * 1000);
-    // Each refusal owns its own block, independent of the duration of backoff.
-    if (account.provider === 'zai') account.zaiBench = { sessionDeadline: options.zaiSessionDeadline ?? null };
+    // Same deadline, same block: a successful in-flight reset clears the burst.
+    if (zai && !sameZaiWindow(sessionDeadline, account.zaiBench?.sessionDeadline)) {
+      const previous = account.zaiBench;
+      const otherUntil = Number.isFinite(sessionDeadline) ? previous?.otherUntil
+        : Math.max(previous?.otherUntil || 0, Date.now() + Math.max(retryAfter, PROVIDER_429_MIN_BENCH_SEC) * 1000);
+      account.zaiBench = { sessionDeadline: sessionDeadline ?? previous?.sessionDeadline ?? null, otherUntil };
+    }
     account.lastStatus = options.status || 429;
     account.lastError = 'rate_limited';
     account.lastErrorAt = Date.now();

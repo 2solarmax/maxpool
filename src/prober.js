@@ -541,7 +541,8 @@ export class Prober {
         if (cards.lastResetAt >= sentAt - 1000) return held('reset spent elsewhere since the quota read');
         if (account.status === 'error' || account.cooldownUntil > now) return held('account in error or cooldown');
         // A bench for something other than this full window (a short throttle) stays.
-        if (account.rateLimitedUntil > now && !sameZaiWindow(account.zaiBench?.sessionDeadline, refillAt)) return held('short throttle in force');
+        if (account.rateLimitedUntil > now && (account.zaiBench?.otherUntil > now
+          || !sameZaiWindow(account.zaiBench?.sessionDeadline, refillAt))) return held('short throttle in force');
       }
       const resetField = act.resetType === 'FIVE_HOUR' ? 'providerSesReset' : 'providerWkReset';
       const canSend = () => this._canRedeemZai(account, credential) && account.quota?.[resetField] === refillAt
@@ -698,6 +699,11 @@ export class Prober {
         // stale now. Lift it before the follow-up read, so the account serves at once
         // even if that read fails (live 2026-11-27: three z.ai accounts sat parked up
         // to 24h behind a bench set before their weekly card was redeemed).
+        if (account.status === 'throttled' && account.zaiBench !== bench
+          && sameZaiWindow(account.zaiBench?.sessionDeadline, sessionDeadline) && account.zaiBench.otherUntil > Date.now()) {
+          account.rateLimitedUntil = account.zaiBench.otherUntil;
+          account.zaiBench = { sessionDeadline: null, otherUntil: account.rateLimitedUntil };
+        }
         if (account.zaiBench === bench && account.enabled !== false && !account.remote && !account.poolBenchedBy
           && !account.outsideUsage?.outside && this.am.clearRateLimited?.(account.index)) {
           this.log(`[reset-card] ${account.name}: rate-limit bench lifted by the reset`);
