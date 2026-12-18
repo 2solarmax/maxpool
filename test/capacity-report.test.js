@@ -148,6 +148,18 @@ test('legacy history follows the first bound identity, never a later namesake or
   assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/);
   am.accounts[0].organizationUuid = 'learned-later';
   assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/, 'learning an organization keeps legacy history');
+  const orgs = new AccountManager([{ name: 'org', type: 'oauth', accountUuid: 'u', organizationUuid: 'one' }], 0.9);
+  orgs.capacity.accrue('org', { input: 4e9 }, now - week, ['wk']);
+  orgs.capacity.closeCycle('org', 'wk', now, { finalUtilization: 1 });
+  orgs.restoreCapacityState(orgs.capacity.serialize());
+  orgs.removeAccount(0);
+  orgs.addAccount({ name: 'org', type: 'oauth', accountUuid: 'u', organizationUuid: 'two' });
+  assert.doesNotMatch(page(orgs).find(l => l.includes('org ')), /4\.0B/, 'another organization of the user cannot inherit it');
+  const twin = mirror([], null, [{ name: 'shared', type: 'oauth', provider: 'codex', accountUuid: 'other' }]);
+  twin.accrueCapacity(0, { input: 4e9 }, now - week);
+  twin.capacity.closeCycle('shared', 'wk', now, { finalUtilization: 1 });
+  const placed = twin.capacityHistory(twin.accounts[1], 'wk');
+  assert.deepEqual(placed.map(c => [c.tokens, Boolean(c.merged)]), [[4e9, false]], 'a shared ledger name is read once');
   am.removeAccount(0);
   am.addAccount({ name: 'legacy', type: 'oauth', accountUuid: 'second' });
   am.restoreCapacityState(am.capacity.serialize());

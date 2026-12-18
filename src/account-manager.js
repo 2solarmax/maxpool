@@ -6943,8 +6943,12 @@ export class AccountManager {
     // Only an identity-matched local member supplies local history for a report.
     // Placement retains its legacy alias lookup during this reporting change.
     let local = [];
+    const names = new Set();
     for (const x of group.filter(y => !report || !y.remote)) {
       const name = x.remote?.remoteName || x.name;
+      // A local twin and its mirror can share one ledger name: read it once.
+      if (names.has(name)) continue;
+      names.add(name);
       const own = c => !report || this.capacityOwnedBy(x, c, name);
       local = mergeCycles(local, this.capacity.closedCycles(name, window).filter(own));
     }
@@ -6963,7 +6967,7 @@ export class AccountManager {
   capacityOwnedBy(account, cycle, name = account.name) {
     const keys = new Set(this._capacityIdentityKeys(account));
     if (!keys.size) return false;
-    if (cycle.owner === undefined) return this.capacity.identityOf(name) === this._capacityAccountIdentity(account);
+    if (cycle.owner === undefined) return this._capacityAccountIdentities(account).includes(this.capacity.identityOf(name));
     return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
   }
 
@@ -6972,7 +6976,7 @@ export class AccountManager {
   _bindCapacityIdentity() {
     const identityFor = name => {
       const a = this.accounts.find(x => !x.remote && x.name === name);
-      return a ? this._capacityAccountIdentity(a) : null;
+      return a ? this._capacityAccountIdentities(a)[0] ?? null : null;
     };
     this.capacity.identityFor = identityFor;
     // A record whose name no identified account holds now stays unattributed for good,
@@ -6980,13 +6984,22 @@ export class AccountManager {
     for (const name of this.capacity.accounts()) this.capacity.bindIdentity(name, identityFor(name) || 'unattributed');
   }
 
-  /** The account itself, not a cache key form: learning an organization later keeps it. */
-  _capacityAccountIdentity(account) {
-    if (!this._capacityIdentityKeys(account).length) return null;
-    const id = nativeCodexOwnerIdentity(account)
-      || (account.type === 'oauth' && account.accountUuid ? `uuid:${account.accountUuid}` : accountIdentity(account))
-      || (account.type === 'apikey' && credentialFp(account.credential));
-    return JSON.stringify([cacheProvider(account), id]);
+  /** The account itself, not a cache key form. The first entry is bound. An entry
+   *  without an organization also matches while the user has at most one organization
+   *  here, so learning it later keeps the history and a second one cannot take it. */
+  _capacityAccountIdentities(account) {
+    if (!this._capacityIdentityKeys(account).length) return [];
+    const provider = cacheProvider(account);
+    const native = nativeCodexOwnerIdentity(account);
+    if (native || account.type !== 'oauth' || !account.accountUuid) {
+      const id = native || accountIdentity(account) || (account.type === 'apikey' && credentialFp(account.credential));
+      return [JSON.stringify([provider, id])];
+    }
+    const bare = JSON.stringify([provider, `uuid:${account.accountUuid}`]);
+    const orgs = new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === account.accountUuid)
+      .map(a => a.remoteOrganizationUuid || a.organizationUuid).filter(Boolean));
+    const own = account.organizationUuid ? [JSON.stringify([provider, `uuid:${account.accountUuid}:${account.organizationUuid}`])] : [];
+    return orgs.size <= 1 ? [...own, bare] : own;
   }
 
   _capacityIdentityKeys(account) {

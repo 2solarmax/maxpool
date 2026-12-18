@@ -127,7 +127,7 @@ export function afterRefill(samples) {
 
 // The usual thinned list, plus the first reading after a refill so a report can start there.
 function exportSamples(samples, tail) {
-  const out = thin(samples, EXPORT_SAMPLES);
+  const out = [...thin(samples, EXPORT_SAMPLES)];
   if (tail.refill && !out.includes(tail.samples[0])) out.push(tail.samples[0]);
   return out.sort((a, b) => a.t - b.t).map(({ t, tokens, util }) => ({ t, tokens, util }));
 }
