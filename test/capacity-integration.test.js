@@ -17,7 +17,7 @@ import { TUI } from '../src/tui.js';
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = s => new Promise(r => s.close(r));
 
-const oauth = (name = 'a1') => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
+const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `uuid-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 
 // Most fixtures here close cycles at synthetic sub-second spans to test CLOSE LOGIC,
 // not span validity — the production read floor would reject them as junk. Zero it in
@@ -283,14 +283,12 @@ test('G2: a fresh install says WHY the page is empty instead of showing zeros', 
   assert.match(page,/--\s+--\s+--\s+--/, 'a fresh install shows dashes, never zeros');
 });
 
-test('G3: the no-weekly account shows a 7d VOLUME, never an invented weekly capacity', () => {
-  // The legacy z.ai plan has no weekly tank. A "weekly capacity" number for it would
-  // be a fiction; what it actually moved in 7 days is the honest, useful figure.
+test('G3: the no-weekly account distinguishes estimates from provider limits', () => {
   const am = new AM([{ name: 'glm-legacy', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'] }], 0.90);
   am.accounts[0].quota.weeklyAbsent = true;
   am.accrueCapacity(0, { input: 900_000, output: 100_000 });
   const page = renderCapacity(am, { window: 'wk' });
-  assert.match(page, /no weekly limit · avg 5h × 33\.6/, 'the derivation is named');
+  assert.match(page, /5h only: weekly = 5h × 33\.6/, 'the derivation is named');
   assert.doesNotMatch(page, /7d volume/, 'no longer a volume-only row (2026-08-26 owner spec)');
 });
 
@@ -783,7 +781,9 @@ test('M2: the page shows the LIVE ESTIMATE where no cycle has completed (real TU
   const am = amWithOauth();
   am.accrueCapacity(0, { input: 576_708, output: 0 });
   am.accounts[0].quota.unified5h = 0.95;               // the probe path sets this
-  am.capacity.noteUtilizationObserved();               // reading arrived after the cycle began
+  const open = am.capacity.openCycle('claude1', 'ses');
+  open.windowStartedAt = open.startedAt;
+  am.capacity.noteUtilizationObserved(open.startedAt, [{ name: 'claude1', window: 'ses', utilization: 0.95 }]);
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(140).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
@@ -830,7 +830,7 @@ function amWithLegacyGlm() {
   return am;
 }
 
-test('M6: join-independence holds — delta and late-join both render the same number', () => {
+test('M6: a late join waits for a delta, then reports the window', () => {
   // The ≥/~ uncertainty markers were removed at owner direction (2026-08-26): every
   // cell is just the number. What still matters: a mid-window join and a delta
   // refinement both land on the same tank (1.0M), i.e. the math, not the marker.
@@ -843,7 +843,7 @@ test('M6: join-independence holds — delta and late-join both render the same n
   tui.capacityWindow = 'ses';
   let page = tui._renderCapacityPage(150).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row1 = page.split('\n').find(l => l.includes('claude1'));
-  assert.match(row1, /1\.0M/, 'absolute-on-late-join: 400k ÷ 0.4');
+  assert.match(row1, /--\s+@40%/, 'a late join cannot divide tokens it did not see');
 
   am.accrueCapacity(0, { input: 200_000, output: 0 });
   am.accounts[0].quota.unified5h = 0.6;
@@ -891,7 +891,7 @@ test('W3: the weekly row approximates from avg session capacity × 33.6 (owner s
   tui.capacityWindow = 'wk';
   const page = tui._renderCapacityPage(170).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = page.split('\n').find(l => l.includes('glm-legacy'));
-  assert.match(row, /no weekly limit · avg 5h × 33\.6/, 'the derivation is stated');
+  assert.match(row, /5h only · no weekly limit/, 'the projection is distinguished from a weekly quota');
   // Without utilization readings there is no measured session tank, so the value is '--'
   // until a session closes WITH a reading — never a fabricated number.
   assert.match(row, /--/, 'no measured tank yet → dash, never a fabricated weekly capacity');

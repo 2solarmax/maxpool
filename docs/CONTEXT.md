@@ -16,6 +16,29 @@
 
 ---
 
+## 2026-12-17 — terminal capacity estimates and subscription periods
+
+Use the full observed token/quota change rather than the median of unequal steps.
+Keep the recent median for cost, show first-window pricing as live, and project
+5h-only plans at 168/5 in every weekly column. Use the operator's own terms in
+their currency. Never attach a namesake's history across identities. Reporting
+is separate from placement; no ledger migration or commercial data on the link.
+Only identity-matched local rows contribute history. A linked live window needs
+the exported disabled and refill flags; older pools show only their %. Weekly
+plans no longer price from 5h × 5.5. Provider amounts need currency and period.
+Local windows record each identity that adds tokens; a handoff or folded tail keeps
+the union, and an unknown contributor makes the window unproven. History from before
+stamps belongs to the account (not its key form) holding its name at the first boot
+after this change; names nobody holds then stay unattributed. A name reused before
+that boot cannot be detected. A window open at upgrade stays unproven.
+Linked windows carry an owned flag computed on their own pool, never owner keys;
+reports skip flagless history from older pools, and snapshots and quota readings
+past their reset.
+Exports add report-only refill fields; placement samples and flags are unchanged. Live estimates use the tokens
+recorded with the latest reading. Current stays blank while another pool's window
+for that account is active. Default Claude prices are est; renewal amounts that differ
+from the paid amount are marked renews.
+
 ## 2026-12-17 — one move after a linked Codex 502
 
 The edge can try another eligible account if the serving pool explicitly confirms

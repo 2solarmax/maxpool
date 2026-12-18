@@ -9,7 +9,7 @@ import { TUI } from '../src/tui.js';
 
 const SEVEN_D = 7 * 86400_000;
 
-const oauth = (name = 'a1') => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
+const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `uuid-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 
 function amWith(name = 'kira') {
   const am = new AccountManager([oauth(name)], 0.90);
@@ -39,7 +39,7 @@ test('P1: a downtime-partial weekly cycle fills Prev/Avg/N — no more "--"', ()
   assert.match(row, /10M\s+10M\s+10M\s+2/, 'Prev, Avg AND N all render from partial cycles');
 });
 
-test('P2: an open weekly cycle renders as the live Current, not empty', () => {
+test('P2: a late join does not pass off a closed median as a live measurement', () => {
   const am = amWith('kira');
   const end = Date.now();
   closeWeek(am, 'kira', { tokens: 5_000_000, util: 0.5, endedAt: end - SEVEN_D, complete: false });
@@ -47,16 +47,13 @@ test('P2: an open weekly cycle renders as the live Current, not empty', () => {
   am.accrueCapacity(0, { input: 1_000_000, output: 0 });
   am.accounts[0].quota.unified7d = 0.5;
   am.capacity.noteUtilizationObserved();
-  // AUDIT D2 + RED-TEAM F1 (2026-11-18): Current prefers the LIVE window, but this
-  // fixture's open cycle is late-joined (started mid-window) with a single reading —
-  // an understating lower bound, so history (10M) shows instead. The columns are
-  // never empty and never a fiction.
+  // Without a paired measurement the percentage is still valid, not the estimate.
   const row = renderWk(am).split('\n').find(l => l.includes('kira'));
   assert.ok(row, 'row present');
-  assert.match(row, /10M\s+10M\s+10M\s+10M\s+1/, 'Current falls to history, Prev/Med-3/Med-all from history, N=1');
+  assert.match(row, /--\s+@50%\s+10M\s+10M\s+10M\s+1/, 'Current unknown, quota and history remain visible');
 });
 
-test('P3: the no-weekly derived row is marked "≈" so it reads as derived', () => {
+test('P3: the no-weekly row states its basis without a prefix', () => {
   const am = new AccountManager([
     { name: 'glm-legacy', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'] },
   ], 0.90);
@@ -85,7 +82,7 @@ test('D2: Current shows the OPEN window, not the closed median, when history exi
   closeWeek(am, 'kira', { tokens: 5_000_000, util: 0.5, endedAt: end - SEVEN_D, complete: false });
   // An open week, watched from its start: util 0.20→0.77 with 2.7B counted → ~3.5B tank.
   const T0 = end;
-  am.capacity.accrue('kira', { input: 2_700_000_000, output: 0 }, T0);
+  am.accrueCapacity(0, { input: 2_700_000_000, output: 0 }, T0);
   am.capacity.noteUtilizationObserved(T0, [{ name: 'kira', window: 'wk', utilization: 0.20 }]);
   am.capacity.noteUtilizationObserved(end, [{ name: 'kira', window: 'wk', utilization: 0.77 }]);
   am.capacity.openCycle('kira', 'wk').windowStartedAt = T0;
@@ -130,7 +127,7 @@ const providerNoWeekly = (name) => {
   return a;
 };
 const markNoWeekly = (am) => { am.accounts[0].quota.weeklyAbsent = true; };
-test('D11/D12: a weeklyAbsent provider labels its ceiling max, its N as 5h cycles, and stays honest about the derivation', () => {
+test('D11/D12: with no live estimate project the median and identify the 5h basis', () => {
   const am = new AccountManager([providerNoWeekly('glm max')], 0.95);
   markNoWeekly(am);   // addAccount replaces quota with emptyQuota — set it after
   // Two 5h session cycles at 400M and 600M → ses median 500M.
@@ -146,12 +143,11 @@ test('D11/D12: a weeklyAbsent provider labels its ceiling max, its N as 5h cycle
   const txt = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = txt.split('\n').find(l => l.includes('glm max'));
   assert.ok(row, 'row present');
-  assert.match(row, /B max/, 'the derived weekly figure is labelled as a ceiling ("… max")');
-  assert.match(row, /2 \(5h\)/, 'N is labelled "(5h)" — not the footer derivation text');
+  assert.match(row, /18\.7B est\s+22\.4B\s+18\.7B\s+18\.7B\s+2×5h\s+--\s+5h only/);
 });
 
 // ── D13: the Plan column shows the live z.ai price when no plan object exists ──
-test('D13: a provider row with a live monthly price shows it in the Plan cell', () => {
+test('D13: do not infer USD from a provider amount without terms', () => {
   const am = new AccountManager([{
     name: 'glm priced', type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://x', profiles: ['all'],
   }], 0.95);
@@ -160,7 +156,7 @@ test('D13: a provider row with a live monthly price shows it in the Plan cell', 
   tui.capacityWindow = 'wk';
   const txt = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = txt.split('\n').find(l => l.includes('glm priced'));
-  assert.match(row, /\$111\/mo/, `live z.ai price in the Plan cell, row: ${row}`);
+  assert.doesNotMatch(row, /\$111/, `no known currency, row: ${row}`);
 });
 
 // ── Red team 2026-11-18 (F1-F4): the live Current must respect the same floors the

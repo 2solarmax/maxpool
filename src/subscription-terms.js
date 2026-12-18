@@ -5,6 +5,9 @@ import { isAbsolute } from 'node:path';
 import { credentialFp } from './pool-link.js';
 
 const observed = new WeakMap();
+// Marks a renewal amount that is not what was paid for the current period.
+const quoteOnly = new WeakSet();
+export const isRenewalQuote = term => quoteOnly.has(term);
 const files = new Map();
 const MAX_BYTES = 2 * 1024 * 1024;
 const REFRESH_MS = 30_000;
@@ -58,7 +61,9 @@ function terms(sub) {
     if (status !== 'EXPIRED' || !endsOn || endsOn >= new Date().toISOString().slice(0, 10)) return null;
     return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn };
   }
-  return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
+  const row = { price, currency, cadence, nextRenewal, ...(endsOn ? { endsOn } : {}) };
+  if (price != null && price !== amount(sub.price)) quoteOnly.add(row);
+  return row;
 }
 
 // Preserve undated companions so that one stopped plan cannot hide an unknown
@@ -174,5 +179,10 @@ export function subscriptionTermsFor(config, account) {
   const plan = account.plan;
   if (!plan) return uncertain ?? past;
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
+  if (row && Number.isFinite(plan.billingMonths) && plan.billingMonths > 0) {
+    const cadence = { 1: 'monthly', 3: 'quarterly', 12: 'annual' }[plan.billingMonths];
+    row.cadence = cadence ?? null;
+    if (!cadence) row.billingMonths = plan.billingMonths;
+  }
   return row && hasDetails(row) ? [row] : uncertain ?? past;
 }
