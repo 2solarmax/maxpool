@@ -16,6 +16,23 @@
 
 ---
 
+## 2026-12-18 — unreadable images in a replayed transcript
+
+A transcript scrubber can rewrite part of the BASE64 of a screenshot stored in a tool result, so the
+stored image is no longer valid base64. Every upstream refuses a body that carries it: Anthropic says
+`…image.source.base64: invalid base64 data`; z.ai answers
+`[1214][messages[0].content[0].file must contain at least one of file_id, file_url, or file_data]`, which names no
+usable coordinate. Before this change that 400 reached the client and its retries resent the same history.
+
+`replaceUnreadableImages` replaces each unreadable base64 image (top level or inside a tool result) with a text
+note and keeps every other block, so the tool pairing and the rest of the conversation survive. It runs once per
+request on the worker that calls the upstream, for Claude and GLM/Kimi accounts; Codex is not covered (its wording is
+not matched), and a pool link relays the serving worker's answer, so the serving worker must run this version. The
+session (its session header, else its affinity hash) is then latched in memory, so later turns are repaired before
+the first send; a restart costs one rejected send before it latches again. The attempt is released neutral only when
+a damaged image was found; otherwise the 400 surfaces unchanged with a log line. The z.ai wording is matched from one
+measured session; damaged `document` blocks are not covered.
+
 ## 2026-12-17 — one move after a linked Codex 502
 
 The edge can try another eligible account if the serving pool explicitly confirms
