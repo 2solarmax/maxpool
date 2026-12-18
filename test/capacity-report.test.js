@@ -206,6 +206,14 @@ test('folded tails, handoffs, refills and expired snapshots keep their evidence'
   assert.equal(exported.peakReset, false, 'placement data is unchanged');
   assert.equal(exported.refillReading.util, 0.03, 'the refill reading is reported separately');
   assert.equal(exported.samples.length, 16, 'placement samples keep the usual thinning');
+  // 8M tokens over the 12 points after the refill: 67M. Starting later would read 100M.
+  assert.match(codex(page(mirror([], exported))), /67M\s+@50%/, 'the report starts at the refill reading');
+  const short = new CapacityLedger();
+  short.accrue('s', { input: 1 }, now - 1000, ['wk'], 'k');
+  [0, 7, 3, 15].forEach((u, i) => { short.openCycle('s', 'wk').tokensSoFar = [1, 8, 9, 17][i] * 1e6; short.noteUtilizationObserved(now + i, [{ name: 's', window: 'wk', utilization: u / 100 }]); });
+  const kept = short.exportOpenCycle('s', 'wk', () => true);
+  assert.ok(kept.samples.some(x => x.t === kept.refillAt), 'precondition: the refill reading is also a sample');
+  assert.match(codex(page(mirror([], kept))), /67M\s+@50%/, 'a refill reading kept by thinning counts once');
   const stale = mirror([], { startedAt: now - 2 * week, windowStartedAt: now - 2 * week, tokensSoFar: 3e9,
     peakUtilization: 0.5, samples: [{ t: now - 2 * week, tokens: 3e9, util: 0.5 }] });
   assert.match(codex(page(stale)), /cloud\s+--\s+--\s+1st wk/);
