@@ -146,10 +146,21 @@ test('legacy history follows the first bound identity, never a later namesake or
   am.capacity.accrue('legacy', { input: 4e9 }, now - week, ['wk']);
   am.capacity.closeCycle('legacy', 'wk', now, { finalUtilization: 1 });
   assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/);
+  am.accounts[0].organizationUuid = 'learned-later';
+  assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/, 'learning an organization keeps legacy history');
   am.removeAccount(0);
   am.addAccount({ name: 'legacy', type: 'oauth', accountUuid: 'second' });
   am.restoreCapacityState(am.capacity.serialize());
   assert.doesNotMatch(page(am).find(l => l.includes('legacy ')), /4\.0B/);
+  const orphan = new AccountManager([{ name: 'gone', type: 'oauth', accountUuid: 'gone' }], 0.9);
+  orphan.capacity.accrue('gone', { input: 4e9 }, now - week, ['wk']);
+  orphan.capacity.closeCycle('gone', 'wk', now, { finalUtilization: 1 });
+  const saved = orphan.capacity.serialize();
+  delete saved.accounts.gone.identity;
+  const later = new AccountManager([], 0.9);
+  later.restoreCapacityState(saved);
+  later.addAccount({ name: 'gone', type: 'oauth', accountUuid: 'newcomer' });
+  assert.doesNotMatch(page(later).find(l => l.includes('gone ')), /4\.0B/, 'history nobody held at upgrade stays unattributed');
   const noProof = mirror([{ ...cycle, owned: undefined }]);
   noProof.accounts[0].remoteCycles.wk[0].owned = undefined;
   assert.doesNotMatch(codex(page(noProof)), /4\.0B/);
@@ -166,8 +177,9 @@ test('folded tails, handoffs, refills and expired snapshots keep their evidence'
   am.capacity.accrue('fold', { input: 1 }, now, ['wk'], 'other');
   am.capacity.closeCycle('fold', 'wk', now, { resetAt: now });
   assert.equal(am.getStatus().accounts[0].cycles.wk.at(-1).owned, false);
-  const before = am.capacity.serialize();
   am.accrueCapacity(0, { input: 1e6 }, now + 1);
+  const before = am.capacity.serialize();
+  am.accrueCapacity(0, { input: 1e6 }, now + 2);
   const after = am.capacity.serialize();
   after.accounts.fold.wk.open.owner = 'another-worker';
   const merged = new AccountManager([{ name: 'fold', type: 'oauth', accountUuid: 'one' }], 0.9);
@@ -179,12 +191,15 @@ test('folded tails, handoffs, refills and expired snapshots keep their evidence'
   const readings = [0, 1, 2, 3, 4, 5, 6, 7, 3, 8, 9, 10, 11, 12, 13, 14, 15];
   readings.forEach((u, i) => { ledger.openCycle('r', 'wk').tokensSoFar = (i + 1) * 1e6; ledger.noteUtilizationObserved(now + i, [{ name: 'r', window: 'wk', utilization: u / 100 }]); });
   const exported = ledger.exportOpenCycle('r', 'wk', () => true);
-  assert.equal(exported.peakReset, true);
-  assert.equal(exported.samples[0].util, 0.03);
+  assert.equal(exported.peakReset, false, 'placement data is unchanged');
+  assert.equal(exported.samples.find(s => s.t === exported.refillAt).util, 0.03, 'the refill reading survives thinning');
   const stale = mirror([], { startedAt: now - 2 * week, windowStartedAt: now - 2 * week, tokensSoFar: 3e9,
     peakUtilization: 0.5, samples: [{ t: now - 2 * week, tokens: 3e9, util: 0.5 }] });
-  assert.match(codex(page(stale)), /--\s+1st wk|--\s+no week yet|--\s+\S+/);
-  assert.doesNotMatch(codex(page(stale)), /@50%|6\.0B/);
+  assert.match(codex(page(stale)), /cloud\s+--\s+--\s+1st wk/);
+  const idle = mirror([], null);
+  assert.match(codex(page(idle)), /--\s+@50%/, 'no open window still shows the quota reading');
+  idle.accounts[0].quota.unified7dReset = now - 1000;
+  assert.doesNotMatch(codex(page(idle)), /@50%/, 'a reading past its reset is not shown');
 });
 
 test('a live estimate uses tokens recorded with its percentage', () => {

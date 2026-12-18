@@ -11,7 +11,9 @@ const positive = n => Number.isFinite(n) && n > 0;
 // small and large steps weights a noisy last 5 points as much as the first 75.
 // Difference the paired observations, never a post-refill % against lifetime tokens.
 function observed(c, win, closed) {
-  const { samples, refill: dropped } = afterRefill(c.samples);
+  // A linked pool marks its refill, because thinning can hide the drop itself.
+  const exported = Number.isFinite(c.refillAt) ? (c.samples || []).filter(s => s.t >= c.refillAt) : c.samples;
+  const { samples, refill: dropped } = afterRefill(exported);
   const first = samples[0], last = samples.at(-1);
   const total = closed ? c.tokens : c.tokensSoFar;
   const used = closed ? c.finalUtilization : c.peakUtilization;
@@ -20,7 +22,7 @@ function observed(c, win, closed) {
   const delta = last?.tokens - first?.tokens;
   const paired = first?.util >= 0 && last?.util <= 1 && span >= TANK_MIN_UTIL - 1e-9
     && first.tokens >= 0 && positive(delta) && last.tokens <= total && last.t >= first.t;
-  const refill = c.spansRefill || c.peakReset || dropped;
+  const refill = c.spansRefill || c.peakReset || dropped || Number.isFinite(c.refillAt);
   if (!closed && (c.disabledDuring || (c.axis && c.axis !== 'all'))) return null;
   // A missed rollover can leave several weeks in one counter. Only recover a
   // single, well-observed tail with dated post-reset samples inside the last window.
@@ -69,13 +71,16 @@ function reading(am, row, win) {
   // A link can keep its last snapshot past a reset. Its window must still be running.
   const now = Date.now();
   const openStart = open?.windowStartedAt ?? open?.startedAt;
-  const expired = a.remote && !(Number.isFinite(openStart) && openStart + duration[win] > now);
+  const expired = a.remote && open && !(Number.isFinite(openStart) && openStart + duration[win] > now);
+  // A quota reading past its own reset describes the previous window.
+  const q = a.quota || {};
+  const resetAt = win === 'wk' ? (q.unified7dReset ?? q.providerWkReset) : (q.unified5hReset ?? q.providerSesReset);
   const eligible = open && a.enabled !== false && !expired
     && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true));
   // Percentages count every pool's use of an account, while each window counts
   // only its own pool's tokens. Without proof the uses are separate, withhold Current.
   // A pool's own window start can be later than the reset, so use the reset when known.
-  if (expired) used = null;
+  if (expired || (a.remote && Number.isFinite(resetAt) && resetAt <= now)) used = null;
   const since = Number.isFinite(open?.windowStartedAt) ? Math.min(open.windowStartedAt, open.startedAt)
     : (open?.startedAt ?? now) - duration[win];
   const sharedUse = row.group.some(i => {

@@ -125,6 +125,13 @@ export function afterRefill(samples) {
   return drop > 0 ? { samples: all.slice(drop), refill: true } : { samples: all, refill: false };
 }
 
+// The usual thinned list, plus the first reading after a refill so a report can start there.
+function exportSamples(samples, tail) {
+  const out = thin(samples, EXPORT_SAMPLES);
+  if (tail.refill && !out.includes(tail.samples[0])) out.push(tail.samples[0]);
+  return out.sort((a, b) => a.t - b.t).map(({ t, tokens, util }) => ({ t, tokens, util }));
+}
+
 /** Keep `max` evenly spaced samples (first and last always survive). */
 function thin(samples, max = MAX_SAMPLES_PER_CYCLE) {
   if (samples.length <= max) return samples;
@@ -858,14 +865,15 @@ export class CapacityLedger {
         axis: c.axis ?? 'io',
         tokens: c.tokens, complete: c.complete, disabledDuring: Boolean(c.disabledDuring),
         ...(c.partialReason ? { partialReason: c.partialReason } : {}),
-        ...(c.spansRefill || tail.refill ? { spansRefill: true } : {}),
+        ...(c.spansRefill ? { spansRefill: true } : {}),
+        ...(tail.refill ? { refillAt: tail.samples[0].t } : {}),
         ...(Number.isFinite(c.finalUtilization) ? { finalUtilization: c.finalUtilization } : {}),
         ...(c.windowStartedAt != null ? { windowStartedAt: c.windowStartedAt } : {}),
         ...(e && e.method === 'slopes' ? { est: Math.round(e.tokens) } : {}),
         // Reports only: whether this pool proved the window belongs to the account.
         ...(owned ? { owned: Boolean(owned(c)) } : {}),
       };
-      if (tail.samples.length) o.samples = thin(tail.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util }));
+      if (c.samples?.length) o.samples = exportSamples(c.samples, tail);
       return o;
     });
   }
@@ -885,13 +893,14 @@ export class CapacityLedger {
     const tail = afterRefill(o.samples);
     return {
       startedAt: o.startedAt,
-      disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset || tail.refill),
+      disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset),
+      ...(tail.refill ? { refillAt: tail.samples[0].t } : {}),
       ...(owned ? { owned: Boolean(owned(o)) } : {}),
       ...(o.windowStartedAt != null ? { windowStartedAt: o.windowStartedAt } : {}),
       tokensSoFar: o.tokensSoFar,
       ...(Number.isFinite(o.peakUtilization) ? { peakUtilization: o.peakUtilization } : {}),
       ...(est.length >= 2 ? { est: Math.round(median(est)) } : {}),
-      ...(tail.samples.length ? { samples: thin(tail.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util })) } : {}),
+      ...(o.samples?.length ? { samples: exportSamples(o.samples, tail) } : {}),
     };
   }
 

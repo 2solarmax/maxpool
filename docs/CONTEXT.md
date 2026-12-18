@@ -28,11 +28,13 @@ the exported disabled and refill flags; older pools show only their %. Weekly
 plans no longer price from 5h × 5.5. Provider amounts need currency and period.
 Local windows record each identity that adds tokens; a handoff or folded tail keeps
 the union, and an unknown contributor makes the window unproven. History from before
-stamps belongs to the account first bound to its name after this change; a name
-reused before that boot cannot be detected. A window open at upgrade stays unproven.
+stamps belongs to the account (not its key form) holding its name at the first boot
+after this change; names nobody holds then stay unattributed. A name reused before
+that boot cannot be detected. A window open at upgrade stays unproven.
 Linked windows carry an owned flag computed on their own pool, never owner keys;
-reports skip flagless history from older pools and snapshots past their reset.
-Exports apply the refill boundary before thinning. Live estimates use the tokens
+reports skip flagless history from older pools, and snapshots and quota readings
+past their reset.
+Exports add a report-only refill marker; placement data is unchanged. Live estimates use the tokens
 recorded with the latest reading. Current stays blank while another pool's window
 for that account is active. Default Claude prices are est; renewal amounts that differ
 from the paid amount are marked renews.

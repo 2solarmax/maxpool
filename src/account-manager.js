@@ -6963,7 +6963,7 @@ export class AccountManager {
   capacityOwnedBy(account, cycle, name = account.name) {
     const keys = new Set(this._capacityIdentityKeys(account));
     if (!keys.size) return false;
-    if (cycle.owner === undefined) return keys.has(this.capacity.identityOf(name));
+    if (cycle.owner === undefined) return this.capacity.identityOf(name) === this._capacityAccountIdentity(account);
     return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
   }
 
@@ -6972,10 +6972,21 @@ export class AccountManager {
   _bindCapacityIdentity() {
     const identityFor = name => {
       const a = this.accounts.find(x => !x.remote && x.name === name);
-      return a ? this._capacityIdentityKeys(a)[0] : null;
+      return a ? this._capacityAccountIdentity(a) : null;
     };
     this.capacity.identityFor = identityFor;
-    for (const a of this.accounts) if (!a.remote) this.capacity.bindIdentity(a.name, identityFor(a.name));
+    // A record whose name no identified account holds now stays unattributed for good,
+    // so a later account with that name cannot inherit its windows.
+    for (const name of this.capacity.accounts()) this.capacity.bindIdentity(name, identityFor(name) || 'unattributed');
+  }
+
+  /** The account itself, not a cache key form: learning an organization later keeps it. */
+  _capacityAccountIdentity(account) {
+    if (!this._capacityIdentityKeys(account).length) return null;
+    const id = nativeCodexOwnerIdentity(account)
+      || (account.type === 'oauth' && account.accountUuid ? `uuid:${account.accountUuid}` : accountIdentity(account))
+      || (account.type === 'apikey' && credentialFp(account.credential));
+    return JSON.stringify([cacheProvider(account), id]);
   }
 
   _capacityIdentityKeys(account) {
