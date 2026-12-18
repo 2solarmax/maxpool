@@ -17,7 +17,7 @@ import { TUI } from '../src/tui.js';
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = s => new Promise(r => s.close(r));
 
-const oauth = (name = 'a1') => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
+const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `uuid-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 
 // Most fixtures here close cycles at synthetic sub-second spans to test CLOSE LOGIC,
 // not span validity — the production read floor would reject them as junk. Zero it in

@@ -1,5 +1,5 @@
 /** Terminal reporting only. Never change placement estimates, stored cycles or subscription settings. */
-import { median, TANK_MIN_UTIL } from './capacity-ledger.js';
+import { afterRefill, median, TANK_MIN_UTIL } from './capacity-ledger.js';
 import { subscriptionTermsFor, isRenewalQuote } from './subscription-terms.js';
 import { isClaudeOAuthAccount } from './account-config.js';
 
@@ -11,11 +11,7 @@ const positive = n => Number.isFinite(n) && n > 0;
 // small and large steps weights a noisy last 5 points as much as the first 75.
 // Difference the paired observations, never a post-refill % against lifetime tokens.
 function observed(c, win, closed) {
-  // A small refill can leave earlier samples in place. Measure after the last drop.
-  // A one-point fall is percentage rounding between neighboring readings.
-  const all = c.samples || [];
-  const drop = all.findLastIndex((s, i) => i > 0 && s.util <= all[i - 1].util - 0.02 + 1e-9);
-  const samples = drop > 0 ? all.slice(drop) : all;
+  const { samples, refill: dropped } = afterRefill(c.samples);
   const first = samples[0], last = samples.at(-1);
   const total = closed ? c.tokens : c.tokensSoFar;
   const used = closed ? c.finalUtilization : c.peakUtilization;
@@ -24,7 +20,7 @@ function observed(c, win, closed) {
   const delta = last?.tokens - first?.tokens;
   const paired = first?.util >= 0 && last?.util <= 1 && span >= TANK_MIN_UTIL - 1e-9
     && first.tokens >= 0 && positive(delta) && last.tokens <= total && last.t >= first.t;
-  const refill = c.spansRefill || c.peakReset || drop > 0;
+  const refill = c.spansRefill || c.peakReset || dropped;
   if (!closed && (c.disabledDuring || (c.axis && c.axis !== 'all'))) return null;
   // A missed rollover can leave several weeks in one counter. Only recover a
   // single, well-observed tail with dated post-reset samples inside the last window.
@@ -32,11 +28,13 @@ function observed(c, win, closed) {
     if (!refill || !paired || span < 0.2 - 1e-9 || !(first.t >= c.endedAt - duration[win] - 60_000 && last.t <= c.endedAt)) return null;
   }
   const completeLegacy = c.complete && c.windowStartedAt == null && !first;
-  if (closed && !refill && positive(total) && used >= 0.5 && used <= 1
-    && (fromStart || completeLegacy || (first?.util <= 0.01 && first.tokens <= total * 0.02))) return total / used;
+  const whole = fromStart || completeLegacy || (first?.util <= 0.01 && first.tokens <= total * 0.02);
+  if (closed && !refill && whole) {
+    if (last?.util >= 0.5 && positive(last.tokens)) return last.tokens / last.util;
+    if (!last && positive(total) && used >= 0.5 && used <= 1) return total / used;
+  }
   if (paired) return delta / span;
-  if (!closed && !refill && fromStart && positive(total) && used >= TANK_MIN_UTIL && used < 1
-    && first?.util > 0 && first.t - c.startedAt <= 60_000 && first.t >= c.startedAt) return total / used;
+  if (!closed && !refill && fromStart && last?.util >= TANK_MIN_UTIL && last.util < 1 && positive(last.tokens)) return last.tokens / last.util;
   // Older exports have only an aggregate. Never divide an unobserved reset tail.
   return positive(c.est) && !c.samples?.length ? c.est : null;
 }
@@ -66,14 +64,18 @@ function reading(am, row, win) {
   const history = am.capacityHistory(a, win, { report: true });
   const stats = reportStats(history, win);
   const open = a.remote ? a.remoteOpen?.[win] : am.capacity.openCycle(a.name, win);
-  const used = am._windowUtilization(a, win);
+  let used = am._windowUtilization(a, win);
   // Older linked pools omit these flags, so their live window cannot be shown eligible.
-  const eligible = open && a.enabled !== false
+  // A link can keep its last snapshot past a reset. Its window must still be running.
+  const now = Date.now();
+  const openStart = open?.windowStartedAt ?? open?.startedAt;
+  const expired = a.remote && !(Number.isFinite(openStart) && openStart + duration[win] > now);
+  const eligible = open && a.enabled !== false && !expired
     && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true));
   // Percentages count every pool's use of an account, while each window counts
   // only its own pool's tokens. Without proof the uses are separate, withhold Current.
   // A pool's own window start can be later than the reset, so use the reset when known.
-  const now = Date.now();
+  if (expired) used = null;
   const since = Number.isFinite(open?.windowStartedAt) ? Math.min(open.windowStartedAt, open.startedAt)
     : (open?.startedAt ?? now) - duration[win];
   const sharedUse = row.group.some(i => {
@@ -88,7 +90,9 @@ function reading(am, row, win) {
   });
   const owned = a.remote || (open && am.capacityOwnedBy(a, open));
   const current = eligible && owned && !sharedUse ? observed(open, win, false) : null;
-  return { current, used, stats, open, history };
+  // Measurements exist, but nothing yet proves they belong to this account.
+  const unproven = !history.length && am.capacityHistory(a, win).some(c => c.axis === 'all');
+  return { current, used, stats, open, history, unproven };
 }
 
 export function capacityReport(am, row, win) {
@@ -121,8 +125,8 @@ export function capacityBilling(config, am, row) {
     const mark = currencyMark(currency);
     const tier = cadence && currency === 'USD' && local?.plan?.tier && local.plan.priceUsd === price && local.plan.billingMonths === period[0]
       ? `${local.plan.tier} ${cadence[0].toUpperCase()} ` : '';
-    const quote = isRenewalQuote(active[0]) ? 'quote ' : '';
-    return { plan: `${tier}${quote}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, quote: !!quote };
+    const renewal = isRenewalQuote(active[0]) ? 'renews ' : '';
+    return { plan: `${tier}${renewal}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, renewal: !!renewal };
   }
   // Legacy local settings are monthly estimates, not evidence of a linked invoice.
   if (a.remote || !isClaudeOAuthAccount(a) || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };

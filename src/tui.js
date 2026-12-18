@@ -925,16 +925,17 @@ function protectedNoteWidth(am, accounts) {
  *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
  *  provider past its reset stamp is still refused and must not read "active". */
 /** Capacity cost in the plan currency, not a usage charge or currency conversion. */
-function pricePerMTokens({ monthly, mark, quote, est }, { weeklyTokens, livePrice }) {
+function pricePerMTokens({ monthly, mark, renewal, est }, { weeklyTokens, livePrice }) {
   if (!Number.isFinite(monthly) || monthly < 0) return '--';
   if (!(weeklyTokens > 0)) return 'no data';
   const perM = monthly / (weeklyTokens * (30.44 / 7) / 1e6);
   if (!Number.isFinite(perM)) return '--';
   const amount = perM >= 0.1 ? perM.toFixed(2) : Number(perM.toPrecision(2)).toString();
-  return mark + amount + (livePrice ? ' live' : '') + (quote ? ' quote' : '') + (est ? ' est' : '');
+  return mark + amount + (livePrice ? ' live' : '') + (renewal ? ' renews' : '') + (est ? ' est' : '');
 }
 
-function historyReason({ history, open }, win) {
+function historyReason({ history, open, unproven }, win) {
+  if (unproven) return 'unproven';
   if (history.length) return history.every(c => c.axis !== 'all') ? 'old count' : 'no sample';
   if (win === 'ses') return 'first 5h';
   const start = open?.windowStartedAt;
@@ -4723,11 +4724,11 @@ export class TUI {
       'Tokens ÷ quota used, or changes between readings after a reset or late start',
       'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
       'N counts measured windows, not polls. * combines laptop and cloud usage',
-      'Old count excludes pre-2026-11-06 data. No sample = insufficient evidence',
+      'Old count = pre-2026-11-06 data. No sample = too little. Unproven = owner unknown',
       'Tokens = processed tokens (provider-native), including cache reads and writes',
       'Different tokenizers and workloads make provider comparisons approximate',
       'Cost/1M = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)',
-      'Live = first estimate. Quote = renewal price only. Est = default plan price',
+      'Live = first estimate. Renews = next renewal price, not this period. Est = default price',
       'Plan = renewal or recorded price. ? = missing terms. No data = no weekly basis',
     ];
     if (rows.some(r => r.note)) legend.push('5h only: weekly = 5h × 33.6. N and % are 5h. Est uses Med-3. Peaks vary');

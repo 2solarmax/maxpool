@@ -116,6 +116,15 @@ export function median(arr) {
   return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
 
+/** The readings after the last refill. A fall of two points or more is a refill;
+ *  one point is percentage rounding between neighbouring readings. Exports apply this
+ *  before thinning, so a compressed list never hides a refill from a linked report. */
+export function afterRefill(samples) {
+  const all = Array.isArray(samples) ? samples : [];
+  const drop = all.findLastIndex((s, i) => i > 0 && s?.util <= all[i - 1]?.util - 0.02 + 1e-9);
+  return drop > 0 ? { samples: all.slice(drop), refill: true } : { samples: all, refill: false };
+}
+
 /** Keep `max` evenly spaced samples (first and last always survive). */
 function thin(samples, max = MAX_SAMPLES_PER_CYCLE) {
   if (samples.length <= max) return samples;
@@ -353,6 +362,7 @@ export class CapacityLedger {
       l.appliedDrains = new Set(Array.isArray(payload.appliedDrains) ? payload.appliedDrains : []);
       for (const [name, rec] of Object.entries(payload.accounts || {})) {
         const a = { ses: { open: null, closed: [] }, wk: { open: null, closed: [] }, days: {} };
+        if (typeof rec.identity === 'string') a.identity = rec.identity;
         for (const w of ['ses', 'wk']) {
           if (rec[w]?.open) a[w].open = JSON.parse(JSON.stringify(rec[w].open));
           // Tokens restored without an owner may belong to an earlier account with this name.
@@ -406,16 +416,28 @@ export class CapacityLedger {
         wk: { open: rec.wk.open ? JSON.parse(JSON.stringify(rec.wk.open)) : null, closed: rec.wk.closed.slice() },
         days: Object.fromEntries(Object.entries(rec.days).map(([d, v]) => [d, { ...v }])),
         ...(rec.cacheHistory ? { cacheHistory: structuredClone(rec.cacheHistory) } : {}),
+        ...(rec.identity ? { identity: rec.identity } : {}),
       };
     }
     const ownerCache = Object.fromEntries([...this._ownerCache].map(([key, history]) => [key, structuredClone(history)]));
     return { schemaVersion: SCHEMA_VERSION, accounts, poolCacheSource: this.poolCacheSource, legacyCacheImportComplete: this.legacyCacheImportComplete, ...(this._ownerCache.size ? { ownerCache } : {}), ...(this.appliedDrains.size ? { appliedDrains: [...this.appliedDrains] } : {}) };
   }
 
+  /** Unstamped windows under a name belong to the first identity bound to it here.
+   *  Binding never moves, so a replacement under the same name cannot claim them. */
+  bindIdentity(name, key) {
+    const rec = this._accounts.get(name);
+    if (rec && typeof key === 'string' && !rec.identity) rec.identity = key;
+  }
+
+  identityOf(name) { return this._accounts.get(name)?.identity ?? null; }
+
   _rec(name) {
     let r = this._accounts.get(name);
     if (!r) {
       r = { ses: { open: null, closed: [] }, wk: { open: null, closed: [] }, days: {} };
+      const identity = this.identityFor?.(name);
+      if (typeof identity === 'string') r.identity = identity;
       this._accounts.set(name, r);
     }
     return r;
@@ -596,6 +618,13 @@ export class CapacityLedger {
       // The fold ALSO takes the tail's tank reading if the prior row lacks one —
       // same boundary, same window, so the later reading is simply fresher.
       prev.tokens += open.tokensSoFar;
+      if (prev.owner !== undefined || open.owner !== undefined) {
+        const owners = [prev.owner, ...(prev.otherOwners || []), open.owner, ...(open.otherOwners || [])];
+        if (owners.some(k => typeof k !== 'string')) { prev.owner = null; prev.otherOwners = []; } else {
+          const [first, ...rest] = [...new Set(owners)];
+          prev.owner = first; prev.otherOwners = rest;
+        }
+      }
       if (prev.finalUtilization == null && finalUtilization != null) prev.finalUtilization = finalUtilization;
       rec[window].open = null;
       return prev;
@@ -823,19 +852,20 @@ export class CapacityLedger {
     const closed = (this._accounts.get(name)?.[window]?.closed || []).slice(-limit);
     return closed.map(c => {
       const e = cycleEstimate(c);
+      const tail = afterRefill(c.samples);
       const o = {
         startedAt: c.startedAt, endedAt: c.endedAt, resetAt: c.resetAt ?? null,
         axis: c.axis ?? 'io',
         tokens: c.tokens, complete: c.complete, disabledDuring: Boolean(c.disabledDuring),
         ...(c.partialReason ? { partialReason: c.partialReason } : {}),
-        ...(c.spansRefill ? { spansRefill: true } : {}),
+        ...(c.spansRefill || tail.refill ? { spansRefill: true } : {}),
         ...(Number.isFinite(c.finalUtilization) ? { finalUtilization: c.finalUtilization } : {}),
         ...(c.windowStartedAt != null ? { windowStartedAt: c.windowStartedAt } : {}),
         ...(e && e.method === 'slopes' ? { est: Math.round(e.tokens) } : {}),
-        // Reports only. Legacy windows have no stamp and therefore no flag.
-        ...(owned && c.owner !== undefined ? { owned: Boolean(owned(c)) } : {}),
+        // Reports only: whether this pool proved the window belongs to the account.
+        ...(owned ? { owned: Boolean(owned(c)) } : {}),
       };
-      if (c.samples?.length) o.samples = thin(c.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util }));
+      if (tail.samples.length) o.samples = thin(tail.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util }));
       return o;
     });
   }
@@ -852,15 +882,16 @@ export class CapacityLedger {
     // demanding three drops a 2-segment open week (the exporter's own live estimate
     // would be withheld for no reason — the consumer falls back to absolute anyway).
     const est = segmentSlopes(o.samples || []);
+    const tail = afterRefill(o.samples);
     return {
       startedAt: o.startedAt,
-      disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset),
+      disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset || tail.refill),
       ...(owned ? { owned: Boolean(owned(o)) } : {}),
       ...(o.windowStartedAt != null ? { windowStartedAt: o.windowStartedAt } : {}),
       tokensSoFar: o.tokensSoFar,
       ...(Number.isFinite(o.peakUtilization) ? { peakUtilization: o.peakUtilization } : {}),
       ...(est.length >= 2 ? { est: Math.round(median(est)) } : {}),
-      ...(o.samples?.length ? { samples: thin(o.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util })) } : {}),
+      ...(tail.samples.length ? { samples: thin(tail.samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util })) } : {}),
     };
   }
 
@@ -899,7 +930,8 @@ export class CapacityLedger {
         const current = after[window]?.open, prior = before[window]?.open;
         if (!current) continue;
         const tokens = current.tokensSoFar - (prior?.startedAt === current.startedAt ? prior.tokensSoFar : 0);
-        if (tokens > 0) delta[window] = { startedAt: current.startedAt, lastAccrualAt: current.lastAccrualAt, tokens };
+        if (tokens > 0) delta[window] = { startedAt: current.startedAt, lastAccrualAt: current.lastAccrualAt, tokens,
+          owner: typeof current.owner === 'string' ? current.owner : null, otherOwners: current.otherOwners || [] };
       }
       for (const [day, value] of Object.entries(after.days || {})) {
         const tokens = value.tokens - (before.days?.[day]?.tokens || 0);
@@ -952,8 +984,12 @@ export class CapacityLedger {
         if (!isRecord(change) || !validCounter(change.tokens) || !Number.isFinite(change.startedAt)
           || (change.lastAccrualAt != null && !Number.isFinite(change.lastAccrualAt))) throw new InvalidCapacityDrain('Invalid capacity window drain');
         if (!open || change.startedAt !== open.startedAt) continue;
+        // Different or unknown owners leave the merged window unproven for reports.
+        const owners = [open.owner, ...(open.otherOwners || []), change.owner, ...(Array.isArray(change.otherOwners) ? change.otherOwners : [])];
+        const known = owners.every(k => typeof k === 'string') ? [...new Set(owners)] : null;
         rec[window] = { ...rec[window], open: { ...open, tokensSoFar: open.tokensSoFar + change.tokens,
-          lastAccrualAt: Math.max(open.lastAccrualAt || 0, change.lastAccrualAt || 0) } };
+          lastAccrualAt: Math.max(open.lastAccrualAt || 0, change.lastAccrualAt || 0),
+          owner: known ? known[0] : null, otherOwners: known ? known.slice(1) : [] } };
       }
       if (changes.days != null) {
         if (!isRecord(changes.days)) throw new InvalidCapacityDrain('Invalid capacity day drain');

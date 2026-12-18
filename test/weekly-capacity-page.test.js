@@ -9,7 +9,7 @@ import { TUI } from '../src/tui.js';
 
 const SEVEN_D = 7 * 86400_000;
 
-const oauth = (name = 'a1') => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
+const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `uuid-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 
 function amWith(name = 'kira') {
   const am = new AccountManager([oauth(name)], 0.90);

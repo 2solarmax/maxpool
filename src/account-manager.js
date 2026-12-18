@@ -987,6 +987,7 @@ export class AccountManager {
     // CAPACITY LEDGER (2026-08-22): observed tokens per completed window cycle, so
     // "true capacity" is comparable across providers. Restored from state on boot.
     this.capacity = new CapacityLedger();
+    this._bindCapacityIdentity();
     this.routingService = new RoutingServiceAnalytics();
     this.placementCounts = { since: Date.now(), observed: 0, comparable: 0, disagreed: 0, successful: 0, failed: 0 };
     this.placementTanks = new WeakMap();
@@ -6826,6 +6827,7 @@ export class AccountManager {
     const floorOverride = this.capacity?._readFloorOverride ?? null;
     this.capacity = CapacityLedger.fromSerialized(payload);
     this.capacity._readFloorOverride = floorOverride;
+    this._bindCapacityIdentity();
     // Partial is keyed on MAXPOOL'S OWN downtime, NEVER on the account's last request:
     // an account parked >10min mid-cycle is normal fleet rotation, and keying on its
     // last request discarded valid observations on every reload (red-team F3). The
@@ -6942,23 +6944,44 @@ export class AccountManager {
     // Placement retains its legacy alias lookup during this reporting change.
     let local = [];
     for (const x of group.filter(y => !report || !y.remote)) {
-      const own = c => !report || c.owner === undefined || this.capacityOwnedBy(x, c);
-      local = mergeCycles(local, this.capacity.closedCycles(x.remote?.remoteName || x.name, window).filter(own));
+      const name = x.remote?.remoteName || x.name;
+      const own = c => !report || this.capacityOwnedBy(x, c, name);
+      local = mergeCycles(local, this.capacity.closedCycles(name, window).filter(own));
     }
     let remote = [];
     for (const x of group) {
       if (!x.remote || !Array.isArray(x.remoteCycles?.[window])) continue;
-      remote = mergeCycles(remote, x.remoteCycles[window].filter(c => !report || c.owned !== false));
+      // A linked report counts only windows its own pool proved belong to the account.
+      remote = mergeCycles(remote, x.remoteCycles[window].filter(c => !report || c.owned === true));
     }
     return mergeCycles(local, remote);
   }
 
-  /** Whether every identity that added tokens to a stamped local window is this row's.
-   *  Unstamped closed windows predate stamps and stay usable; an unstamped open window
-   *  may have begun under a different account with the same name, so it needs a stamp. */
-  capacityOwnedBy(account, cycle) {
-    const keys = new Set(this._localCacheKeys(account));
+  /** Whether every identity that added tokens to a window is this row's. A window from
+   *  before stamps belongs to the identity bound to its name (bound once, at the first
+   *  boot or accrual after this change). A name alone is never identity evidence. */
+  capacityOwnedBy(account, cycle, name = account.name) {
+    const keys = new Set(this._capacityIdentityKeys(account));
+    if (!keys.size) return false;
+    if (cycle.owner === undefined) return keys.has(this.capacity.identityOf(name));
     return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
+  }
+
+  /** History saved before owner stamps belongs to the account configured under each
+   *  name when it is first bound. A name reused before that boot cannot be detected. */
+  _bindCapacityIdentity() {
+    const identityFor = name => {
+      const a = this.accounts.find(x => !x.remote && x.name === name);
+      return a ? this._capacityIdentityKeys(a)[0] : null;
+    };
+    this.capacity.identityFor = identityFor;
+    for (const a of this.accounts) if (!a.remote) this.capacity.bindIdentity(a.name, identityFor(a.name));
+  }
+
+  _capacityIdentityKeys(account) {
+    const known = nativeCodexOwnerIdentity(account) || accountIdentity(account)
+      || (account.type === 'apikey' && account.credential);
+    return known ? this._localCacheKeys(account) : [];
   }
 
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with

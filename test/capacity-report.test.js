@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
 import { AccountManager } from '../src/account-manager.js';
+import { CapacityLedger } from '../src/capacity-ledger.js';
 import { TUI } from '../src/tui.js';
 
 const week = 7 * 86400e3, now = Date.now();
@@ -34,7 +35,7 @@ const codex = lines => lines.find(line => line.includes('Codex'));
 test('provider namesakes never share a capacity history or location', () => {
   const am = mirror([], { startedAt: now, windowStartedAt: now, est: 6e9 },
     [{ name: 'shared', type: 'oauth', accountUuid: 'first' }]);
-  am.capacity.accrue('shared', { input: 9e9 }, now - week);
+  am.accrueCapacity(0, { input: 9e9 }, now - week);
   am.capacity.closeCycle('shared', 'wk', now, { finalUtilization: 1 });
   const row = codex(page(am));
   assert.match(row, /cloud.*6\.0B\s+@50%\s+1st wk/);
@@ -140,6 +141,62 @@ test('laptop-first usage and two mirrors count as shared, but an expired snapsho
   assert.doesNotMatch(codex(page(two)), /4\.0B/);
 });
 
+test('legacy history follows the first bound identity, never a later namesake or an old link', () => {
+  const am = new AccountManager([{ name: 'legacy', type: 'oauth', accountUuid: 'first' }], 0.9);
+  am.capacity.accrue('legacy', { input: 4e9 }, now - week, ['wk']);
+  am.capacity.closeCycle('legacy', 'wk', now, { finalUtilization: 1 });
+  assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/);
+  am.removeAccount(0);
+  am.addAccount({ name: 'legacy', type: 'oauth', accountUuid: 'second' });
+  am.restoreCapacityState(am.capacity.serialize());
+  assert.doesNotMatch(page(am).find(l => l.includes('legacy ')), /4\.0B/);
+  const noProof = mirror([{ ...cycle, owned: undefined }]);
+  noProof.accounts[0].remoteCycles.wk[0].owned = undefined;
+  assert.doesNotMatch(codex(page(noProof)), /4\.0B/);
+  const unnamed = new AccountManager([{ name: 'anon', type: 'oauth' }], 0.9);
+  unnamed.accrueCapacity(0, { input: 4e9 }, now - week);
+  unnamed.capacity.closeCycle('anon', 'wk', now, { finalUtilization: 1 });
+  assert.doesNotMatch(page(unnamed).find(l => l.includes('anon')), /4\.0B/, 'a name alone is not identity');
+});
+
+test('folded tails, handoffs, refills and expired snapshots keep their evidence', () => {
+  const am = new AccountManager([{ name: 'fold', type: 'oauth', accountUuid: 'one' }], 0.9);
+  am.accrueCapacity(0, { input: 1e9 }, now - week);
+  am.capacity.closeCycle('fold', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  am.capacity.accrue('fold', { input: 1 }, now, ['wk'], 'other');
+  am.capacity.closeCycle('fold', 'wk', now, { resetAt: now });
+  assert.equal(am.getStatus().accounts[0].cycles.wk.at(-1).owned, false);
+  const before = am.capacity.serialize();
+  am.accrueCapacity(0, { input: 1e6 }, now + 1);
+  const after = am.capacity.serialize();
+  after.accounts.fold.wk.open.owner = 'another-worker';
+  const merged = new AccountManager([{ name: 'fold', type: 'oauth', accountUuid: 'one' }], 0.9);
+  merged.restoreCapacityState(before);
+  merged.capacity.applyDrain(CapacityLedger.drainDelta(before, after));
+  assert.equal(merged.getStatus().accounts[0].open.wk.owned, false);
+  const ledger = new CapacityLedger();
+  ledger.accrue('r', { input: 1 }, now - 1000, ['wk'], 'k');
+  const readings = [0, 1, 2, 3, 4, 5, 6, 7, 3, 8, 9, 10, 11, 12, 13, 14, 15];
+  readings.forEach((u, i) => { ledger.openCycle('r', 'wk').tokensSoFar = (i + 1) * 1e6; ledger.noteUtilizationObserved(now + i, [{ name: 'r', window: 'wk', utilization: u / 100 }]); });
+  const exported = ledger.exportOpenCycle('r', 'wk', () => true);
+  assert.equal(exported.peakReset, true);
+  assert.equal(exported.samples[0].util, 0.03);
+  const stale = mirror([], { startedAt: now - 2 * week, windowStartedAt: now - 2 * week, tokensSoFar: 3e9,
+    peakUtilization: 0.5, samples: [{ t: now - 2 * week, tokens: 3e9, util: 0.5 }] });
+  assert.match(codex(page(stale)), /--\s+1st wk|--\s+no week yet|--\s+\S+/);
+  assert.doesNotMatch(codex(page(stale)), /@50%|6\.0B/);
+});
+
+test('a live estimate uses tokens recorded with its percentage', () => {
+  const am = new AccountManager([{ name: 'paired', type: 'oauth', accountUuid: 'paired' }], 0.9);
+  am.accrueCapacity(0, { input: 1e8 }, now);
+  const o = am.capacity.openCycle('paired', 'wk');
+  o.windowStartedAt = o.startedAt;
+  am.capacity.noteUtilizationObserved(now, [{ name: 'paired', window: 'wk', utilization: 0.1 }]);
+  am.accrueCapacity(0, { input: 1e8 }, now + 1);
+  assert.match(page(am).find(l => l.includes('paired ')), /1\.0B/);
+});
+
 test('a small refill never pairs readings from two tanks', () => {
   const am = mirror([{ ...cycle, tokens: 3e9, est: 9e9, samples: [
     { t: now - week, tokens: 0, util: 0 }, { t: now - 5000, tokens: 2e9, util: 0.08 },
@@ -180,8 +237,9 @@ test('private cadence and currency determine cost, including first-week accounts
   const configured = new AccountManager([{ type: 'oauth', provider: 'anthropic', name: 'set', accountUuid: 'set',
     plan: { priceUsd: 300, billingMonths: 3 } }], 0.9);
   assert.match(page(configured).find(l => l.includes('set ')), /\$300\/qtr/);
-  const quote = registry(t, [{ cycle: 'monthly', renew_price: 100, currency: 'USD' }]);
-  assert.match(codex(page(am, quote)), /quote \$100\/mo/);
+  const renewal = registry(t, [{ cycle: 'monthly', price: 80, renew_price: 100, currency: 'USD' }]);
+  assert.match(codex(page(am, renewal)), /renews \$100\/mo.*renews/);
+  assert.doesNotMatch(codex(page(am, registry(t, [{ cycle: 'monthly', price: 100, renew_price: 100, currency: 'USD' }]))), /renews/);
   const euro = { cycle: 'annual', currency: 'EUR', price: 1200 };
   assert.match(codex(page(am, registry(t, [euro]))), /€1200\/yr.*€0\.023/);
   assert.doesNotMatch(codex(page(am, registry(t, [euro], 'another'))), /€|\$/);
