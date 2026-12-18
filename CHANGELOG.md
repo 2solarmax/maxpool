@@ -5,6 +5,29 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.145] - 2026-12-17
+
+### Changed
+
+- Reproduce a Codex stream error on a pinned cloud turn
+- Check negotiated search safety and single-pin recovery across linked workers
+- Exercise timeout retry and cloud-local recovery across the replay boundary
+- Cover negotiated recovery after a cloud refusal and after its own ping
+- Exercise a timed-out legacy alternate and a current peer on separate links
+- Cover refresh after search, disabled tools and refused replay
+- Cover an expired credential reported in a spent response after rotation
+
+### Fixed
+
+- Let a linked pool move a Codex 502 that came before any output
+- Allow one safe move per linked Codex 502 and keep the client alive through it
+- Keep linked Codex recovery to one alternate and avoid replaying hosted searches
+- Distinguish a busy pin from an unreadable compressed request
+- Carry the final retry to the alternate and preserve cloud-owned recovery
+- Require the receiving pool to honor the last attempt and log completed recoveries
+- Preserve a refreshed account without repeating a spent turn or search
+- Keep a rotated account when a stale credential is rejected
+
 ## [1.24.144] - 2026-12-17
 
 ### Changed
