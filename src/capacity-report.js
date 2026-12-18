@@ -12,7 +12,10 @@ const positive = n => Number.isFinite(n) && n > 0;
 // Difference the paired observations, never a post-refill % against lifetime tokens.
 function observed(c, win, closed) {
   // A linked pool marks its refill, because thinning can hide the drop itself.
-  const exported = Number.isFinite(c.refillAt) ? (c.samples || []).filter(s => s.t >= c.refillAt) : c.samples;
+  const r = c.refillReading;
+  const exported = Number.isFinite(c.refillAt)
+    ? [...(r && Number.isFinite(r.t) ? [r] : []), ...(c.samples || []).filter(s => s.t > c.refillAt)]
+    : c.samples;
   const { samples, refill: dropped } = afterRefill(exported);
   const first = samples[0], last = samples.at(-1);
   const total = closed ? c.tokens : c.tokensSoFar;

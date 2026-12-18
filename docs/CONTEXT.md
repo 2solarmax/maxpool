@@ -34,7 +34,7 @@ that boot cannot be detected. A window open at upgrade stays unproven.
 Linked windows carry an owned flag computed on their own pool, never owner keys;
 reports skip flagless history from older pools, and snapshots and quota readings
 past their reset.
-Exports add a report-only refill marker; placement data is unchanged. Live estimates use the tokens
+Exports add report-only refill fields; placement samples and flags are unchanged. Live estimates use the tokens
 recorded with the latest reading. Current stays blank while another pool's window
 for that account is active. Default Claude prices are est; renewal amounts that differ
 from the paid amount are marked renews.

@@ -204,7 +204,8 @@ test('folded tails, handoffs, refills and expired snapshots keep their evidence'
   readings.forEach((u, i) => { ledger.openCycle('r', 'wk').tokensSoFar = (i + 1) * 1e6; ledger.noteUtilizationObserved(now + i, [{ name: 'r', window: 'wk', utilization: u / 100 }]); });
   const exported = ledger.exportOpenCycle('r', 'wk', () => true);
   assert.equal(exported.peakReset, false, 'placement data is unchanged');
-  assert.equal(exported.samples.find(s => s.t === exported.refillAt).util, 0.03, 'the refill reading survives thinning');
+  assert.equal(exported.refillReading.util, 0.03, 'the refill reading is reported separately');
+  assert.equal(exported.samples.length, 16, 'placement samples keep the usual thinning');
   const stale = mirror([], { startedAt: now - 2 * week, windowStartedAt: now - 2 * week, tokensSoFar: 3e9,
     peakUtilization: 0.5, samples: [{ t: now - 2 * week, tokens: 3e9, util: 0.5 }] });
   assert.match(codex(page(stale)), /cloud\s+--\s+--\s+1st wk/);
