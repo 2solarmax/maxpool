@@ -1438,12 +1438,14 @@ async function forwardRequest(
       body = pre.body;
       // In place: the outer handler keeps reading this object after we return.
       requestInfo.imagesRepaired = true;
-      canRetryBufferedBody = canRetryBufferedBody || body.length <= retryConfig.maxRetryBufferBytes;
+      // Never re-arm a retry that was switched off on purpose (a spent Codex replay).
+      if (!requestInfo.codexReplayUsed) canRetryBufferedBody = canRetryBufferedBody || body.length <= retryConfig.maxRetryBufferBytes;
       markDamagedImageSession(imageKey);
       console.log(`[Maxpool] Replaced ${pre.replaced} unreadable image(s) before sending [sess ${String(imageKey).slice(0, 8)}]`);
-    } else {
-      damagedImageSessions.delete(imageKey);   // history no longer carries one (e.g. after /compact)
     }
+    // A clean body does not clear the latch: a sibling request on the same session header
+    // (a subagent, a title call) carries no image, and clearing would make the next main
+    // turn pay a rejected send again. The bounded set ages the key out.
   }
 
   // ALSO repairs a transcript maxpool predicts Anthropic will reject (a provider web
