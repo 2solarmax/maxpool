@@ -220,6 +220,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-17 · #14 — Make Wi-Fi name access explicit
+
+CoreWLAN can return access points with no names. A saved list alone cannot tell which are nearby. Distinguish unreadable names from a scan with no matches, ask for Location access only from the menu, and verify from Maxbar itself without joining. Never infer a saved name from an anonymous scan result.
+
 ### 2026-12-16 · #13 — Separate Wi-Fi loss from tunnel failures
 
 A VPN can change the internet route without disconnecting Wi-Fi. Count failed probes only on a stable path, identify tethering from the physical router, and recheck before automatic joins. Match saved names against the full scan first: directed scans can return nothing even for a visible saved network. Keep preferences and network names local.

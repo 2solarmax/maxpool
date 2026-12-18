@@ -28,6 +28,13 @@ struct WiFiPath: Equatable, Sendable {
     /// running over the phone still counts as being on the phone.
     var isPhone: Bool { associated && router?.hasPrefix("172.20.10.") == true }
 
+    // A named candidate might be the failed link itself. This does not apply
+    // when leaving the phone or when there is no association to retry.
+    var networkName: String? = nil  // local only; part of the path equality checks
+    var canTrySavedWiFi: Bool {
+        !associated || isPhone || networkName?.isEmpty == false
+    }
+
     var viaTunnel: Bool {
         guard let route else { return false }
         return ["utun", "ipsec", "ppp", "tun", "tap"].contains { route.hasPrefix($0) }
@@ -78,6 +85,48 @@ struct OutageGate {
             return
         }
         failures = path == after ? failures + 1 : 1
+    }
+}
+
+func discoveryCount(_ count: Int, incomplete: Bool) -> String {
+    "Saved networks found: \(count)" + (incomplete ? " (partial search)" : "")
+}
+
+/// Both permissions are required. A blocked search is not an empty scan.
+func discoveryBlock(servicesEnabled: Bool, authorized: Bool) -> String? {
+    guard servicesEnabled else { return "Location Services is off. Maxbar can’t read Wi-Fi names" }
+    guard authorized else { return "Maxbar needs Location access to read Wi-Fi names" }
+    return nil
+}
+
+/// Channel and signal strength are shared by unrelated networks. Only the
+/// association itself can identify which network to hold back after an outage.
+func currentWiFiName(onPhone: Bool, associatedName: String?) -> String? {
+    guard !onPhone, let associatedName, !associatedName.isEmpty else { return nil }
+    return associatedName
+}
+
+/// An anonymous access point is not evidence that a specific saved network is nearby.
+struct WiFiDiscovery {
+    private(set) var seen: Set<String>
+    let unnamed: Int
+    private var unnamedDirected = false
+    var hasUnnamed: Bool { unnamed > 0 || unnamedDirected }
+    func namesUnavailable(matches: [String]) -> Bool {
+        matches.isEmpty && hasUnnamed
+    }
+
+    init(names: [String?]?) {
+        let named = (names ?? []).compactMap { $0 }.filter { !$0.isEmpty }
+        seen = Set(named)
+        unnamed = (names?.count ?? 0) - named.count
+    }
+
+    mutating func recordDirected(_ name: String?, requested: String) -> Bool {
+        guard let name, !name.isEmpty else { unnamedDirected = true; return false }
+        guard name == requested else { return false }
+        seen.insert(name)
+        return true
     }
 }
 
