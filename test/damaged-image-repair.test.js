@@ -47,7 +47,7 @@ test('a body with no unreadable image is returned untouched (null body)', () => 
 test('an unreadable image on a USER turn is replaced too', () => {
   const b = JSON.stringify({ messages: [{ role: 'user', content: [img(BAD), T('hi')] }] });
   const { body: fixed, replaced } = unit.replaceUnreadableImages(Buffer.from(b));
-  assert.equal(replaced, GOOD && 1);
+  assert.equal(replaced, 1);
   assert.equal(JSON.parse(fixed.toString()).messages[0].content[0].type, 'text');
 });
 
@@ -67,29 +67,58 @@ test('repair is idempotent', () => {
 const E1214 = JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', code: '1214',
   message: '[1214][messages[0].content[0].file must contain at least one of file_id, file_url, or file_data][fixture]' } });
 
-test('end to end: a provider 1214 is repaired and the same request is answered', async t => {
+async function rig(t) {
   const am = new AccountManager([], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } });
   am.loadConfigProviders([{ name: 'fixture', provider: 'zai', token: 'fixture' }]);
   const client = globalThis.fetch;
   const posts = [];
   const json = (data, status = 200) => new globalThis.Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+  const state = { reject: (b) => b.includes(BAD) };
   globalThis.fetch = async (url, init) => {
     if (!new URL(url).pathname.endsWith('/messages')) throw Error('unexpected network call');
     posts.push(String(init.body));
-    if (String(init.body).includes(BAD)) return json(JSON.parse(E1214), 400);
+    if (state.reject(String(init.body))) return json(JSON.parse(E1214), 400);
     return json({ id: 'msg_1', type: 'message', role: 'assistant', model: 'glm-5.4',
       content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } });
   };
   const proxy = createProxyServer(am, { proxy: { apiKey: 'fixture' }, queue: { enabled: false } });
   t.after(() => { globalThis.fetch = client; proxy.close(); proxy.closeAllConnections(); });
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
-  const res = await client(`http://127.0.0.1:${proxy.address().port}/v1/messages`, { method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-maxpool-api-key': 'fixture', 'x-maxpool-profile': 'all', 'x-maxpool-provider': 'zai' },
-    body: body() });
-  const out = await res.json();
-  assert.equal(res.status, 200, JSON.stringify(out));
+  const send = async (payload, session) => {
+    const headers = { 'content-type': 'application/json', 'x-maxpool-api-key': 'fixture', 'x-maxpool-profile': 'all', 'x-maxpool-provider': 'zai' };
+    if (session) headers['x-maxpool-session'] = session;
+    const res = await client(`http://127.0.0.1:${proxy.address().port}/v1/messages`, { method: 'POST', headers, body: payload });
+    return { status: res.status, out: await res.json() };
+  };
+  return { posts, send, state };
+}
+
+test('end to end: a provider 1214 is repaired and the same request is answered', async t => {
+  const { posts, send } = await rig(t);
+  const { status, out } = await send(body());
+  assert.equal(status, 200, JSON.stringify(out));
   assert.equal(out.content[0].text, 'ok');
   assert.equal(posts.length, 2, 'one rejected send, one repaired send');
   assert.ok(posts[0].includes(BAD), 'the first send carries the damaged image');
   assert.ok(!posts[1].includes(BAD) && posts[1].includes(GOOD), 'the repaired send drops only the damaged image');
+});
+
+test('end to end: a latched session is repaired before the first send on its next turn', async t => {
+  const { posts, send } = await rig(t);
+  assert.equal((await send(body(), 'sess-latched')).status, 200);
+  assert.equal(posts.length, 2);
+  assert.equal((await send(body(), 'sess-latched')).status, 200);
+  assert.equal(posts.length, 3, 'the second turn sends once');
+  assert.ok(!posts[2].includes(BAD), 'and that send is already repaired');
+});
+
+test('end to end: a 1214 with no unreadable image surfaces unchanged after one send', async t => {
+  const { posts, send, state } = await rig(t);
+  state.reject = () => true;
+  const clean = JSON.stringify({ model: 'claude-sonnet-5-5', max_tokens: 16, stream: false,
+    messages: [{ role: 'user', content: [img(GOOD), T('hi')] }] });
+  const { status, out } = await send(clean);
+  assert.equal(status, 400);
+  assert.match(JSON.stringify(out), /1214/);
+  assert.equal(posts.length, 1, 'nothing to repair, so nothing is resent');
 });

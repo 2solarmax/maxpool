@@ -24,10 +24,14 @@ stored image is no longer valid base64. Every upstream refuses a body that carri
 `[1214][messages[0].content[0].file must contain at least one of file_id, file_url, or file_data]`, which names no
 usable coordinate. Before this change that 400 reached the client and its retries resent the same history.
 
-`replaceUnreadableImages` replaces each unreadable image with a text note and keeps every other block, so the
-tool pairing and the rest of the conversation survive. It runs on either rejection, on any account type, once per
-request; the session is then latched so later turns are repaired before the first send. A damaged image is not
-the account's fault, so the attempt is released neutral.
+`replaceUnreadableImages` replaces each unreadable base64 image (top level or inside a tool result) with a text
+note and keeps every other block, so the tool pairing and the rest of the conversation survive. It runs once per
+request on the worker that calls the upstream, for Claude and GLM/Kimi accounts; Codex is not covered (its wording is
+not matched), and a pool link relays the serving worker's answer, so the serving worker must run this version. The
+session (its session header, else its affinity hash) is then latched in memory, so later turns are repaired before
+the first send; a restart costs one rejected send before it latches again. The attempt is released neutral only when
+a damaged image was found; otherwise the 400 surfaces unchanged with a log line. The z.ai wording is matched from one
+measured session; damaged `document` blocks are not covered.
 
 ## 2026-12-17 — one move after a linked Codex 502
 

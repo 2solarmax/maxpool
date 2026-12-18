@@ -1431,13 +1431,18 @@ async function forwardRequest(
 
   // A session whose history already carried an unreadable image: repair before sending,
   // so each later turn does not pay a rejected round-trip first.
-  if (retryCount === 0 && !requestInfo.imagesRepaired && requestInfo.sessionKey
-    && damagedImageSessions.has(requestInfo.sessionKey)) {
+  const imageKey = damagedImageKey(requestInfo);
+  if (retryCount === 0 && !requestInfo.imagesRepaired && imageKey && damagedImageSessions.has(imageKey)) {
     const pre = replaceUnreadableImages(body);
     if (pre.body) {
       body = pre.body;
-      requestInfo = { ...requestInfo, imagesRepaired: true };
-      console.log(`[Maxpool] Replaced ${pre.replaced} unreadable image(s) before sending [sess ${String(requestInfo.sessionKey).slice(0, 8)}]`);
+      // In place: the outer handler keeps reading this object after we return.
+      requestInfo.imagesRepaired = true;
+      canRetryBufferedBody = canRetryBufferedBody || body.length <= retryConfig.maxRetryBufferBytes;
+      markDamagedImageSession(imageKey);
+      console.log(`[Maxpool] Replaced ${pre.replaced} unreadable image(s) before sending [sess ${String(imageKey).slice(0, 8)}]`);
+    } else {
+      damagedImageSessions.delete(imageKey);   // history no longer carries one (e.g. after /compact)
     }
   }
 
@@ -3107,7 +3112,11 @@ async function forwardRequest(
       // 14 sessions, every one recovered, while two accounts showed 39/40 failed).
       // A damaged image in the client's history is the transcript's fault, not the account's.
       const unreadableImage = upstreamRes.status === 400 && !openAI && isUnreadableImageRejection(errorBody);
-      const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature' || unreadableImage;
+      const imageFix = unreadableImage && !requestInfo.imagesRepaired ? replaceUnreadableImages(body) : null;
+      if (unreadableImage && !imageFix?.body) {
+        console.log(`[Maxpool] Image rejection from "${account.name}" but no unreadable image to replace${requestInfo.imagesRepaired ? ' (already repaired)' : ''}; surfacing`);
+      }
+      const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature' || Boolean(imageFix?.body);
       accountManager.releaseAccount(lease, neutral
         ? { status: upstreamRes.status, error: errorType, neutral: true }
         : { status: upstreamRes.status, error: errorType });
@@ -3174,17 +3183,14 @@ async function forwardRequest(
 
       // UNREADABLE IMAGE REPAIR: replace the damaged images and resend on the same account.
       // One-shot per request; the session is latched so later turns are repaired up front.
-      if (unreadableImage && !requestInfo.imagesRepaired && canRepairBody && resendAllowed(requestInfo)) {
-        const fix = replaceUnreadableImages(body);
-        if (fix.body) {
-          markDamagedImageSession(requestInfo.sessionKey);
-          console.log(`[Maxpool] Replaced ${fix.replaced} unreadable image(s) in this session's history and retrying on "${account.name}" [sess ${String(requestInfo.sessionKey || '?').slice(0, 8)}]`);
-          return forwardRequest(
-            req, res, fix.body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
-            retryConfig, queueConfig, { ...requestInfo, imagesRepaired: true, repairCount: repairCount + 1 },
-            fix.body.length <= retryConfig.maxRetryBufferBytes, canQueueBufferedBody, excludedIndexes,
-          );
-        }
+      if (imageFix?.body && canRepairBody && resendAllowed(requestInfo)) {
+        markDamagedImageSession(damagedImageKey(requestInfo));
+        console.log(`[Maxpool] Replaced ${imageFix.replaced} unreadable image(s) in this session's history and retrying on "${account.name}" [sess ${String(damagedImageKey(requestInfo) || '?').slice(0, 8)}]`);
+        return forwardRequest(
+          req, res, imageFix.body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
+          retryConfig, queueConfig, { ...requestInfo, imagesRepaired: true, repairCount: repairCount + 1 },
+          imageFix.body.length <= retryConfig.maxRetryBufferBytes, canQueueBufferedBody, excludedIndexes,
+        );
       }
 
       // RECOVER-ON-CLAUDE (preferred over the provider pin below): the transcript
@@ -4738,7 +4744,7 @@ function reanchorOrphanedSystemMessages(messages) {
 // one of file_id, file_url, or file_data]". Measured on the owner's session: the same
 // body without the damaged images returned 200 from z.ai. The image cannot be recovered,
 // so it is replaced by a text note; every other block and the tool pairing stay.
-const UNREADABLE_IMAGE_NOTE = '[image removed: its stored data was damaged and could not be read]';
+const UNREADABLE_IMAGE_NOTE = '[image removed: its stored data was damaged and could not be read; if it matters, ask the user to share it again]';
 const damagedImageSessions = new Set();
 const DAMAGED_IMAGE_SESSIONS_MAX = 2000;
 
@@ -4759,6 +4765,10 @@ function isUnreadableImage(block) {
 }
 
 function replaceUnreadableImages(body) {
+  // Cheap guard: a body with no image block is never parsed (a latched session pays this
+  // on every turn, and most turns carry no image at all).
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  if (!raw.includes('"image"')) return { body: null, replaced: 0 };
   try {
     const json = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body));
     if (!Array.isArray(json?.messages)) return { body: null, replaced: 0 };
@@ -4779,10 +4789,18 @@ function replaceUnreadableImages(body) {
   }
 }
 
-function markDamagedImageSession(sessionKey) {
-  if (!sessionKey) return;
+// The latch key: the client's session header, else the conversation's affinity hash
+// (a bare `claude` sends no session header). In memory only: after a restart the first
+// turn pays one rejected send and latches again.
+function damagedImageKey(requestInfo) {
+  return requestInfo?.sessionKey || requestInfo?.affinityKey || null;
+}
+
+function markDamagedImageSession(key) {
+  if (!key) return;
+  damagedImageSessions.delete(key);   // refresh: least recently repaired leaves first
   if (damagedImageSessions.size >= DAMAGED_IMAGE_SESSIONS_MAX) damagedImageSessions.delete(damagedImageSessions.values().next().value);
-  damagedImageSessions.add(sessionKey);
+  damagedImageSessions.add(key);
 }
 
 /**
