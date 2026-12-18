@@ -3118,8 +3118,9 @@ async function forwardRequest(
       if (unreadableImage && !imageFix?.body) {
         console.log(`[Maxpool] Image rejection from "${account.name}" but no unreadable image to replace${requestInfo.imagesRepaired ? ' (already repaired)' : ''}; surfacing`);
       }
-      const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature' || Boolean(imageFix?.body);
-      accountManager.releaseAccount(lease, neutral
+      const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature';
+      const releaseNeutral = neutral || Boolean(imageFix?.body);
+      accountManager.releaseAccount(lease, releaseNeutral
         ? { status: upstreamRes.status, error: errorType, neutral: true }
         : { status: upstreamRes.status, error: errorType });
 
