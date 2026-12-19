@@ -1,0 +1,142 @@
+// Routing-settings redesign, stages 1 and 2: the screens say where each routing value comes
+// from, show the account's pause point instead of "5h full", say when a Claude row has no
+// 5-hour reading, report the cloud's values, and show the cross-provider table of the mode
+// in force. All display: test/routing-settings-baseline.test.js pins that no pick changes.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { TUI, __tuiTest } from '../src/tui.js';
+import { AccountManager } from '../src/account-manager.js';
+import { describeRoutingSettings, readReportedSettings, crossProviderTable, PROVIDERS } from '../src/routing-settings.js';
+
+const { strip } = __tuiTest;
+const HOUR = 3_600_000;
+const oauth = (name, extra = {}) => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + HOUR, ...extra });
+const glm = (name, extra = {}) => ({ name, type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://x', profiles: ['all'], priority: 10, ...extra });
+const kimi = (name, extra = {}) => ({ name, type: 'provider', provider: 'kimi', authToken: 'k', upstream: 'http://x', profiles: ['all'], priority: 20, ...extra });
+const tuiFor = (am) => new TUI({ accountManager: am, config: { proxy: { port: 3456 } }, saveConfig: async () => {} });
+const detail = (am) => tuiFor(am)._renderRoutingDetail(80).map(strip);
+const row = (am, i) => strip(tuiFor(am)._renderAcct(i, 11, true, false, true, 240));
+
+test('every setting reads "default" on a fresh pool, "local" once changed, "env" when forced', () => {
+  const fresh = describeRoutingSettings(new AccountManager([], 0.9, {}), {}, {});
+  for (const k of ['mode', 'claudeToGlm', 'claudeToKimi', 'chatgptSessions', 'busyWaitMs', 'weeklyAware', 'pausePoint']) {
+    assert.equal(fresh[k].source, 'default', k);
+  }
+  assert.equal(fresh.mode.value, 'sticky');
+  assert.equal(fresh.claudeToGlm.value, 'never');
+  const set = describeRoutingSettings(new AccountManager([], 0.85, {
+    routingMode: 'balance', providers: { zai: { claudeFallback: 'when-exhausted' } }, weeklyAwareScoring: false,
+  }), {}, { MAXPOOL_STICKY_BUSY_BUDGET_MS: '0' });
+  assert.deepEqual(set.mode, { value: 'balance', source: 'local' });
+  assert.deepEqual(set.claudeToGlm, { value: 'when-exhausted', source: 'local' });
+  assert.deepEqual(set.claudeToKimi, { value: 'never', source: 'default' });
+  assert.deepEqual(set.weeklyAware, { value: false, source: 'local' });
+  assert.deepEqual(set.pausePoint, { value: 0.85, source: 'local' });
+  assert.deepEqual(set.busyWaitMs, { value: 0, source: 'env' });
+});
+
+test('an unset g follows the legacy policy it inherits, and says the value is local', () => {
+  const s = describeRoutingSettings(new AccountManager([], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'always' }), {}, {});
+  assert.deepEqual(s.claudeToGlm, { value: 'always', source: 'local' });
+});
+
+test('the cloud reports its settings in its status; an older pool reports none', () => {
+  const status = new AccountManager([oauth('a1')], 0.95, { routingMode: 'sticky' }).getStatus();
+  assert.equal(status.routingSettings.version, 1);
+  assert.deepEqual(status.routingSettings.pausePoint, { value: 0.95, source: 'local' });
+  const read = readReportedSettings(status);
+  assert.deepEqual(read.pausePoint, { value: 0.95, source: 'local' });
+  assert.equal(readReportedSettings({}), null, 'an older pool sends no settings');
+  assert.equal(readReportedSettings({ routingSettings: { version: 2 } }), null, 'a version this build does not read');
+  const odd = readReportedSettings({ routingSettings: { version: 1, claudeToGlm: { value: 'sometimes', source: 'local' }, mode: { value: 'sticky', source: 'mystery' } } });
+  assert.equal(odd.claudeToGlm, null, 'an unknown value is not shown as if it were one');
+  assert.equal(odd.mode, null, 'an unknown source is not shown either');
+});
+
+test('the move-over table is read from the router: g and k only change sticky, o bars ChatGPT everywhere', () => {
+  const t = (opts) => crossProviderTable(AccountManager, opts);
+  const never = t({ routingMode: 'sticky' });
+  const whenOut = t({ routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' }, kimi: { claudeFallback: 'when-exhausted' } } });
+  assert.equal(never.claude.zai, 'never', 'Claude -> GLM Never: a Claude chat stays on Claude');
+  assert.equal(never.claude.kimi, 'never');
+  assert.equal(whenOut.claude.zai, 'when-out', 'Claude -> GLM When out: the chat moves only when Claude is paused');
+  assert.equal(whenOut.claude.kimi, 'when-out');
+  for (const mode of ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky']) {
+    const stay = t({ routingMode: mode, providers: { codex: { sessionRouting: 'same-provider' } } });
+    for (const to of PROVIDERS) if (to !== 'codex' && stay.codex[to] !== null) assert.equal(stay.codex[to], 'never', `${mode}: ChatGPT stays on ChatGPT`);
+    // Printed for the record of what each mode does (read in review, not asserted).
+    const table = t({ routingMode: mode });
+    console.log(`MOVE_TABLE ${mode} ${JSON.stringify(table)}`);
+  }
+});
+
+test('the table never changes the live router it describes', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'sticky' });
+  const before = JSON.stringify({ q: am.accounts.map(a => [a.name, a.inFlight, a.quota]), s: am.scheduler });
+  crossProviderTable(AccountManager, am.scheduler);
+  assert.equal(JSON.stringify({ q: am.accounts.map(a => [a.name, a.inFlight, a.quota]), s: am.scheduler }), before);
+});
+
+test('the routing screen names each value\'s source, the team pool\'s values and the table, inside 80 columns', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1'), kimi('k1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } });
+  am.poolLinks = [
+    { name: 'team', status: new AccountManager([oauth('c1')], 0.95, { routingMode: 'sticky' }).getStatus() },
+    { name: 'old', status: { accounts: [] } },
+  ];
+  const lines = detail(am);
+  for (const l of lines) assert.ok(l.length <= 80, `fits 80 columns: "${l}" (${l.length})`);
+  const text = lines.join('\n');
+  assert.match(text, /^ m Mode {2}One account per session · default$/m);
+  assert.match(text, /g Claude → GLM {2}When out · local {3}k Claude → Kimi {2}Never · default/);
+  assert.match(text, /Pause point {2}Claude and ChatGPT 90% · default/);
+  assert.match(text, /Team pool team: One account per session · g Never · k Never · pause 95% · cloud/);
+  assert.match(text, /Team pool old: settings not reported \(older version\)/);
+  assert.match(text, /Where a chat may move/);
+  assert.match(text, /^ {3}Claude {4}— /m, 'a Claude row in the table');
+  assert.match(text, /Wait for busy account {2}60s · default/);
+});
+
+test('g and k are listed only in the mode where they apply', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'balance' });
+  const text = detail(am).join('\n');
+  assert.match(text, /m Mode {2}Balance all · local/);
+  assert.doesNotMatch(text, /g Claude → GLM/);
+});
+
+test('a Claude account at its pause point reads "5h paused" and names the share', () => {
+  const am = new AccountManager([oauth('a1'), oauth('a2')], 0.9);
+  const now = Date.now();
+  Object.assign(am.accounts[0].quota, { unified5h: 0.92, unified5hReset: now + HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
+  Object.assign(am.accounts[1].quota, { unified5h: 0.30, unified5hReset: now + HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
+  const paused = row(am, 0);
+  assert.match(paused, /5h paused/);
+  assert.match(paused, /paused for new chats at 90%/);
+  assert.doesNotMatch(paused, /5h full/);
+  assert.doesNotMatch(row(am, 1), /paused/);
+});
+
+test('a GLM account names its own pause point (100%), not Claude\'s', () => {
+  const am = new AccountManager([glm('g1')], 0.9);
+  Object.assign(am.accounts[0].quota, { providerSes: 1, providerSesReset: Date.now() + HOUR, providerWk: 0.4 });
+  const r = row(am, 0);
+  assert.match(r, /5h paused/);
+  assert.match(r, /paused for new chats at 100%/);
+});
+
+test('a capped account says the cap paused it', () => {
+  const am = new AccountManager([oauth('held', { capUtilization: 0.5, capMode: 'fixed' })], 0.9);
+  const now = Date.now();
+  Object.assign(am.accounts[0].quota, { unified5h: 0.6, unified5hReset: now + HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
+  const r = row(am, 0);
+  assert.match(r, /\bcapped\b/);
+  assert.match(r, /cap 50% · paused for new chats/);
+  assert.doesNotMatch(r, /paused for new chats at/, 'one note per row: the cap names it');
+});
+
+test('a Claude row with no 5-hour reading says its pause point is not in force', () => {
+  const am = new AccountManager([oauth('quiet'), glm('g1')], 0.9);
+  assert.match(row(am, 0), /5h no reading · pause point not in force/);
+  assert.doesNotMatch(row(am, 1), /no reading/, 'not on GLM rows: their missing reading reads "probing"');
+  am.accounts[0].enabled = false;
+  assert.doesNotMatch(row(am, 0), /no reading/, 'not on a disabled row');
+});

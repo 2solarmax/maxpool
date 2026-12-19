@@ -1,0 +1,162 @@
+// What the routing settings are, where each value comes from, and where a chat may move
+// between providers under them. DISPLAY ONLY: nothing here is read by the router, so the
+// account a request gets cannot change through this file (pinned by
+// test/routing-settings-baseline.test.js, picks recorded on v1.24.146).
+//
+// A value's source is one of:
+//   default  the shipped value (whether or not the config file spells it out)
+//   local    set on this pool to something other than the shipped value
+//   env      forced by an environment variable
+// A linked pool's values arrive in its status as `routingSettings`; the screen labels
+// those `cloud`. An older pool sends none, which reads as "not reported".
+
+import { resolveStickyBusyBudget } from './account-manager.js';
+import { DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
+
+export const ROUTING_SETTINGS_VERSION = 1;
+export const PROVIDERS = ['claude', 'zai', 'kimi', 'codex'];
+export const PROVIDER_LABEL = { claude: 'Claude', zai: 'GLM', kimi: 'Kimi', codex: 'ChatGPT' };
+export const CELL_LABEL = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
+
+const SHIPPED = {
+  routingMode: 'sticky',
+  claudeFallback: 'never',
+  sessionRouting: 'cross-provider',
+  stickyBusyBudgetMs: 60_000,
+  weeklyAwareScoring: true,
+  switchThreshold: 0.9,
+};
+
+const sourceOf = (value, shipped) => (value === shipped ? 'default' : 'local');
+const isFallback = (v) => v === 'never' || v === 'when-exhausted' || v === 'always';
+
+/** This pool's routing settings, each as { value, source }. `bands` are the scheduler's
+ *  shipped weekly bands, passed in so this file never imports the scheduler defaults. */
+export function describeRoutingSettings(am, bands = {}, env = process.env) {
+  const s = am?.scheduler || {};
+  const mode = s.routingMode || SHIPPED.routingMode;
+  const fallback = (p) => {
+    const v = am?._claudeFallbackFor?.(p);
+    const value = isFallback(v) ? v : SHIPPED.claudeFallback;
+    return { value, source: sourceOf(value, SHIPPED.claudeFallback) };
+  };
+  const codex = am?._sessionRoutingFor?.('codex') || SHIPPED.sessionRouting;
+  const busy = resolveStickyBusyBudget(s, env);
+  const weeklyAware = s.weeklyAwareScoring !== false;
+  const pause = Number.isFinite(am?.switchThreshold) ? am.switchThreshold : SHIPPED.switchThreshold;
+  const band = (key) => {
+    const value = Number(s[key]);
+    const shipped = Number(bands[key]);
+    const v = Number.isFinite(value) ? value : shipped;
+    return { value: Number.isFinite(v) ? v : null, source: Number.isFinite(shipped) && v !== shipped ? 'local' : 'default' };
+  };
+  const peak = {};
+  for (const p of ['zai', 'kimi']) {
+    const cfg = am?._peakSettingsFor?.(p);
+    if (!cfg) continue;
+    const seed = DEFAULT_PEAK_PROVIDERS[p] || {};
+    const windows = Array.isArray(cfg.windows) ? cfg.windows.length : 0;
+    peak[p] = {
+      windows,
+      cap: { value: cfg.cap, source: sourceOf(cfg.cap, seed.peakCap) },
+      depreference: { value: cfg.depreference !== false, source: sourceOf(cfg.depreference !== false, seed.peakDepreference !== false) },
+    };
+  }
+  return {
+    version: ROUTING_SETTINGS_VERSION,
+    mode: { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
+    claudeToGlm: fallback('zai'),
+    claudeToKimi: fallback('kimi'),
+    chatgptSessions: { value: codex, source: sourceOf(codex, SHIPPED.sessionRouting) },
+    busyWaitMs: { value: busy.ms, source: busy.fromEnv ? 'env' : sourceOf(busy.ms, SHIPPED.stickyBusyBudgetMs) },
+    weeklyAware: { value: weeklyAware, source: sourceOf(weeklyAware, SHIPPED.weeklyAwareScoring) },
+    pausePoint: { value: pause, source: sourceOf(pause, SHIPPED.switchThreshold) },
+    weeklyBands: {
+      soft: band('weeklySoftThreshold'),
+      reserve: band('weeklyReserveThreshold'),
+      critical: band('weeklyCriticalThreshold'),
+      exhausted: band('weeklyExhaustedThreshold'),
+    },
+    peak,
+  };
+}
+
+const SOURCES = new Set(['default', 'local', 'env']);
+const setting = (x, ok) => (x && typeof x === 'object' && SOURCES.has(x.source) && ok(x.value) ? { value: x.value, source: x.source } : null);
+
+/** A linked pool's settings as it reported them, or null when it reported none (an older
+ *  pool) or sent something this version does not understand. Never guesses a value. */
+export function readReportedSettings(status) {
+  const r = status?.routingSettings;
+  if (!r || typeof r !== 'object' || r.version !== ROUTING_SETTINGS_VERSION) return null;
+  const str = (v) => typeof v === 'string' && v.length > 0 && v.length < 40;
+  const num = (v) => typeof v === 'number' && Number.isFinite(v);
+  return {
+    mode: setting(r.mode, str),
+    claudeToGlm: setting(r.claudeToGlm, isFallback),
+    claudeToKimi: setting(r.claudeToKimi, isFallback),
+    chatgptSessions: setting(r.chatgptSessions, str),
+    busyWaitMs: setting(r.busyWaitMs, num),
+    weeklyAware: setting(r.weeklyAware, (v) => typeof v === 'boolean'),
+    pausePoint: setting(r.pausePoint, num),
+  };
+}
+
+const HOUR = 3_600_000;
+const scratchAccount = (family, now) => {
+  if (family === 'claude') return { name: 'claude', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: now + HOUR, accountUuid: 'U-claude' };
+  if (family === 'codex') return { name: 'codex', type: 'oauth', provider: 'codex', codexAuth: 'native', codexAccountId: 'w-codex', accountUuid: 'u-codex', accessToken: 't', priority: 30, codexModels: [{ slug: 'gpt-6.2-sol', efforts: ['high'] }] };
+  return { name: family, type: 'provider', provider: family, apiKey: 'k', priority: family === 'zai' ? 10 : 20 };
+};
+const setReading = (a, used, now) => {
+  if (a.type === 'provider') Object.assign(a.quota, { providerSes: used, providerSesReset: now + 2 * HOUR, providerWk: 0.3, providerWkReset: now + 96 * HOUR });
+  else Object.assign(a.quota, { unified5h: used, unified5hReset: now + 2 * HOUR, unified7d: 0.3, unified7dReset: now + 72 * HOUR });
+};
+
+/** Where a chat may move between providers under these scheduler settings, read from the
+ *  router itself: for each pair it builds a scratch pool of one account per provider (no
+ *  network, no disk, no timers), starts a chat on the first provider, then asks the router
+ *  for the next turn twice: once while that account is loaded but serving, and once while
+ *  it is paused at its 5-hour point. table[from][to] is
+ *    'anytime'  the chat moved while its own account could still serve
+ *    'when-out' it moved only when its own account was paused
+ *    'never'    it did not move
+ *  Peak hours are left out: they change the order inside a provider, not whether a chat
+ *  may cross. DISPLAY ONLY: the live router is never touched. */
+export function crossProviderTable(AccountManager, scheduler = {}) {
+  const options = JSON.parse(JSON.stringify(scheduler || {}));
+  for (const p of Object.values(options.providers || {})) { if (p && typeof p === 'object') { delete p.peakWindows; } }
+  const now = Date.now();
+  const request = (over) => ({ sessionKey: 'scratch', affinityKey: 'scratch:h', model: 'claude-opus-5-5', weight: 3, bodyBytes: 20_000,
+    profile: 'all', path: '/v1/messages', codexCompatible: true, now, ...over });
+  const startOn = (family) => (family === 'codex'
+    ? { onlyProvider: 'codex', openAIModel: 'gpt-6.2-sol' }
+    : { onlyProvider: family });
+  const movesTo = (from, to, ownState) => {
+    const m = new AccountManager([scratchAccount(from, now), scratchAccount(to, now)], 0.9, options);
+    for (const a of m.accounts) setReading(a, 0.2, now);
+    const first = m.acquireAccount(request(startOn(from)));
+    if (!first || first.account.name !== from) return null;   // a chat cannot start there
+    m.noteConversationServed(request(startOn(from)), first.account);
+    m.releaseAccount(first, { status: 200, success: true });
+    const own = m.accounts.find(a => a.name === from);
+    if (ownState === 'loaded') { own.inFlight = 4; own.activeWeight = 40; } else setReading(own, 0.99, now);
+    const next = m.acquireAccount(request({}));
+    return next?.account?.name === to;
+  };
+  const log = console.log; const warn = console.warn; const err = console.error;
+  console.log = () => {}; console.warn = () => {}; console.error = () => {};
+  const table = {};
+  try {
+    for (const from of PROVIDERS) {
+      table[from] = {};
+      for (const to of PROVIDERS) {
+        if (to === from) continue;
+        const loaded = movesTo(from, to, 'loaded');
+        if (loaded === null) { table[from][to] = null; continue; }
+        table[from][to] = loaded ? 'anytime' : movesTo(from, to, 'paused') ? 'when-out' : 'never';
+      }
+    }
+  } finally { console.log = log; console.warn = warn; console.error = err; }
+  return table;
+}

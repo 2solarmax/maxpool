@@ -1,0 +1,101 @@
+// A chat that used GLM's web search goes back to Claude on its next turn: before an account
+// is chosen, the proxy converts GLM's search call and result to text and clears the verdict
+// that would bar Claude. These tests send such a transcript through the real proxy to a
+// Claude-only pool, so a 200 from the Claude stub is the proof that Claude served it.
+//
+// This is why the confirmation shown when `g` or `k` is turned on no longer says "If GLM runs
+// a web search, that session stays on GLM until you start a new one."
+//
+// The one case that does stay off Claude is kept as it is: a search block whose id is also a
+// client tool call's id is not converted (converting it would orphan that tool call), so the
+// chat cannot be sent to Claude.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { AccountManager } from '../src/account-manager.js';
+import { createProxyServer } from '../src/server.js';
+
+const listen = (server) => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+const close = (server) => new Promise(resolve => server.close(resolve));
+
+const SEARCH_CALL = { type: 'server_tool_use', id: 'call_9f3c2a1b', name: 'web_search', input: { query: 'weather berlin' } };
+const SEARCH_RESULT = { type: 'web_search_tool_result', tool_use_id: 'call_9f3c2a1b',
+  content: [{ type: 'web_search_result', title: 'Berlin weather', url: 'https://weather.example', encrypted_content: 'FAKE' }] };
+
+const searched = [
+  { role: 'user', content: [{ type: 'text', text: 'what is the weather in berlin?' }] },
+  { role: 'assistant', content: [{ type: 'text', text: 'Searching.' }, SEARCH_CALL, SEARCH_RESULT, { type: 'text', text: 'Sunny.' }] },
+  { role: 'user', content: [{ type: 'text', text: 'and tomorrow?' }] },
+];
+
+async function claudeOnlyPool(t) {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
+      seen.push(b);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg_01Search', type: 'message', role: 'assistant',
+        content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 5, output_tokens: 1 } }));
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{ name: 'a1', type: 'oauth', accessToken: 't1', refreshToken: 'r1',
+    expiresAt: Date.now() + 3600_000 }], 0.90, { routingMode: 'sticky' });
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: 'tc-test' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    retry: { maxRetryBufferBytes: 1024 * 1024 },
+    queue: { enabled: false },
+  });
+  const port = await listen(proxy);
+  t.after(async () => { await close(proxy); await close(upstream); });
+  const post = (messages, session) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': session },
+    body: JSON.stringify({ model: 'claude-opus-4-5', max_tokens: 16, messages }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  return { am, seen, post };
+}
+
+test('a chat that used GLM web search is served by Claude on its next turn, and the turn after', async (t) => {
+  const quiet = console.log; console.log = () => {};
+  t.after(() => { console.log = quiet; });
+  const { seen, post } = await claudeOnlyPool(t);
+  const r1 = await post(searched, 'search-sess');
+  assert.equal(r1.status, 200, 'Claude served the turn after the search');
+  assert.equal(seen.length, 1, 'one upstream call, no rejected attempt first');
+  assert.doesNotMatch(seen[0], /server_tool_use|web_search_tool_result|encrypted_content/, 'the search reached Claude as text');
+  assert.match(seen[0], /weather berlin/, 'what was searched for is kept');
+  assert.match(seen[0], /Berlin weather/, 'what the search found is kept');
+
+  const r2 = await post([...searched, { role: 'assistant', content: [{ type: 'text', text: 'Rain.' }] },
+    { role: 'user', content: [{ type: 'text', text: 'thanks' }] }], 'search-sess');
+  assert.equal(r2.status, 200, 'the session is not kept on GLM: the next turn is served by Claude too');
+  assert.equal(seen.length, 2);
+});
+
+test('a search block whose id is also a client tool call is not converted, so Claude does not get the chat', async (t) => {
+  const quiet = console.log; const qerr = console.error; console.log = () => {}; console.error = () => {};
+  t.after(() => { console.log = quiet; console.error = qerr; });
+  const { seen, post } = await claudeOnlyPool(t);
+  const collided = [
+    { role: 'user', content: [{ type: 'text', text: 'look it up' }] },
+    { role: 'assistant', content: [
+      { type: 'tool_use', id: 'call_0', name: 'Read', input: { file_path: '/tmp/x' } },
+      { type: 'server_tool_use', id: 'call_0', name: 'web_search', input: { query: 'q' } },
+    ] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_0', content: 'file text' }] },
+  ];
+  const r = await post(collided, 'collide-sess');
+  await r.text();
+  assert.equal(seen.length, 0, 'the unconverted search block never reaches Claude');
+  assert.notEqual(r.status, 200);
+});
+
+test('the confirmation for g and k no longer says a web search keeps the session on GLM', () => {
+  const tui = readFileSync(new URL('../src/tui.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(tui, /runs a web search, that session stays on/);
+  assert.match(tui, /A session that starts on Claude can finish on \$\{label\}\./);
+});

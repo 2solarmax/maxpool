@@ -15,7 +15,8 @@ import { appendEventLog, setConsoleStdoutSuppressed } from './event-log.js';
 import { sendLoginToPool } from './cloud-login.js';
 import { sendProviderToPool } from './cloud-login.js';
 import { describeLinkError } from './pool-link.js';
-import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
+import { AccountManager, normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
+import { crossProviderTable, readReportedSettings, PROVIDERS, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
@@ -823,6 +824,16 @@ function loadText(load) {
  *  built for showed no cap anywhere: reported 2026-08-27, "I need
  *  to be able to see whether an account has a cap or not." Yellow while the cap is
  *  actively holding traffic back, dim otherwise. */
+/** Where a setting's value comes from, as the routing screen labels it (owner 2026-12-14:
+ *  cloud / local / account; `default` is the shipped value, `env` an environment variable). */
+function sourceTag(source) {
+  if (source === 'env') return yellow('· env');
+  if (source === 'cloud') return cyan('· cloud');
+  if (source === 'local') return cyan('· local');
+  if (source === 'account') return cyan('· account');
+  return dim('· default');
+}
+
 function capText(a, benched, am) {
   if (a?.capUtilization == null) return '';
   const floorPct = Math.round(a.capUtilization * 100);
@@ -841,7 +852,28 @@ function capText(a, benched, am) {
   const t = (eff != null && eff.pct !== floorPct)
     ? `cap ${floorPct}%>${eff.pct}% ${eff.window}`
     : `cap ${floorPct}%`;
-  return benched ? yellow(t) : dim(t);
+  return benched ? yellow(`${t} · paused for new chats`) : dim(t);
+}
+
+/** "paused for new chats at 90%" when the row's 5-hour reading has reached the point where
+ *  the router stops giving it new chats (owner 2026-12-14: "5h full" said full; the account
+ *  is paused, at a share that differs by provider and cap). '' otherwise. */
+function pausePointText(am, a, now = Date.now()) {
+  if (!am?._sessionBenchThreshold || !sessionFull(am, a, now)) return '';
+  const bench = am._sessionBenchThreshold(a, now);
+  if (!Number.isFinite(bench)) return '';
+  return yellow(`paused for new chats at ${Math.round(bench * 100)}%`);
+}
+
+/** A Claude account with no 5-hour reading is never paused by the router (each check needs
+ *  a reading), so its pause point is not in force. Saying so keeps the row from looking
+ *  healthy. Returns the dim note, or ''. */
+function noReadingText(a) {
+  if (!a || a.enabled === false || a.refreshDead || a.subscriptionGone || a.poolBenchedBy) return '';
+  if (a.type === 'provider' || a.provider === 'codex') return '';
+  const q = a.quota || {};
+  if (q.unified5h != null || q.tokensLimit != null || q.requestsLimit != null) return '';
+  return dim('5h no reading · pause point not in force');
 }
 
 /** What routing is ACTUALLY enforcing on this account right now: the worse (lower) of
@@ -874,8 +906,12 @@ function settingsTags(am, a) {
   if (am?.routingMode === 'preferred' && a?.name === am.preferredAccountName) {
     tags.push(cyan('preferred'));
   }
-  const capTag = capText(a, capBenched(am, a), am);
+  const benched = capBenched(am, a);
+  const capTag = capText(a, benched, am);
   if (capTag) tags.push(capTag);
+  // The 5-hour pause point, named where the row is paused by it (a cap names its own above).
+  const pause = !benched && a?.enabled !== false ? pausePointText(am, a) : '';
+  if (pause) tags.push(pause);
   // A switched-off account whose credentials ALSO died keeps "disabled" in the status
   // column (so the disabled inventory stays readable at a glance) and carries the second
   // problem here. Without this the row would hide the fact that re-enabling it later
@@ -2315,7 +2351,9 @@ export class TUI {
     if (cur === 'never') {
       this._confirm(
         `Let ${label} take over when Claude is out?`,
-        `A session that starts on Claude can finish on ${label}. Most move back to Claude fine. If ${label} runs a web search, that session stays on ${label} until you start a new one.`,
+        // A provider web search no longer keeps a session off Claude: the search is turned
+        // into text before an account is chosen (test/glm-web-search-returns-to-claude.test.js).
+        `A session that starts on Claude can finish on ${label}. It goes back to Claude when a Claude account is free.`,
         apply,
       );
       return;
@@ -2333,9 +2371,9 @@ export class TUI {
     { id: 'prefer-claude', label: 'Prefer Claude',
       help: 'Claude first; GLM/Kimi pick up the overflow when Claude is loaded.' },
     { id: 'prefer-zai', label: 'Prefer GLM',
-      help: 'GLM first; Claude/Kimi pick up the overflow when GLM is loaded.' },
+      help: 'GLM and Claude share first place; the score picks between them. Kimi and ChatGPT take the overflow.' },
     { id: 'prefer-kimi', label: 'Prefer Kimi',
-      help: 'Kimi first; Claude/GLM pick up the overflow when Kimi is loaded.' },
+      help: 'Kimi and Claude share first place; the score picks between them. GLM and ChatGPT take the overflow.' },
     { id: 'sticky', label: 'One account per session',
       help: 'Each session stays on the account it started on. No spreading.' },
   ];
@@ -2414,6 +2452,69 @@ export class TUI {
 
   /** Each linked team pool's own per-person switch, as it last reported it (null: an older
    *  pool that does not report one). */
+  /** The routing settings that decide where a chat may go, each with where its value comes
+   *  from, the linked team pools' values as they report them, and the move-over table of
+   *  the mode in force (stages 1 and 2 of the routing-settings design). Display only. */
+  _routingSettingsLines(W = 80) {
+    const s = this.am.routingSettings?.();
+    if (!s) return [];
+    const out = [];
+    const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
+    const sticky = s.mode.value === 'sticky';
+    out.push(truncLine(` ${bold('m')} Mode  ${cyan(this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
+    if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
+      out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
+        + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
+    }
+    out.push(truncLine(` Pause point  Claude and ChatGPT ${cyan(`${Math.round(s.pausePoint.value * 100)}%`)} ${sourceTag(s.pausePoint.source)}`
+      + `   ${dim('GLM and Kimi 100%  · an account cap pauses sooner')}`, W));
+    for (const link of this.am.poolLinks || []) {
+      const r = readReportedSettings(link.status);
+      const name = cleanLabel(link.name);
+      if (!r) { out.push(truncLine(`   ${dim(`Team pool ${name}: settings not reported (older version)`)}`, W)); continue; }
+      const parts = [];
+      if (r.mode) parts.push(this._routingModeDef(r.mode.value).label);
+      if (r.claudeToGlm) parts.push(`g ${FB[r.claudeToGlm.value]}`);
+      if (r.claudeToKimi) parts.push(`k ${FB[r.claudeToKimi.value]}`);
+      if (r.pausePoint) parts.push(`pause ${Math.round(r.pausePoint.value * 100)}%`);
+      out.push(truncLine(`   ${dim(`Team pool ${name}:`)} ${parts.join(dim(' · '))} ${sourceTag('cloud')}`, W));
+    }
+    out.push(...this._moveTableLines(W));
+    return out;
+  }
+
+  /** The move-over table, read from the router itself (crossProviderTable runs the real
+   *  router on a scratch pool). Cached until a setting it reads changes. */
+  _moveTableLines(W = 80) {
+    const sch = this.am.scheduler || {};
+    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting,
+      ...['zai', 'kimi', 'codex'].map(p => [sch.providers?.[p]?.claudeFallback, sch.providers?.[p]?.sessionRouting])]);
+    if (this._moveTableKey !== key) {
+      this._moveTableKey = key;
+      try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
+    }
+    const table = this._moveTable;
+    if (!table) return [];
+    const present = new Set(this.am.accounts.map(a => (a.provider === 'zai' || a.provider === 'kimi' || a.provider === 'codex') ? a.provider : 'claude'));
+    const fams = PROVIDERS.filter(p => present.has(p));
+    if (fams.length < 2) return [];
+    const col = 11;
+    const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
+    const out = [truncLine(` Where a chat may move ${dim('— from the provider it started on (row) to another (column)')}`, W)];
+    out.push(truncLine(`   ${pad('', 9)}${fams.map(p => dim(pad(PROVIDER_LABEL[p], col))).join('')}`, W));
+    for (const from of fams) {
+      const cells = fams.map(to => {
+        if (to === from) return dim(pad('—', col));
+        const v = table[from]?.[to];
+        const txt = v ? CELL_LABEL[v] : 'n/a';
+        return (v === 'never' ? yellow : v === 'anytime' ? cyan : (x) => x)(pad(txt, col));
+      });
+      out.push(truncLine(`   ${pad(PROVIDER_LABEL[from], 9)}${cells.join('')}`, W));
+    }
+    out.push(truncLine(` ${dim('Never: waits for its own provider · When out: moves only when its own is out')}`, W));
+    return out;
+  }
+
   _teamPerPerson() {
     return (this.am.poolLinks || []).map(l => ({
       name: cleanLabel(l.name),
@@ -3939,7 +4040,9 @@ export class TUI {
       }
       case 'exhausted': status = gray('exhausted'); break;
       case 'capped':    status = yellow('capped'); break;
-      case '5h full':   status = yellow('5h full'); break;
+      // Renamed from "5h full" (owner 2026-12-14): the window is not used up, the account
+      // has reached the point where it stops taking new chats. The tail says at what share.
+      case '5h full':   status = yellow('5h paused'); break;
       case 'error':     status = red('error'); break;
       default:          status = a.status || 'ready';
     }
@@ -4162,6 +4265,8 @@ export class TUI {
     // headers don't carry them). If the probe has gone stale, say so — and name the
     // cause (e.g. rate-limited) when a probe failure is on record — rather than imply
     // the last-known value is current.
+    const noReading = noReadingText(a);
+    if (noReading) tails.push([`  ${noReading}`, false]);
     tails.push([this._probeHealthNote(a, showFable), false]);
     const act = loadText(this._accountLoad(a));
     if (act) tails.push([`  ${dim(act)}`, false]);
@@ -4917,7 +5022,9 @@ export class TUI {
     if (hasPeak) {
       out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
     }
-    out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}`);
+    out.push(...this._routingSettingsLines(W));
+    const busySource = this.am.routingSettings?.().busyWaitMs?.source;
+    out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}${busySource && busySource !== 'env' ? ` ${sourceTag(busySource)}` : ''}`);
     const teamPP = this._teamPerPerson();
     out.push(` ${bold('e')} Per-person routing  ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')} ${dim(teamPP.length ? '— this pool' : '— each person\'s chats stay on their own accounts')}`);
     for (const t of teamPP) {
