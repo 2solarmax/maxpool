@@ -38,6 +38,7 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 // window ADVANCE rather than reset-stamp jitter (see noteCapacityWindowAdvance).
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
+import { describeRoutingSettings } from './routing-settings.js';
 
 // Bounded re-poll hold for an account blocked ONLY by a transient, self-clearing
 // condition whose exact recovery time is unknown: (a) a weekly-critical account
@@ -8713,6 +8714,11 @@ export class AccountManager {
     return this._routingReport;
   }
 
+  /** This pool's routing settings, each with its source (default, local, env). Display only. */
+  routingSettings(env = process.env) {
+    return describeRoutingSettings(this, DEFAULT_SCHEDULER, env);
+  }
+
   getStatus() {
     const now = Date.now();
     return {
@@ -8747,6 +8753,9 @@ export class AccountManager {
       efficiency: { last15m: this.efficiencyOverall('last15m', now), last1h: this.efficiencyOverall('last1h', now), last24h: this.efficiency24h(now) },
       clientOutcomes: { last15m: this.clientOutcomeSummary(15 * 60_000, now), last1h: this.clientOutcomeSummary(60 * 60_000, now) },
       switchThreshold: this.switchThreshold,
+      // Every routing setting with where its value came from, so a linked Mac can show the
+      // cloud's values as `cloud` instead of guessing (routing-settings stage 1).
+      routingSettings: this.routingSettings(),
       routing: {
         mode: this.routingMode,
         preferredAccount: this.preferredAccountName,

@@ -10,5 +10,9 @@
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSLocationUsageDescription</key>
+    <string>Maxbar needs access to Wi-Fi names to find saved networks and switch back from your hotspot. It doesn’t request your coordinates.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Maxbar needs access to Wi-Fi names to find saved networks and switch back from your hotspot. It doesn’t request your coordinates.</string>
 </dict>
 </plist>

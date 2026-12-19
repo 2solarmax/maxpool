@@ -5,6 +5,40 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.147] - 2026-12-19
+
+### Added
+
+- Show where each routing setting comes from, each account's pause point, and where a chat may move
+- Warn when Claude → GLM or Kimi is Never and their accounts sit idle while chats wait
+- Show requests refused in the last hour by cause on the routing screen, and routing settings with their source in maxpool status
+
+### Changed
+
+- Record which account every routing setting picks, before the settings redesign
+- Add the routing picks recorded on v1.24.146 for every routing setting
+
+### Fixed
+
+- Make the routing screen's new labels match what the router does
+- Fit the move table's legend in 80 columns
+- Fit the move table's legend in 80 columns
+- Show the pause point and an unchecked account in the status cell, where every terminal width shows it
+
+## [1.24.146] - 2026-12-18
+
+### Fixed
+
+- Add opt-in Wi-Fi discovery and distinguish unavailable network names
+- Preserve failed-network cooldowns and report inconclusive scans
+- Never infer the current Wi-Fi name from channel or signal strength
+- Skip self-joins on unknown links and label partial Wi-Fi searches
+- Recheck association identity across Wi-Fi searches and joins
+- Replace unreadable images in a replayed transcript instead of surfacing the 400
+- Latch by session or conversation, release neutral only when an image was replaced
+- Keep the image latch across clean sibling requests; never re-arm a spent replay
+- Keep the pinned neutral-release expression; release an image repair through its own flag
+
 ## [1.24.145] - 2026-12-17
 
 ### Changed

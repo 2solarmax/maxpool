@@ -36,13 +36,14 @@ test('an account held at its usage cap reads "capped" in the Status column, not 
   assert.match(rowFor(text, 'free-acct'), /\bactive\b/, 'a usable account still reads active');
 });
 
-test('a provider whose 5h window is full reads "5h full" in the Status column, not "active"', () => {
+test('a provider whose 5h window is full reads "5h paused" in the Status column, not "active"', () => {
   const am = new AccountManager([provider('glm full'), provider('glm ok')], 0.95);
   am.accounts[0].quota = { ...am.accounts[0].quota, providerSes: 1, providerSesReset: Date.now() + 2 * 3600_000, providerWk: 0.5 };
   am.accounts[1].quota = { ...am.accounts[1].quota, providerSes: 0.10, providerWk: 0.5 };
   assert.equal(am._isAvailable(am.accounts[0]), false, 'precondition: the router refuses this account');
   const text = captureRender(tuiFor(am));
-  assert.match(rowFor(text, 'glm full'), /5h full/, `a session-full account must say so: ${rowFor(text, 'glm full')}`);
+  // Renamed from "5h full" (owner 2026-12-14): the account is paused for new chats, at its pause point.
+  assert.match(rowFor(text, 'glm full'), /5h paused/, `a session-full account must say so: ${rowFor(text, 'glm full')}`);
   assert.doesNotMatch(rowFor(text, 'glm full'), /\bactive\b/);
   assert.match(rowFor(text, 'glm ok'), /\bactive\b/);
 });
@@ -106,7 +107,7 @@ test('a GLM account past its 5h reset stamp is still refused (its reading is onl
   Object.assign(am.accounts[0].quota, { providerSes: 1, providerSesReset: Date.now() - 60_000, providerWk: 0.3 });
   assert.equal(am._isAvailable(am.accounts[0]), false, 'precondition: the router still refuses it');
   const row = strip(tuiFor(am)._renderAcct(0, 11, true));
-  assert.match(row, /5h full/, `row: ${row}`);
+  assert.match(row, /5h paused/, `row: ${row}`);
   assert.doesNotMatch(row, /\bactive\b/);
 });
 

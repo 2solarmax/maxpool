@@ -1429,6 +1429,25 @@ async function forwardRequest(
     }
   }
 
+  // A session whose history already carried an unreadable image: repair before sending,
+  // so each later turn does not pay a rejected round-trip first.
+  const imageKey = damagedImageKey(requestInfo);
+  if (retryCount === 0 && !requestInfo.imagesRepaired && imageKey && damagedImageSessions.has(imageKey)) {
+    const pre = replaceUnreadableImages(body);
+    if (pre.body) {
+      body = pre.body;
+      // In place: the outer handler keeps reading this object after we return.
+      requestInfo.imagesRepaired = true;
+      // Never re-arm a retry that was switched off on purpose (a spent Codex replay).
+      if (!requestInfo.codexReplayUsed) canRetryBufferedBody = canRetryBufferedBody || body.length <= retryConfig.maxRetryBufferBytes;
+      markDamagedImageSession(imageKey);
+      console.log(`[Maxpool] Replaced ${pre.replaced} unreadable image(s) before sending [sess ${String(imageKey).slice(0, 8)}]`);
+    }
+    // A clean body does not clear the latch: a sibling request on the same session header
+    // (a subagent, a title call) carries no image, and clearing would make the next main
+    // turn pay a rejected send again. The bounded set ages the key out.
+  }
+
   // ALSO repairs a transcript maxpool predicts Anthropic will reject (a provider web
   // search). That prediction happens BEFORE any request is sent and bars every Claude
   // account, so the reactive repair in the 4xx handler could never be reached for it —
@@ -3093,8 +3112,15 @@ async function forwardRequest(
       // strip-and-retry below recovers the request. Charging it a failure cooled healthy
       // accounts and filled the screen with red counts (2026-10-31: 26 such 400s across
       // 14 sessions, every one recovered, while two accounts showed 39/40 failed).
+      // A damaged image in the client's history is the transcript's fault, not the account's.
+      const unreadableImage = upstreamRes.status === 400 && !openAI && isUnreadableImageRejection(errorBody);
+      const imageFix = unreadableImage && !requestInfo.imagesRepaired ? replaceUnreadableImages(body) : null;
+      if (unreadableImage && !imageFix?.body) {
+        console.log(`[Maxpool] Image rejection from "${account.name}" but no unreadable image to replace${requestInfo.imagesRepaired ? ' (already repaired)' : ''}; surfacing`);
+      }
       const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature';
-      accountManager.releaseAccount(lease, neutral
+      const releaseNeutral = neutral || Boolean(imageFix?.body);
+      accountManager.releaseAccount(lease, releaseNeutral
         ? { status: upstreamRes.status, error: errorType, neutral: true }
         : { status: upstreamRes.status, error: errorType });
 
@@ -3156,6 +3182,18 @@ async function forwardRequest(
             canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
           );
         }
+      }
+
+      // UNREADABLE IMAGE REPAIR: replace the damaged images and resend on the same account.
+      // One-shot per request; the session is latched so later turns are repaired up front.
+      if (imageFix?.body && canRepairBody && resendAllowed(requestInfo)) {
+        markDamagedImageSession(damagedImageKey(requestInfo));
+        console.log(`[Maxpool] Replaced ${imageFix.replaced} unreadable image(s) in this session's history and retrying on "${account.name}" [sess ${String(damagedImageKey(requestInfo) || '?').slice(0, 8)}]`);
+        return forwardRequest(
+          req, res, imageFix.body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
+          retryConfig, queueConfig, { ...requestInfo, imagesRepaired: true, repairCount: repairCount + 1 },
+          imageFix.body.length <= retryConfig.maxRetryBufferBytes, canQueueBufferedBody, excludedIndexes,
+        );
       }
 
       // RECOVER-ON-CLAUDE (preferred over the provider pin below): the transcript
@@ -4253,7 +4291,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { replaceUnreadableImages, isUnreadableImageRejection, decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';
@@ -4699,6 +4737,74 @@ function reanchorOrphanedSystemMessages(messages) {
   return { messages: out, inserted };
 }
 
+
+
+// UNREADABLE IMAGE REPAIR (2026-12-18). A transcript scrubber rewrote part of the BASE64
+// of screenshots stored in tool results (a credential pattern matched inside image data),
+// so the stored image is no longer valid base64. The client resends that history every
+// turn and every upstream refuses it: Anthropic names it ("…image.source.base64: invalid
+// base64 data"), z.ai answers "[1214][messages[0].content[0].file must contain at least
+// one of file_id, file_url, or file_data]". Measured on the owner's session: the same
+// body without the damaged images returned 200 from z.ai. The image cannot be recovered,
+// so it is replaced by a text note; every other block and the tool pairing stay.
+const UNREADABLE_IMAGE_NOTE = '[image removed: its stored data was damaged and could not be read; if it matters, ask the user to share it again]';
+const damagedImageSessions = new Set();
+const DAMAGED_IMAGE_SESSIONS_MAX = 2000;
+
+function isUnreadableImageRejection(errorBody) {
+  const s = String(errorBody || '');
+  return /\[1214\]\[messages\[\d+\]\.content\[\d+\]\.file must contain at least one of file_id, file_url, or file_data\]/.test(s)
+    || /image\.source\.base64: invalid base64 data/i.test(s);
+}
+
+function isReadableBase64(data) {
+  if (typeof data !== 'string') return false;
+  const compact = data.replace(/\s+/g, '');
+  return compact.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(compact);
+}
+
+function isUnreadableImage(block) {
+  return block?.type === 'image' && block.source?.type === 'base64' && !isReadableBase64(block.source.data);
+}
+
+function replaceUnreadableImages(body) {
+  // Cheap guard: a body with no image block is never parsed (a latched session pays this
+  // on every turn, and most turns carry no image at all).
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  if (!raw.includes('"image"')) return { body: null, replaced: 0 };
+  try {
+    const json = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body));
+    if (!Array.isArray(json?.messages)) return { body: null, replaced: 0 };
+    let replaced = 0;
+    const fix = (blocks) => blocks.map(block => {
+      if (isUnreadableImage(block)) { replaced++; return { type: 'text', text: UNREADABLE_IMAGE_NOTE }; }
+      if (block?.type === 'tool_result' && Array.isArray(block.content)) {
+        const inner = fix(block.content);
+        return inner.some((b, i) => b !== block.content[i]) ? { ...block, content: inner } : block;
+      }
+      return block;
+    });
+    json.messages = json.messages.map(m => (Array.isArray(m?.content) ? { ...m, content: fix(m.content) } : m));
+    if (!replaced) return { body: null, replaced: 0 };
+    return { body: Buffer.from(JSON.stringify(json)), replaced };
+  } catch {
+    return { body: null, replaced: 0 };
+  }
+}
+
+// The latch key: the client's session header, else the conversation's affinity hash
+// (a bare `claude` sends no session header). In memory only: after a restart the first
+// turn pays one rejected send and latches again.
+function damagedImageKey(requestInfo) {
+  return requestInfo?.sessionKey || requestInfo?.affinityKey || null;
+}
+
+function markDamagedImageSession(key) {
+  if (!key) return;
+  damagedImageSessions.delete(key);   // refresh: least recently repaired leaves first
+  if (damagedImageSessions.size >= DAMAGED_IMAGE_SESSIONS_MAX) damagedImageSessions.delete(damagedImageSessions.values().next().value);
+  damagedImageSessions.add(key);
+}
 
 /**
  * Last-resort repair driven by the upstream's own coordinate, for a rejected block no
