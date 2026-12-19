@@ -303,91 +303,113 @@ do {
 do {
     let tmpErr = "Failed to join network \(home).\nError: -3900  The operation couldn’t be completed. tmpErr"
     let notFound = "Could not find network \(home)."
+    let cwTimeout = "Error: -3905  The operation couldn’t be completed. (CoreWLAN error -3905.)"
     check(isTransientJoinError(tmpErr), "-3900 tmpErr is a temporary refusal")
     check(isTransientJoinError(notFound), "network not found right after a scan is temporary")
-    check(!isTransientJoinError("join timed out (exit 9)"), "a timed-out join is not retried")
-    let cwTimeout = "Error: -3905  The operation couldn’t be completed."
-    check(isTransientJoinError(cwTimeout), "a CoreWLAN join timeout is retried too")
     check(isTransientJoinError("Error: -3900  The operation couldn’t be completed."), "a CoreWLAN invalid-parameter error is retried")
+    check(!isTransientJoinError(cwTimeout), "a join timeout is not retried: the association may still complete")
+    check(!isTransientJoinError("join timed out (exit 9)"), "a timed-out command is not retried")
     check(!isTransientJoinError("Error: -3909  Association denied"), "an association refused by the network is not retried")
     check(!isTransientJoinError("Error: -1  launch failed"), "an unknown negative code is not retried")
+    check(!isTransientJoinError("Error: -39000  wrong length"), "a longer code is not the same code")
     check(!isTransientJoinError("Error: 3900  no minus sign"), "the minus sign is part of the code")
     check(!isTransientJoinError("Wi-Fi interface unavailable"), "a missing interface is not retried")
     check(joinErrorText(-3905, "timed out") == "Error: -3905  timed out", "both join routes format errors alike")
     check(transientPhoneJoinError(tmpErr) && transientPhoneJoinError(notFound), "the phone join still retries its two answers")
     check(!transientPhoneJoinError(cwTimeout), "the phone join's rule is unchanged: a timeout is not retried there")
 
-    // `wanted` is read each time, so a test can flip it while the join is paused.
-    // `asked` records, for each time the choice was consulted, whether a pause had
-    // already happened. A refusal is checked before its pause and again after it.
-    func run(_ results: [String?], wanted: @escaping () -> Bool = { true }) -> (JoinOutcome, pauses: Int, calls: Int, asked: [Bool]) {
-        var queue = results, pauses = 0, calls = 0, asked: [Bool] = []
-        let out = joinRetryingTransient(attempt: { calls += 1; return queue.removeFirst() },
-                                        pause: { pauses += 1 },
-                                        stillWanted: { asked.append(pauses > 0); return wanted() })
-        return (out, pauses, calls, asked)
+    // `answers` is read each time the choice is consulted. `asked` records the pause
+    // count at each of those moments: a refusal asks before its pause (same count as
+    // the previous ask) and again after it (count + 1).
+    func run(_ results: [String?], answers: [JoinStop?] = []) -> (JoinOutcome, JoinStop?, pauses: Int, calls: Int, asked: [Int]) {
+        var queue = results, pauses = 0, calls = 0, asked: [Int] = [], next = answers.makeIterator()
+        let (outcome, stop) = joinRetryingTransient(
+            attempt: { calls += 1; return queue.removeFirst() },
+            pause: { pauses += 1 },
+            stillWanted: { asked.append(pauses); return next.next() ?? nil })
+        return (outcome, stop, pauses, calls, asked)
     }
     let second = run([tmpErr, nil])
-    check(second.0 == JoinOutcome(error: nil, tries: 2) && second.pauses == 1, "a -3900 refusal is retried and the second try joins")
+    check(second.0 == JoinOutcome(error: nil, tries: 2) && second.1 == nil && second.pauses == 1, "a -3900 refusal is retried and the second try joins")
+    check(second.4 == [0, 1], "one refusal asks the choice before and after its pause")
     let third = run([notFound, tmpErr, nil])
     check(third.0 == JoinOutcome(error: nil, tries: 3) && third.pauses == 2, "up to three tries for temporary refusals")
     let never = run([tmpErr, tmpErr, tmpErr, nil])
-    check(never.0.error == tmpErr && never.0.tries == 3 && never.calls == 3 && never.pauses == 2 && !never.0.superseded,
+    check(never.0.error == tmpErr && never.0.tries == 3 && never.calls == 3 && never.pauses == 2 && never.1 == nil,
           "gives up after three temporary refusals, with no pause after the last")
-    check(never.0.transient && never.3 == [false, true, false, true], "each refusal asks the choice before and after its pause")
-    check(second.3 == [false, true], "one refusal asks the choice before and after its pause")
+    check(never.0.transient && never.4 == [0, 1, 1, 2], "each refusal asks the choice before and after its pause")
     let hard = run(["join timed out (exit 9)", nil])
-    check(hard.0.tries == 1 && hard.pauses == 0 && !hard.0.transient && hard.3.isEmpty, "other failures are not retried and never ask the choice")
+    check(hard.0.tries == 1 && hard.pauses == 0 && !hard.0.transient && hard.4.isEmpty, "other failures are not retried and never ask the choice")
     let first = run([nil])
-    check(first.0 == JoinOutcome(error: nil, tries: 1) && first.pauses == 0 && first.3.isEmpty, "a first-try join needs no pause and no choice")
-    let stopped = run([tmpErr, nil], wanted: { false })
-    check(stopped.0.superseded && stopped.0.tries == 1 && stopped.calls == 1 && stopped.0.error == tmpErr && stopped.pauses == 0,
-          "a join no longer wanted stops before the pause and is reported as superseded, not failed")
-    // Wanted before the pause, not wanted after it: the Mac moved to another link meanwhile.
-    var askCount = 0
-    let moved = run([tmpErr, nil], wanted: { askCount += 1; return askCount == 1 })
-    check(moved.0.superseded && moved.pauses == 1 && moved.calls == 1, "a retry stopped by a newer link during the pause is superseded")
-    // Wanted throughout, but the queue would allow a 4th try: never taken.
-    var asks = 0
-    let bounded = run([tmpErr, tmpErr, nil], wanted: { asks += 1; return true })
-    check(bounded.0.tries == 3 && bounded.0.error == nil && asks == 4, "three tries total, however often the choice is wanted")
+    check(first.0 == JoinOutcome(error: nil, tries: 1) && first.pauses == 0 && first.4.isEmpty, "a first-try join needs no pause and no choice")
 
+    // Not wanted before the pause: stop at once, name the reason, never pause.
+    let stopped = run([tmpErr, nil], answers: [.notWanted])
+    check(stopped.1 == .notWanted && stopped.0.tries == 1 && stopped.calls == 1 && stopped.0.error == tmpErr && stopped.pauses == 0,
+          "a join no longer wanted stops before the pause, with its reason")
+    // Wanted before the pause, the Mac elsewhere after it.
+    let moved = run([tmpErr, nil], answers: [nil, .movedAway])
+    check(moved.1 == .movedAway && moved.pauses == 1 && moved.calls == 1 && moved.0.error == tmpErr, "a retry stopped by a newer link during the pause names that reason")
+    // Wanted throughout, but the queue would allow a 4th try: never taken.
+    let bounded = run([tmpErr, tmpErr, nil])
+    check(bounded.0.tries == 3 && bounded.0.error == nil && bounded.4 == [0, 1, 1, 2], "three tries total, however often the choice is wanted")
+    // The reason is reported for the stop only; an exhausted retry reports none.
+    let unreadable = run([notFound, nil], answers: [.linkUnreadable])
+    check(unreadable.1 == .linkUnreadable && unreadable.pauses == 0, "an unreadable link is its own stop reason")
+    let joinedLate = run([tmpErr, nil], answers: [.joined])
+    check(joinedLate.1 == .joined && joinedLate.calls == 1, "a join that went through by another route is reported as joined")
+
+    // Whether a join started on a link may be tried again, given the link now.
     let phoneLink = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
     let dropped = WiFiPath(associated: false, router: nil, route: nil)
     let otherWiFi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
-    check(phoneLink.mayRetryJoin(on: phoneLink), "retry while still on the link the search started from")
-    check(phoneLink.mayRetryJoin(on: dropped), "retry when the failed join dropped the link")
-    check(!phoneLink.mayRetryJoin(on: otherWiFi), "never retry over a network someone else joined")
-    check(!phoneLink.mayRetryJoin(on: nil), "no retry when the link cannot be read")
+    check(phoneLink.retryStop(on: phoneLink) == nil, "retry while still on the link the search started from")
+    check(phoneLink.retryStop(on: dropped) == nil, "retry when the failed join dropped the link")
+    check(phoneLink.retryStop(on: otherWiFi) == .movedAway, "never retry over a network someone else joined")
+    check(phoneLink.retryStop(on: nil) == .linkUnreadable, "an unreadable link is not read as a move")
+    var backOnPhone = phoneLink
+    backOnPhone.wifiAddresses = ["172.20.10.3"]
+    check(phoneLink.retryStop(on: backOnPhone) == .movedAway, "a changed address on the same link counts as a change")
 
-    // The short bench must end before the next look (poll x look-back count), or that
-    // look still reads "cooling down" and the real wait doubles.
-    let lookInterval = 15.0 * 4
-    check(kWiFiRefusedCooldownSeconds < lookInterval, "a refused join's pause ends before the next look")
+    // The short bench must end before the next look, or that look still reads
+    // "cooling down" and the real wait doubles. Pinned against the real constants.
+    let lookInterval = Double(kHotspotLookbackChecks - 1) * kPollSeconds
+    check(kWiFiRefusedCooldownSeconds <= lookInterval, "a refused join's pause ends before the next look")
+    check(kPollSeconds == 15 && kHotspotLookbackChecks == 4, "the poll and look-back cadence the pause is sized for")
     check(benchSeconds(failures: 1, transientJoin: true) == kWiFiRefusedCooldownSeconds, "a refused join sits out the short pause")
     check(benchSeconds(failures: 2, transientJoin: true) == kWiFiRefusedCooldownSeconds * 2, "repeat refusals back off")
     check(benchSeconds(failures: 20, transientJoin: true) == 7200, "the refusal backoff keeps the 2 h cap")
     check(benchSeconds(failures: 1, transientJoin: false) == 600, "no internet still sits out 10 min")
     check(benchSeconds(failures: 2, transientJoin: false) == 1200, "no internet still doubles")
     check(benchSeconds(failures: 0, transientJoin: false) == 600, "a zero count is treated as the first failure")
+    check(benchDurationText(45) == "45 s" && benchDurationText(90) == "90 s", "a short pause is logged in seconds, never as 0 min")
+    check(benchDurationText(600) == "10 min" && benchDurationText(7200) == "120 min", "a long pause is logged in minutes")
 
     // Join targets: CoreWLAN joins by the scanned object; a name alone falls back to
     // networksetup. The strongest hit per saved name is kept; unsaved names never are.
     func hit(_ name: String?, _ rssi: Int, _ index: Int) -> ScanHit { ScanHit(name: name, rssi: rssi, index: index) }
     let saved = [home, car]
     let full = WiFiDiscovery(names: nil, saved: saved, scan: [hit(home, -50, 0), hit(home, -70, 1), hit(car, -60, 2), hit("Not Saved", -10, 3)])
-    check(full.seen == [home, car, "Not Saved"], "all named networks are seen")
+    check(full.seen == [home, car, "Not Saved"], "names come from the scan when no name list is given")
+    check(full.unnamed == 0, "a scan with no anonymous networks counts none")
     check(full.targets == [home: hit(home, -50, 0), car: hit(car, -60, 2)], "the strongest hit of each saved network is the join target")
     check(full.targets["Not Saved"] == nil, "a network nobody saved gets no join target")
-    let unnamedHit = WiFiDiscovery(names: nil, saved: saved, scan: [hit(nil, -40, 0), hit("", -41, 1)])
-    check(unnamedHit.seen.isEmpty && unnamedHit.unnamed == 0 && unnamedHit.targets.isEmpty, "scan-only hits carry no unnamed count and no targets")
+    let mixed = WiFiDiscovery(names: nil, saved: saved, scan: [hit(nil, -40, 0), hit("", -41, 1), hit(home, -50, 2)])
+    check(mixed.unnamed == 2 && mixed.seen == [home] && mixed.targets == [home: hit(home, -50, 2)], "anonymous scan results are counted, never targeted")
     let noScan = WiFiDiscovery(names: [home], saved: saved)
     check(noScan.seen == [home] && noScan.targets.isEmpty, "a name-only result has no join target")
     var directed = noScan
     directed.remember(hit(car, -65, 9), as: car)
     check(directed.targets[car] == hit(car, -65, 9), "a directed scan hit becomes the join target")
-    directed.remember(hit(home, -90, 8), as: home)
-    check(directed.targets[home] == nil, "a directed hit for a name a full scan already saw is not needed")
+    directed.remember(hit(car, -55, 10), as: car)
+    check(directed.targets[car] == hit(car, -55, 10), "among directed hits the strongest is kept")
+    directed.remember(hit(car, -75, 11), as: car)
+    check(directed.targets[car] == hit(car, -55, 10), "a weaker later directed hit does not replace it")
+    var withFull = full
+    withFull.remember(hit(home, -90, 8), as: home)
+    check(withFull.targets[home] == hit(home, -50, 0), "a weaker directed hit does not replace a full-scan hit")
+    withFull.remember(hit(home, -30, 9), as: home)
+    check(withFull.targets[home] == hit(home, -30, 9), "a stronger directed hit does: it is the better access point")
     var unsavedDirected = noScan
     unsavedDirected.remember(hit("Not Saved", -30, 5), as: "Not Saved")
     check(unsavedDirected.targets["Not Saved"] != nil, "the caller only asks for saved names; the store keeps what it is given")
@@ -395,6 +417,8 @@ do {
     check(tied.targets[home] == hit(home, -60, 0), "equal signal keeps the first hit")
     let emptySaved = WiFiDiscovery(names: nil, saved: [], scan: [hit(home, -50, 0)])
     check(emptySaved.targets.isEmpty, "no saved networks: no join targets")
+    let emptyScan = WiFiDiscovery(names: nil, saved: saved, scan: [])
+    check(emptyScan.seen.isEmpty && emptyScan.targets.isEmpty, "no scan results: nothing seen, no targets")
 }
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")

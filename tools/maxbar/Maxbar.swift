@@ -12,11 +12,11 @@ let kLogPath = NSHomeDirectory() + "/Library/Logs/Maxbar.log"
 let kPrefsAutoJoin = "autoJoin"
 let kPrefsLockOnLid = "lockOnLid"
 let kPrefsHotspotSSID = "hotspotSSID"
-let kPollSeconds = 15.0
 let kFastPollSeconds = 2.0
-let kHotspotLookbackChecks = 4          // on the phone: look for remembered Wi-Fi every ~60s
 let kWiFiTrialSeconds = 45.0            // a newly joined Wi-Fi must show internet within this
 let kDeadPhoneRedialChecks = 8          // on the phone with no internet: re-dial every ~2-4 min
+// kPollSeconds and kHotspotLookbackChecks live in WiFiHandoff.swift: the saved-network
+// bench length is pinned against them in the checks.
 
 /// The hotspot name is per-user configuration, never compiled in.
 /// Set it in the menu ("Set hotspot name…"), or seed it on first launch with
@@ -218,7 +218,7 @@ struct WiFiSurvey: Sendable {
     let detail: String
     var problem: String? = nil
     var incomplete = false
-    /// For each in-range name, the scan result to join (index into `scanResults`),
+    /// For each in-range name, the scan result to join (index into `scannedNetworks`),
     /// where a scan returned one. CoreWLAN joins by that object; a name alone goes
     /// through networksetup, a separate process that cannot see this Mac's Wi-Fi state
     /// (measured 2026-12-19).
@@ -286,9 +286,15 @@ struct ScannedNetworks: @unchecked Sendable {
 /// Join a remembered network from Maxbar's own process, which holds the Location
 /// consent that lets CoreWLAN see it. nil = joined. `networksetup -setairportnetwork`
 /// is only the fallback: on macOS 27 it reports the Mac as not associated even while
-/// connected and answered -3900 to 11 of 12 automatic joins (2026-11-21 to 2026-12-19).
-func joinWiFi(network: CWNetwork?, name ssid: String) -> String? {
-    if let network, let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) {
+/// connected, and every automatic saved-network join through it failed from
+/// 2026-11-21 to 2026-12-19 (12 of 12).
+/// The scanned object is only trusted when it still names the saved network: an
+/// index that points elsewhere must never join a network the owner did not save.
+/// `route` names the path actually taken, for the log.
+func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String) -> String? {
+    route = "by name"
+    if let network, network.ssid == ssid, let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) {
+        route = "direct"
         do {
             try iface.associate(to: network, password: nil)
             return nil
@@ -302,13 +308,12 @@ func joinWiFi(network: CWNetwork?, name ssid: String) -> String? {
     return out.isEmpty ? "join timed out (exit \(code))" : out
 }
 
-/// Join a remembered network with its saved password. nil = joined.
-/// networksetup exits 0 even on failure and prints text only when the join failed;
-/// a join killed at the timeout exits non-zero with no text — that is a failure too.
-func joinWiFi(_ ssid: String) -> String? {
-    let (code, out) = run("/usr/sbin/networksetup", ["-setairportnetwork", kWiFiDevice, ssid], timeout: 40)
-    if code == 0 && out.isEmpty { return nil }
-    return out.isEmpty ? "join timed out (exit \(code))" : out
+/// A fresh scan for one saved network, for a retry after the Wi-Fi daemon said it no
+/// longer held the earlier result. nil when no access point answers.
+func rescanWiFi(named ssid: String) -> CWNetwork? {
+    guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) else { return nil }
+    let hits = (try? iface.scanForNetworks(withName: ssid)) ?? []
+    return hits.filter { $0.ssid == ssid }.max { $0.rssiValue < $1.rssiValue }
 }
 
 func setWifiRadio(_ on: Bool) {
@@ -851,7 +856,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         renderMenu()
     }
 
-    private var automaticWiFi: Task<JoinOutcome?, Never>?
+    private var automaticWiFi: Task<(join: (JoinOutcome, JoinStop?), route: String)?, Never>?
     private var automaticDial: Task<DialResult, Never>?
     private var manualJoining = false
     private var manualAttempt = 0
@@ -1054,16 +1059,16 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
     /// Bench a Wi-Fi that failed, doubling per repeat failure and capped (a car Wi-Fi
     /// with no uplink stays in range for hours); see benchSeconds. A pass resets it.
-    /// A refused join keeps its own count: refusals must not lengthen the bench of a
-    /// later "joined, but no internet" on the same network, or the other way round.
+    /// A refused join keeps its own count, and neither count touches the other: a run
+    /// of refusals must not erase the backoff a no-uplink network has built up, and
+    /// refusals must not lengthen the bench of a later "joined, but no internet".
     private func bench(_ ssid: String, now: Date, why: String = "has no internet", transientJoin: Bool = false) {
         let n = (transientJoin ? wifiRefusals[ssid] ?? 0 : wifiFailures[ssid] ?? 0) + 1
-        if transientJoin { wifiRefusals[ssid] = n; wifiFailures[ssid] = nil }
-        else { wifiFailures[ssid] = n; wifiRefusals[ssid] = nil }
+        if transientJoin { wifiRefusals[ssid] = n }
         let secs = benchSeconds(failures: n, transientJoin: transientJoin)
         wifiCooldown[ssid] = now + secs
         if lidWasClosed { benchedWhileLidClosed.insert(ssid) }
-        log("\(ssid) \(why) — not trying it again for \(Int(secs / 60)) min\(lidWasClosed ? " (or until the lid opens)" : "")")
+        log("\(ssid) \(why) — not trying it again for \(benchDurationText(secs))\(lidWasClosed ? " (or until the lid opens)" : "")")
     }
 
     /// Join the best remembered Wi-Fi in range, trying each candidate in order.
@@ -1112,33 +1117,63 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             }
             // The list can change during the ~25s search: look again right before joining.
             if WiFiExclusionStore().contains(ssid) { continue }
-            // macOS often refuses a join for a few seconds (-3900 tmpErr right after
-            // the search's scans): try again rather than giving up on the first answer.
-            let join = Task.detached(priority: .utility) { () -> JoinOutcome? in
+            // macOS can refuse a join with -3900 when it no longer holds the scanned
+            // result. Every later try scans for the network again and joins what that
+            // returns, so the object it hands over is never the one just refused.
+            let first = survey.scannedNetworks.at(survey.joinHits[ssid])
+            let join = Task.detached(priority: .utility) { () -> (join: (JoinOutcome, JoinStop?), route: String)? in
                 guard !Task.isCancelled else { return nil }
-                return joinRetryingTransient(
-                    attempt: { joinWiFi(network: survey.scannedNetworks.at(survey.joinHits[ssid]), name: ssid) },
+                var tries = 0
+                var route = "none"   // the path the last try took, for the log
+                let result = joinRetryingTransient(
+                    attempt: {
+                        tries += 1
+                        let network = tries == 1 ? first : rescanWiFi(named: ssid)
+                        return joinWiFi(network: network, name: ssid, route: &route)
+                    },
                     pause: { Thread.sleep(forTimeInterval: kJoinRetryPauseSeconds) },
-                    stillWanted: { !Task.isCancelled && path.mayRetryJoin(on: wifiPath()) })
+                    stillWanted: {
+                        if Task.isCancelled { return .notWanted }
+                        let now = wifiPath()
+                        if now?.networkName == ssid { return .joined }   // it went through late
+                        return path.retryStop(on: now)
+                    })
+                return (result, route)
             }
             automaticWiFi = join
-            let result = await join.value
+            let attempt = await join.value
             automaticWiFi = nil
-            guard !join.isCancelled, !manualJoining, autoJoin, let result, !result.superseded else {
+            guard !join.isCancelled, !manualJoining, autoJoin, let (result, stop) = attempt?.join, let route = attempt?.route else {
                 log("Automatic Wi-Fi join superseded by a newer selection")
                 outage = OutageGate()
                 return false
             }
+            // A refusal that ended without another try (the Mac moved on, or the link
+            // could not be read) still sits out the short pause.
+            if result.error != nil, stop != nil {
+                let why = stop == .movedAway ? "the Mac moved to another network" : "the Wi-Fi link could not be read"
+                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) stopped after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(why)\(result.error.map { " (\($0.prefix(120)))" } ?? "")")
+                bench(ssid, now: Date(), why: "was refused for now", transientJoin: true)
+                // A failed join can knock the Mac off the phone. When we came from the
+                // phone and the Mac is not on some other network now, make sure it gets
+                // back. On another network by someone's choice: leave that alone.
+                if fromPhone, stop != .movedAway { returningToPhone = true }
+                outage = OutageGate()
+                return false
+            }
             if let err = result.error {
-                let how = survey.joinHits[ssid] == nil ? "by name" : "direct"
-                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(how)) failed after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(160))")
+                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) failed after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(160))")
                 bench(ssid, now: Date(), why: result.transient ? "was refused for now" : "didn't join",
                       transientJoin: result.transient)
                 // A failed join can knock the Mac off the phone: make sure it gets back.
                 if fromPhone { returningToPhone = true }
                 continue
             }
-            log("Joined known Wi-Fi \(ssid) (\(reason))")
+            if stop == .joined {
+                log("Joined known Wi-Fi \(ssid) (\(reason)): the switch finished after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"))")
+            } else {
+                log("Joined known Wi-Fi \(ssid) (\(reason), \(route))")
+            }
             wifiRefusals[ssid] = nil
             benchedCurrent = nil    // we're moving on; that bench isn't ours to lift
             trialWiFi = (ssid, Date(), fromPhone)
