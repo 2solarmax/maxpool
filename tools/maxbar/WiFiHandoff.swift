@@ -116,11 +116,14 @@ struct WiFiDiscovery {
         matches.isEmpty && hasUnnamed
     }
 
-    init(names: [String?]?) {
+    // RED STUB: accepts and ignores the join-target inputs main does not have.
+    private(set) var targets: [String: ScanHit] = [:]
+    init(names: [String?]?, saved: [String] = [], scan: [ScanHit] = []) {
         let named = (names ?? []).compactMap { $0 }.filter { !$0.isEmpty }
         seen = Set(named)
         unnamed = (names?.count ?? 0) - named.count
     }
+    mutating func remember(_ hit: ScanHit, as name: String) {}
 
     mutating func recordDirected(_ name: String?, requested: String) -> Bool {
         guard let name, !name.isEmpty else { unnamedDirected = true; return false }
@@ -138,4 +141,33 @@ func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = 
         matches.insert(first, at: 0)
     }
     return matches
+}
+
+// RED STUB (today's behaviour from main): one join attempt, 10 min bench for every
+// failure, no join targets. Exists only so the new checks can be shown failing.
+let kWiFiCooldownSeconds = 600.0
+let kWiFiCooldownMaxSeconds = 7200.0
+let kWiFiRefusedCooldownSeconds = 45.0
+let kJoinRetryPauseSeconds = 4.0
+struct JoinOutcome: Equatable, Sendable {
+    let error: String?
+    let tries: Int
+    var superseded = false
+    var transient: Bool { error.map(isTransientJoinError) ?? false }
+}
+func isTransientJoinError(_ text: String) -> Bool { false }
+func joinRetryingTransient(attempts: Int = 3, attempt: () -> String?, pause: () -> Void,
+                           stillWanted: () -> Bool) -> JoinOutcome {
+    JoinOutcome(error: attempt(), tries: 1)
+}
+extension WiFiPath {
+    func mayRetryJoin(on latest: WiFiPath?) -> Bool { false }
+}
+func benchSeconds(failures: Int, transientJoin: Bool) -> TimeInterval {
+    min(kWiFiCooldownSeconds * pow(2, Double(failures - 1)), kWiFiCooldownMaxSeconds)
+}
+struct ScanHit: Equatable, Sendable {
+    let name: String?
+    let rssi: Int
+    let index: Int
 }
