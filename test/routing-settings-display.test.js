@@ -97,7 +97,7 @@ test('the routing screen names each value\'s source, the team pool\'s values and
   assert.match(text, /^ {3}Cloud new: connecting$/m, 'a link not polled yet is not blamed on a version');
   assert.match(text, /Where a chat may move/);
   assert.match(text, /^ {3}Claude {3}— {10}When out {3}Never/m, 'the Claude row of the table, read from the router');
-  assert.match(text, /^ For chats that may use every provider · peak hours left out · n\/a: none start there$/m);
+  assert.match(text, /^ For chats on any provider \(cc all\) · no peak hours · n\/a: none start there$/m);
   assert.match(text, /Wait for busy account {2}60s · default/);
 });
 
