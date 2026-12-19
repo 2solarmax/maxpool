@@ -97,7 +97,7 @@ test('the routing screen names each value\'s source, the team pool\'s values and
   assert.match(text, /^ {3}Cloud new: connecting$/m, 'a link not polled yet is not blamed on a version');
   assert.match(text, /Where a chat may move/);
   assert.match(text, /^ {3}Claude {3}— {10}When out {3}Never/m, 'the Claude row of the table, read from the router');
-  assert.match(text, /For chats that may use every provider; peak hours not shown · n\/a: none start there/);
+  assert.match(text, /^ For chats that may use every provider · peak hours left out · n\/a: none start there$/m);
   assert.match(text, /Wait for busy account {2}60s · default/);
 });
 
@@ -163,7 +163,7 @@ test('a Never cell that leaves accounts idle while chats wait gets a notice nami
     'one notice: this pool\'s own setting holds them back, so the cloud\'s is not named twice');
   am.accounts[1].inFlight = 2; am.accounts[2]._remoteInflightCount = 1;
   assert.deepEqual(tui._unusedCapacityNotices(), [], 'no idle GLM account: no notice');
-  am.accounts[1].inFlight = 0;
+  am.accounts[1].inFlight = 0; am.accounts[2]._remoteInflightCount = 0;
   am.setClaudeFallbackForProvider('zai', 'when-exhausted');
   const after = tui._unusedCapacityNotices();
   assert.ok(!after.some(n => n.startsWith('Claude → GLM')), 'When out: this pool\'s setting is not holding GLM back');

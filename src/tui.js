@@ -2614,7 +2614,7 @@ export class TUI {
     }
     out.push(truncLine(` ${dim('Never: waits for its own provider · When out: moves only when its own is out')}`, W));
     const na = fams.some(from => fams.some(to => to !== from && table[from]?.[to] == null));
-    out.push(truncLine(` ${dim(`For chats that may use every provider; peak hours not shown${na ? ' · n/a: none start there' : ''}`)}`, W));
+    out.push(truncLine(` ${dim(`For chats that may use every provider · peak hours left out${na ? ' · n/a: none start there' : ''}`)}`, W));
     return out;
   }
 
