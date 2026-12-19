@@ -187,7 +187,7 @@ function twoPoolAM() {
   link.status = { accounts: [
     { name: 'mk@gomokka', type: 'oauth', accountUuid: 'U1', enabled: true, status: 'active', inFlight: 0, quota: {},
       plan: { tier: 'Max 20x', cadence: 'monthly', priceUsd: 200, billingMonths: 1 },
-      cycles: { wk: [{ startedAt: Date.now() - 8 * 86400_000, endedAt: Date.now() - 86400_000, resetAt: Date.now() - 86400_000, tokens: 5e6, finalUtilization: 1.0, complete: true, axis: 'all' }], ses: [] },
+      cycles: { wk: [{ startedAt: Date.now() - 8 * 86400_000, endedAt: Date.now() - 86400_000, resetAt: Date.now() - 86400_000, tokens: 5e6, finalUtilization: 1.0, complete: true, axis: 'all', owned: true }], ses: [] },
       },
   ] };
   link.identities = new Map([['uuid:U1', { name: 'mk@gomokka', provider: 'anthropic', type: 'oauth' }]]);

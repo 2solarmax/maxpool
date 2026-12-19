@@ -36,7 +36,7 @@ test('F2: a mirror with admitted history still shows the exported live week as C
   const a = am.accounts[0];
   a.remoteCycles = { wk: [{
     startedAt: 0, endedAt: 7 * 86400_000, resetAt: 7 * 86400_000, axis: 'all', tokens: 10_000_000,
-    complete: true, disabledDuring: false, finalUtilization: 0.5, samples: [],
+    complete: true, owned: true, disabledDuring: false, finalUtilization: 0.5, samples: [],
   }] };
   a.remoteOpen = { wk: { startedAt: Date.now() - 2 * 86400_000, windowStartedAt: Date.now() - 2 * 86400_000,
     tokensSoFar: 21_000_000, peakUtilization: 0.7, est: 30_000_000, samples: [], disabledDuring: false, peakReset: false, owned: true } };

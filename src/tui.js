@@ -4708,7 +4708,7 @@ export class TUI {
       const forecast = note && current == null && stats;
       const value = forecast ? tokens(stats.recent) + ' est' : tokens(current);
       return {
-        Account: truncate(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
+        Account: sliceCells(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
         Provider: gray(providerLabel(this.am.accounts[row.index])), Where: gray(row.where || '--'),
         Plan: gray(billing.plan), Current: cyan(value) + pct,
         Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),

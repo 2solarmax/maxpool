@@ -176,6 +176,7 @@ test('legacy history follows the first bound identity, never a later namesake or
   const noProof = mirror([{ ...cycle, owned: undefined }]);
   noProof.accounts[0].remoteCycles.wk[0].owned = undefined;
   assert.doesNotMatch(codex(page(noProof)), /4\.0B/);
+  assert.match(codex(page(noProof)), /unproven/, 'a linked window without ownership still explains its exclusion');
   const unnamed = new AccountManager([{ name: 'anon', type: 'oauth' }], 0.9);
   unnamed.accrueCapacity(0, { input: 4e9 }, now - week);
   unnamed.capacity.closeCycle('anon', 'wk', now, { finalUtilization: 1 });
@@ -186,14 +187,15 @@ test('folded tails, handoffs, refills and expired snapshots keep their evidence'
   const am = new AccountManager([{ name: 'fold', type: 'oauth', accountUuid: 'one' }], 0.9);
   am.accrueCapacity(0, { input: 1e9 }, now - week);
   am.capacity.closeCycle('fold', 'wk', now, { resetAt: now, finalUtilization: 1 });
-  am.capacity.accrue('fold', { input: 1 }, now, ['wk'], 'other');
+  const otherOwner = JSON.stringify(['claude', 'uuid:other']);
+  am.capacity.accrue('fold', { input: 1 }, now, ['wk'], otherOwner);
   am.capacity.closeCycle('fold', 'wk', now, { resetAt: now });
   assert.equal(am.getStatus().accounts[0].cycles.wk.at(-1).owned, false);
   am.accrueCapacity(0, { input: 1e6 }, now + 1);
   const before = am.capacity.serialize();
   am.accrueCapacity(0, { input: 1e6 }, now + 2);
   const after = am.capacity.serialize();
-  after.accounts.fold.wk.open.owner = 'another-worker';
+  after.accounts.fold.wk.open.owner = otherOwner;
   const merged = new AccountManager([{ name: 'fold', type: 'oauth', accountUuid: 'one' }], 0.9);
   merged.restoreCapacityState(before);
   merged.capacity.applyDrain(CapacityLedger.drainDelta(before, after));
@@ -252,7 +254,9 @@ test('a late join in a long window uses both endpoints even below a 20 point ris
 test('one long record with one measured reset tail counts once, never across the refill', () => {
   const samples = [{ t: now - week, tokens: 8e9, util: 0 }, { t: now - 60000, tokens: 11e9, util: 0.75 }];
   const tail = { ...cycle, startedAt: now - 2 * week, tokens: 11e9, samples, spansRefill: true, finalUtilization: 0.75 };
-  const am = mirror([tail], { startedAt: now - week, tokensSoFar: 11e9, samples, peakUtilization: 0.75 });
+  // The new live window is still running, separate from the closed reset tail.
+  const am = mirror([tail], { startedAt: now, windowStartedAt: now, tokensSoFar: 2e9,
+    samples: [{ t: now, tokens: 2e9, util: 0.5 }], peakUtilization: 0.5 });
   assert.match(codex(page(am)), /4\.0B\s+@50%\s+4\.0B\s+4\.0B\s+4\.0B\s+1/);
   for (const bad of [{ spansRefill: false }, { samples: [] }, { axis: 'io' }, { disabledDuring: true },
     { samples: [{ ...samples[0], t: now - 2 * week }, samples[1]] }, { startedAt: now, partialReason: 'repaired-future-endedAt' }]) {

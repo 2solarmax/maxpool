@@ -271,7 +271,7 @@ test('G1: the page shows a per-account row with the capacity columns once cycles
   // columns honestly read "--" (a delivered number would mix units with the tank
   // columns — the 2026-10-13 fix). windowStats still records the delivery:
   assert.equal(am.capacity.windowStats('claude1', 'ses').prev, 2000);
-  assert.match(page, /--\s+--\s+--\s+--/, 'reading-less cycles render dashes, not fake tanks');
+  assert.match(page, /claude1.*--\s+no sample\s+--\s+--\s+--/, 'cycles without readings explain the missing estimates');
 });
 
 test('G2: a fresh install says WHY the page is empty instead of showing zeros', () => {
@@ -280,7 +280,7 @@ test('G2: a fresh install says WHY the page is empty instead of showing zeros', 
   assert.match(page, /Capacity = tokens a FULL window holds/, 'the formula footer explains the table');
   assert.doesNotMatch(page, /no completed cycle yet/,
     'never the old jargon — it was true and told the reader nothing (2026-08-25)');
-  assert.match(page,/--\s+--\s+--\s+--/, 'a fresh install shows dashes, never zeros');
+  assert.match(page, /claude1.*--\s+first 5h\s+--\s+--\s+--/, 'a fresh install explains the wait, never zeros');
 });
 
 test('G3: the no-weekly account distinguishes estimates from provider limits', () => {
@@ -519,8 +519,7 @@ test('J4: every row starts its columns at the SAME position, whatever the name l
   // each row's numbers landed in a different place. Unreadable, and invisible to any
   // test that used a single account name.
   const am = new AM([
-    { name: 'ab', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 },
-    { name: 'a-very-long-account-name', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 },
+    oauth('ab'), oauth('a-very-long-account-name'),
   ], 0.90);
   const bj = Date.now() - 5 * 3600_000;
   for (const a of am.accounts) {
@@ -930,15 +929,11 @@ test('V1: every row with an open window shows the LIVE now-tag that tracks accru
   am.accounts[0].quota.unified5hReset = Date.now() - 5 * 3600_000;
   am.accounts[0].quota.unified5h = 0.9;
   am.refreshExpiredQuotas();
-  // refreshExpiredQuotas nulls the reading at rollover; the next real response header
-  // re-supplies it — mirror that before the accrual.
-  am.accounts[0].quota.unified5h = 0.9;
-  // One timestamp for both: the reading counts as fresh only if it arrived no earlier
-  // than the window it describes opened, and two separate clock reads straddled a
-  // millisecond often enough to fail CI (2026-12-07, run 47823572973).
-  const at = Date.now();
-  am.capacity.noteUtilizationObserved(at);
-  am.accrueCapacity(0, { input: 15_000, output: 0 }, at);  // open window ticking
+  // A probe after accrual pairs the current quota with this window's tokens.
+  const at = Date.now() - 1000;
+  am.accrueCapacity(0, { input: 15_000, output: 0 }, at);
+  am.applyUsageData(0, { fiveHour: { utilization: 0.9, resetAt: at - 1000 + 5 * 3600_000 } });
+  am.closeExpiredCapacityCycles();
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');

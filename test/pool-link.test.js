@@ -673,9 +673,9 @@ test('capacity page $/1M: price ÷ measured weekly tank, monthly-normalized (own
   assert.ok(Math.abs(monthlyPriceUSD([{ status: 'VALID', autoRenew: true, billingCycle: 'annually', price: 1411.2 }]) - 117.6) < 1e-9);
   assert.equal(monthlyPriceUSD([]), null);
   assert.equal(monthlyPriceUSD([{ status: 'VALID', autoRenew: true, billingCycle: 'weekly', price: 5 }]), null, 'unknown cycle → null');
-  // end-to-end render: provider row with wk tank 8M and $134.4/mo → $16.80/1M
+  // The provider config supplies authToken; the manager derives the ledger identity.
   const am = new AccountManager([
-    { name: 'glm q', type: 'provider', provider: 'zai', credential: 'k', profiles: ['all'],
+    { name: 'glm q', type: 'provider', provider: 'zai', authToken: 'fixture', profiles: ['all'],
       plan: { priceUsd: 403.2, cadence: 'quarterly' } },
     { name: 'claude priced', type: 'oauth', accountUuid: 'C9', accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
   ], 0.9, { routingMode: 'balance', monthlyPriceUSD: { 'claude priced': 200 } });

@@ -98,8 +98,13 @@ function reading(am, row, win) {
   });
   const owned = a.remote || (open && am.capacityOwnedBy(a, open));
   const current = eligible && owned && !sharedUse ? observed(open, win, false) : null;
-  // Measurements exist, but nothing yet proves they belong to this account.
-  const unproven = !history.length && am.capacityHistory(a, win).some(c => c.axis === 'all');
+  // Check only this group's sources. Placement also looks up a mirror's old
+  // name locally, which can belong to a different provider altogether.
+  const unproven = !history.length && row.group.some(i => {
+    const member = am.accounts[i];
+    const cycles = member.remote ? member.remoteCycles?.[win] : am.capacity.closedCycles(member.name, win);
+    return Array.isArray(cycles) && cycles.some(c => c.axis === 'all');
+  });
   return { current, used, stats, open, history, unproven };
 }
 
