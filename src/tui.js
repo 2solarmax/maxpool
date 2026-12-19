@@ -2483,9 +2483,8 @@ export class TUI {
     return out;
   }
 
-  /** The move-over table, read from the router itself (crossProviderTable runs the real
-   *  router on a scratch pool). Cached until a setting it reads changes. */
-  _moveTableLines(W = 80) {
+  /** crossProviderTable for this pool's settings, recomputed only when a setting it reads changes. */
+  _currentMoveTable() {
     const sch = this.am.scheduler || {};
     const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting,
       ...['zai', 'kimi', 'codex'].map(p => [sch.providers?.[p]?.claudeFallback, sch.providers?.[p]?.sessionRouting])]);
@@ -2493,7 +2492,54 @@ export class TUI {
       this._moveTableKey = key;
       try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
     }
-    const table = this._moveTable;
+    return this._moveTable;
+  }
+
+  /** Accounts of a provider that could take a chat right now: enabled, reachable, not
+   *  paused, capped or out for the week, and not busy. Pure (same predicates as the rows). */
+  _roomOn(family) {
+    const fam = (a) => (a.type === 'provider' ? a.provider : a.provider === 'codex' ? 'codex' : 'claude');
+    return this.am.accounts.filter(a => fam(a) === family && a.enabled !== false && !a.poolBenchedBy && !a.refreshDead
+      && !(a.remote && (a.remote.link?.lastError || a.remote.link?.lastOkAt == null))
+      && a.status !== 'throttled' && a.status !== 'exhausted' && a.status !== 'error'
+      && !(a.inFlight > 0) && !(a.remote && (a._remoteInflightCount || 0) > 0)
+      && !sessionFull(this.am, a) && !weekFull(this.am, a) && !capBenched(this.am, a));
+  }
+
+  /** A notice for each setting that keeps accounts with room idle while chats wait (owner
+   *  2026-12-14: "Warn when a setting leaves capacity unused"; the morning of 2026-12-14,
+   *  Claude -> GLM Never left GLM accounts idle while requests waited). Shown only while it
+   *  is true; names the setting, the idle capacity and the key that changes it. */
+  _unusedCapacityNotices() {
+    const waiting = this.am.queueState?.waiting?.length || 0;
+    if (!waiting) return [];
+    const out = [];
+    const chats = `${waiting} chat${waiting === 1 ? '' : 's'} waiting`;
+    const table = this._currentMoveTable();
+    for (const [to, key] of [['zai', 'g'], ['kimi', 'k']]) {
+      const room = this._roomOn(to);
+      const local = room.filter(a => !a.remote).length;
+      const cloud = room.length - local;
+      if (table?.claude?.[to] === 'never' && room.length) {
+        const where = [local ? `${local} here` : '', cloud ? `${cloud} on the cloud` : ''].filter(Boolean).join(', ');
+        out.push(`Claude → ${PROVIDER_LABEL[to]} is Never · ${PROVIDER_LABEL[to]} accounts idle (${where}) · ${chats} · ${key} to change`);
+      }
+      for (const link of this.am.poolLinks || []) {
+        const r = readReportedSettings(link.status);
+        const cell = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        const theirs = room.filter(a => a.remote?.link === link).length;
+        if (r?.mode?.value === 'sticky' && cell?.value === 'never' && theirs) {
+          out.push(`cloud ${cleanLabel(link.name)}: Claude → ${PROVIDER_LABEL[to]} is Never · ${theirs} idle there · ${chats} · set on the cloud`);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** The move-over table, read from the router itself (crossProviderTable runs the real
+   *  router on a scratch pool). Cached until a setting it reads changes. */
+  _moveTableLines(W = 80) {
+    const table = this._currentMoveTable();
     if (!table) return [];
     const present = new Set(this.am.accounts.map(a => (a.provider === 'zai' || a.provider === 'kimi' || a.provider === 'codex') ? a.provider : 'claude'));
     const fams = PROVIDERS.filter(p => present.has(p));
@@ -3660,6 +3706,9 @@ export class TUI {
         }
       } catch { /* display-only; never let the oracle break the render */ }
       lines.push(` ${cyan(' Parked')} ${dim(`${queuedCount} request${queuedCount === 1 ? '' : 's'} held  oldest ${formatMs(oldest)}  ·  ${why}`)}`);
+      try {
+        for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));
+      } catch { /* display-only */ }
     }
 
     // ── Capacity page — a DEDICATED screen, not a footer panel. It replaces the

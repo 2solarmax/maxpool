@@ -89,13 +89,17 @@ const setting = (x, ok) => (x && typeof x === 'object' && SOURCES.has(x.source) 
 export function readReportedSettings(status) {
   const r = status?.routingSettings;
   if (!r || typeof r !== 'object' || r.version !== ROUTING_SETTINGS_VERSION) return null;
-  const str = (v) => typeof v === 'string' && v.length > 0 && v.length < 40;
+  // Only known values: a newer pool's unknown mode must read as not reported, never be shown
+  // as some other mode, and nothing from the link is ever printed as raw text.
+  const MODES = new Set(['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky']);
+  const mode = (v) => MODES.has(v);
+  const codex = (v) => v === 'same-provider' || v === 'cross-provider';
   const num = (v) => typeof v === 'number' && Number.isFinite(v);
   return {
-    mode: setting(r.mode, str),
+    mode: setting(r.mode, mode),
     claudeToGlm: setting(r.claudeToGlm, isFallback),
     claudeToKimi: setting(r.claudeToKimi, isFallback),
-    chatgptSessions: setting(r.chatgptSessions, str),
+    chatgptSessions: setting(r.chatgptSessions, codex),
     busyWaitMs: setting(r.busyWaitMs, num),
     weeklyAware: setting(r.weeklyAware, (v) => typeof v === 'boolean'),
     pausePoint: setting(r.pausePoint, num),
@@ -160,3 +164,4 @@ export function crossProviderTable(AccountManager, scheduler = {}) {
   } finally { console.log = log; console.warn = warn; console.error = err; }
   return table;
 }
+

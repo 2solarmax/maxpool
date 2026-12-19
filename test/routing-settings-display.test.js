@@ -51,6 +51,8 @@ test('the cloud reports its settings in its status; an older pool reports none',
   const odd = readReportedSettings({ routingSettings: { version: 1, claudeToGlm: { value: 'sometimes', source: 'local' }, mode: { value: 'sticky', source: 'mystery' } } });
   assert.equal(odd.claudeToGlm, null, 'an unknown value is not shown as if it were one');
   assert.equal(odd.mode, null, 'an unknown source is not shown either');
+  const newer = readReportedSettings({ routingSettings: { version: 1, mode: { value: 'prefer-everything', source: 'local' } } });
+  assert.equal(newer.mode, null, 'a mode this build does not know reads as not reported, not as another mode');
 });
 
 test('the move-over table is read from the router: g and k only change sticky, o bars ChatGPT everywhere', () => {
@@ -139,4 +141,25 @@ test('a Claude row with no 5-hour reading says its pause point is not in force',
   assert.doesNotMatch(row(am, 1), /no reading/, 'not on GLM rows: their missing reading reads "probing"');
   am.accounts[0].enabled = false;
   assert.doesNotMatch(row(am, 0), /no reading/, 'not on a disabled row');
+});
+
+test('a Never cell that leaves accounts idle while chats wait gets a notice naming the key', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky' });
+  Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
+  // g2 stands for an account on the cloud (a mirror row of a reachable link).
+  const link = { name: 'team', lastOkAt: Date.now(), status: new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' }).getStatus() };
+  am.poolLinks = [link];
+  am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
+  const tui = tuiFor(am);
+  assert.deepEqual(tui._unusedCapacityNotices(), [], 'nothing waiting: no notice');
+  am.queueState.waiting.push({ queuedAt: Date.now() }, { queuedAt: Date.now() });
+  const notices = tui._unusedCapacityNotices();
+  assert.ok(notices.some(n => n === 'Claude → GLM is Never · GLM accounts idle (1 here, 1 on the cloud) · 2 chats waiting · g to change'), notices.join('\n'));
+  assert.ok(notices.some(n => n.startsWith('cloud team: Claude → GLM is Never · 1 idle there')), 'the cloud\'s own Never cell, set on the cloud');
+  am.accounts[1].inFlight = 2; am.accounts[2]._remoteInflightCount = 1;
+  assert.deepEqual(tui._unusedCapacityNotices(), [], 'no idle GLM account: no notice');
+  am.accounts[1].inFlight = 0;
+  am.setClaudeFallbackForProvider('zai', 'when-exhausted');
+  assert.ok(!tui._unusedCapacityNotices().some(n => n.startsWith('Claude → GLM')), 'When out: the setting is not holding GLM back');
+  am.queueState.waiting.length = 0;
 });
