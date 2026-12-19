@@ -109,7 +109,8 @@ export function readReportedSettings(status) {
 const HOUR = 3_600_000;
 const scratchAccount = (family, now) => {
   if (family === 'claude') return { name: 'claude', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: now + HOUR, accountUuid: 'U-claude' };
-  if (family === 'codex') return { name: 'codex', type: 'oauth', provider: 'codex', codexAuth: 'native', codexAccountId: 'w-codex', accountUuid: 'u-codex', accessToken: 't', priority: 30, codexModels: [{ slug: 'gpt-6.2-sol', efforts: ['high'] }] };
+  if (family === 'codex') return { name: 'codex', type: 'oauth', provider: 'codex', codexAuth: 'native', codexAccountId: 'w-codex', accountUuid: 'u-codex', accessToken: 't', priority: 30,
+    codexModels: ['astra', 'sol', 'luna'].map(f => ({ slug: `gpt-6.2-${f}`, efforts: ['high'] })) };   // one model per Claude class
   return { name: family, type: 'provider', provider: family, apiKey: 'k', priority: family === 'zai' ? 10 : 20 };
 };
 const setReading = (a, used, now) => {
@@ -165,3 +166,19 @@ export function crossProviderTable(AccountManager, scheduler = {}) {
   return table;
 }
 
+/** The routing settings in `maxpool status`, each with where its value comes from. A pool
+ *  older than the routing-settings change reports none; then only the pause point is known. */
+export function routingSettingsStatusLines(data) {
+  const s = readReportedSettings(data);
+  if (!s) return [`Switch at:      ${(data.switchThreshold * 100).toFixed(0)}% usage`];
+  const FB = { never: 'never', 'when-exhausted': 'when out', always: 'anytime' };
+  const MODE = { balance: 'Balance all', 'prefer-claude': 'Prefer Claude', 'prefer-zai': 'Prefer GLM', 'prefer-kimi': 'Prefer Kimi', sticky: 'One account per session' };
+  const v = (x, text) => (x ? `${text} (${x.source})` : 'not reported');
+  const lines = [`Routing mode:   ${v(s.mode, MODE[s.mode?.value])}`];
+  if (s.mode?.value === 'sticky') {
+    lines.push(`Claude → GLM:   ${v(s.claudeToGlm, FB[s.claudeToGlm?.value])}`);
+    lines.push(`Claude → Kimi:  ${v(s.claudeToKimi, FB[s.claudeToKimi?.value])}`);
+  }
+  lines.push(`Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`);
+  return lines;
+}

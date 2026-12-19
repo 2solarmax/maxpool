@@ -91,8 +91,8 @@ test('the routing screen names each value\'s source, the team pool\'s values and
   assert.match(text, /^ m Mode {2}One account per session · default$/m);
   assert.match(text, /g Claude → GLM {2}When out · local {3}k Claude → Kimi {2}Never · default/);
   assert.match(text, /Pause point {2}Claude and ChatGPT 90% · default/);
-  assert.match(text, /Team pool team: One account per session · g Never · k Never · pause 95% · cloud/);
-  assert.match(text, /Team pool old: settings not reported \(older version\)/);
+  assert.match(text, /^ {3}Cloud team: One account per session · g Never · k Never · pause 95%$/m);
+  assert.match(text, /^ {3}Cloud old: settings not reported \(older version\)$/m);
   assert.match(text, /Where a chat may move/);
   assert.match(text, /^ {3}Claude {4}— /m, 'a Claude row in the table');
   assert.match(text, /Wait for busy account {2}60s · default/);
@@ -162,4 +162,25 @@ test('a Never cell that leaves accounts idle while chats wait gets a notice nami
   am.setClaudeFallbackForProvider('zai', 'when-exhausted');
   assert.ok(!tui._unusedCapacityNotices().some(n => n.startsWith('Claude → GLM')), 'When out: the setting is not holding GLM back');
   am.queueState.waiting.length = 0;
+});
+
+test('maxpool status names each routing setting\'s source; an older pool shows only its switch point', async () => {
+  const { routingSettingsStatusLines } = await import('../src/routing-settings.js');
+  const status = new AccountManager([oauth('a1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } }).getStatus();
+  assert.deepEqual(routingSettingsStatusLines(status), [
+    'Routing mode:   One account per session (default)',
+    'Claude → GLM:   when out (local)',
+    'Claude → Kimi:  never (default)',
+    'Pause point:    90% for Claude and ChatGPT (default)',
+  ]);
+  assert.deepEqual(routingSettingsStatusLines({ switchThreshold: 0.95 }), ['Switch at:      95% usage']);
+});
+
+test('the routing screen shows requests refused in the last hour by cause', () => {
+  const am = new AccountManager([oauth('a1')], 0.9);
+  am.routingReport = () => ({ version: 1, source: 'here', asOf: Date.now(), recent: null,
+    service: { '1h': { requests: 40, concurrencyDenied: 3, sessionDenied: 1, weeklyDenied: 0, unclassifiedDenied: 2, queuedRequests: 5 } } });
+  const text = detail(am).join('\n');
+  assert.match(text, /^ Last hour {2}Here: refused busy 3 · 5h 1 · weekly 0 · other 2 · 5 of 40 waited$/m);
+  for (const l of detail(am)) assert.ok(l.length <= 80, l);
 });

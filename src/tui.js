@@ -2467,19 +2467,41 @@ export class TUI {
         + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
     }
     out.push(truncLine(` Pause point  Claude and ChatGPT ${cyan(`${Math.round(s.pausePoint.value * 100)}%`)} ${sourceTag(s.pausePoint.source)}`
-      + `   ${dim('GLM and Kimi 100%  · an account cap pauses sooner')}`, W));
+      + `   ${dim('GLM and Kimi 100%')}`, W));
     for (const link of this.am.poolLinks || []) {
       const r = readReportedSettings(link.status);
       const name = cleanLabel(link.name);
-      if (!r) { out.push(truncLine(`   ${dim(`Team pool ${name}: settings not reported (older version)`)}`, W)); continue; }
+      if (!r) { out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(': settings not reported (older version)')}`, W)); continue; }
       const parts = [];
       if (r.mode) parts.push(this._routingModeDef(r.mode.value).label);
       if (r.claudeToGlm) parts.push(`g ${FB[r.claudeToGlm.value]}`);
       if (r.claudeToKimi) parts.push(`k ${FB[r.claudeToKimi.value]}`);
       if (r.pausePoint) parts.push(`pause ${Math.round(r.pausePoint.value * 100)}%`);
-      out.push(truncLine(`   ${dim(`Team pool ${name}:`)} ${parts.join(dim(' · '))} ${sourceTag('cloud')}`, W));
+      // The leading "Cloud" is the source label for every value on the line.
+      if (r.mode?.value !== 'sticky') parts.splice(1, 2);
+      out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(':')} ${parts.join(dim(' · '))}`, W));
     }
     out.push(...this._moveTableLines(W));
+    out.push(...this._refusalLines(W));
+    return out;
+  }
+
+  /** Requests refused or held in the last hour, by cause, per pool (this one and each team
+   *  pool that reports it). The counters are the analytics screen's; the routing screen
+   *  shows them next to the settings that cause them. */
+  _refusalLines(W = 80, now = Date.now()) {
+    const out = [];
+    let sources = [];
+    try { sources = routingSources(this.am, now); } catch { return out; }
+    for (const src of sources) {
+      const h = src.report?.service?.['1h'];
+      if (!h || !(h.requests > 0)) continue;
+      const n = (v) => (Number.isFinite(v) ? v : 0);
+      const who = src.name === 'This worker' ? 'Here' : `${cyan('Cloud')} ${cleanLabel(src.name)}`;
+      const causes = [['busy', h.concurrencyDenied], ['5h', h.sessionDenied], ['weekly', h.weeklyDenied], ['other', h.unclassifiedDenied]]
+        .map(([label, v]) => `${label} ${n(v)}`).join(dim(' · '));
+      out.push(truncLine(` ${dim('Last hour')}  ${who}: refused ${causes} ${dim(`· ${n(h.queuedRequests)} of ${n(h.requests)} waited`)}`, W));
+    }
     return out;
   }
 
@@ -2546,7 +2568,7 @@ export class TUI {
     if (fams.length < 2) return [];
     const col = 11;
     const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
-    const out = [truncLine(` Where a chat may move ${dim('— from the provider it started on (row) to another (column)')}`, W)];
+    const out = [truncLine(` Where a chat may move ${dim('· row: where it started · column: where it may go')}`, W)];
     out.push(truncLine(`   ${pad('', 9)}${fams.map(p => dim(pad(PROVIDER_LABEL[p], col))).join('')}`, W));
     for (const from of fams) {
       const cells = fams.map(to => {
@@ -2558,6 +2580,9 @@ export class TUI {
       out.push(truncLine(`   ${pad(PROVIDER_LABEL[from], 9)}${cells.join('')}`, W));
     }
     out.push(truncLine(` ${dim('Never: waits for its own provider · When out: moves only when its own is out')}`, W));
+    if (fams.some(from => fams.some(to => to !== from && table[from]?.[to] == null))) {
+      out.push(truncLine(` ${dim('n/a: no chat starts on that provider under these settings')}`, W));
+    }
     return out;
   }
 

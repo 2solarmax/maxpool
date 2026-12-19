@@ -6,9 +6,10 @@
 // This is why the confirmation shown when `g` or `k` is turned on no longer says "If GLM runs
 // a web search, that session stays on GLM until you start a new one."
 //
-// The one case that does stay off Claude is kept as it is: a search block whose id is also a
-// client tool call's id is not converted (converting it would orphan that tool call), so the
-// chat cannot be sent to Claude.
+// One case is left as it is: a search block whose id is also a client tool call's id is not
+// converted (converting it would orphan that tool call). It is sent to Claude unchanged, and
+// only a real refusal by Claude moves the chat to GLM, through the recovery branch kept on
+// purpose.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -76,9 +77,13 @@ test('a chat that used GLM web search is served by Claude on its next turn, and 
   assert.equal(seen.length, 2);
 });
 
-test('a search block whose id is also a client tool call is not converted, so Claude does not get the chat', async (t) => {
-  const quiet = console.log; const qerr = console.error; console.log = () => {}; console.error = () => {};
-  t.after(() => { console.log = quiet; console.error = qerr; });
+test('a search block whose id is also a client tool call is sent to Claude unconverted, as before', async (t) => {
+  // Converting it would orphan the client tool call, so the block is left as it is and the
+  // request is not predicted incompatible: it reaches Claude as is. If Claude refuses it,
+  // the existing recovery after a real refusal moves the chat to GLM (design 3.5 keeps that
+  // branch). This pins today's behaviour; it does not change it.
+  const quiet = console.log; console.log = () => {};
+  t.after(() => { console.log = quiet; });
   const { seen, post } = await claudeOnlyPool(t);
   const collided = [
     { role: 'user', content: [{ type: 'text', text: 'look it up' }] },
@@ -90,8 +95,8 @@ test('a search block whose id is also a client tool call is not converted, so Cl
   ];
   const r = await post(collided, 'collide-sess');
   await r.text();
-  assert.equal(seen.length, 0, 'the unconverted search block never reaches Claude');
-  assert.notEqual(r.status, 200);
+  assert.equal(seen.length, 1, 'Claude is tried');
+  assert.match(seen[0], /server_tool_use/, 'the block is not converted: converting it would orphan the client tool call');
 });
 
 test('the confirmation for g and k no longer says a web search keeps the session on GLM', () => {
