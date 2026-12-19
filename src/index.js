@@ -27,6 +27,7 @@ import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
 import { AccountManager, combineEfficiency } from './account-manager.js';
+import { routingSettingsStatusLines } from './routing-settings.js';
 import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
@@ -2490,7 +2491,8 @@ async function statusCommand() {
       : 'automatic load balancing';
     console.log(`Routing:        ${routing}`);
     console.log(`Last selected:  ${data.currentAccount}`);
-    console.log(`Switch at:      ${(data.switchThreshold * 100).toFixed(0)}% usage\n`);
+    for (const line of routingSettingsStatusLines(data)) console.log(line);
+    console.log('');
     if (data.upstreamThrottle?.active || data.upstreamThrottle?.queued) {
       const state = data.upstreamThrottle.active
         ? data.upstreamThrottle.probeInFlight
