@@ -5,9 +5,14 @@
 #        Each argument is the file to check; a mutated copy can be passed so CI can
 #        prove the checks fail on broken code.
 set -euo pipefail
+# Resolve the arguments before changing folder, so a path relative to the caller
+# still points at the right file.
+abspath() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd)" "$(basename "$1")"); }
+EXCLUSIONS="${1:+$(abspath "$1")}"
+HANDOFF="${2:+$(abspath "$2")}"
 cd "$(dirname "$0")"
-EXCLUSIONS="${1:-WiFiExclusions.swift}"
-HANDOFF="${2:-WiFiHandoff.swift}"
+EXCLUSIONS="${EXCLUSIONS:-WiFiExclusions.swift}"
+HANDOFF="${HANDOFF:-WiFiHandoff.swift}"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 cp "$EXCLUSIONS" "$OUT/WiFiExclusions.swift"

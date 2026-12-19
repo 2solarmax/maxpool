@@ -318,6 +318,17 @@ do {
     check(transientPhoneJoinError(tmpErr) && transientPhoneJoinError(notFound), "the phone join still retries its two answers")
     check(!transientPhoneJoinError(cwTimeout), "the phone join's rule is unchanged: a timeout is not retried there")
 
+    // When the direct route is refused, the same try falls back to networksetup and
+    // the answer carries both. Both refused: still a refusal, so it is retried.
+    let bothRefused = "Error: -3900  The operation couldn’t be completed. | by name: \(tmpErr)"
+    check(isTransientJoinError(bothRefused), "a refusal by both routes is retried")
+    check(!timedOutJoin(bothRefused), "a refusal by both routes is not a timeout")
+    check(timedOutJoin(cwTimeout), "a CoreWLAN timeout is recognised")
+    check(!timedOutJoin(tmpErr) && !timedOutJoin(notFound), "a refusal is not a timeout")
+    check(!timedOutJoin("join timed out (exit 9)"), "networksetup killed at its limit keeps its old handling")
+    check(!timedOutJoin("Error: -3909  Association denied"), "a denial is not a timeout")
+    check(!timedOutJoin("Error: -39050  wrong length"), "a longer code is not the timeout code")
+
     // `answers` is read each time the choice is consulted. `asked` records the pause
     // count at each of those moments: a refusal asks before its pause (same count as
     // the previous ask) and again after it (count + 1).

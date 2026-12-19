@@ -214,6 +214,17 @@ func joinErrorText(_ code: Int, _ message: String) -> String {
     "Error: \(code)  \(message)"
 }
 
+/// CoreWLAN answered that the association timed out (-3905). The switch may still
+/// complete, so the join is not judged as failed. A refusal anywhere in the answer
+/// outranks it: then the network really did turn the Mac away. networksetup killed
+/// at its own limit ("join timed out") is not this: it keeps its old handling.
+func timedOutJoin(_ text: String) -> Bool {
+    guard !isTransientJoinError(text) else { return false }
+    guard let range = text.range(of: "Error: -") else { return false }
+    let digits = text[range.upperBound...].prefix { $0.isNumber }
+    return Int("-" + digits) == CWJoinError.timeout.rawValue
+}
+
 /// One join, tried again after a pause when macOS refused it for a transient reason.
 /// `error` nil = joined; `tries` counts calls to `attempt`.
 struct JoinOutcome: Equatable, Sendable {
