@@ -111,19 +111,32 @@ struct WiFiDiscovery {
     private(set) var seen: Set<String>
     let unnamed: Int
     private var unnamedDirected = false
+    /// Join targets by saved name: the strongest scanned result per saved name
+    /// (index into the scan), or nothing when the name was only looked up.
+    private(set) var targets: [String: ScanHit] = [:]
     var hasUnnamed: Bool { unnamed > 0 || unnamedDirected }
     func namesUnavailable(matches: [String]) -> Bool {
         matches.isEmpty && hasUnnamed
     }
 
-    // RED STUB: accepts and ignores the join-target inputs main does not have.
-    private(set) var targets: [String: ScanHit] = [:]
     init(names: [String?]?, saved: [String] = [], scan: [ScanHit] = []) {
         let named = (names ?? []).compactMap { $0 }.filter { !$0.isEmpty }
         seen = Set(named)
         unnamed = (names?.count ?? 0) - named.count
+        for hit in scan where hit.name.map(saved.contains) == true { keep(hit, as: hit.name ?? "") }
     }
-    mutating func remember(_ hit: ScanHit, as name: String) {}
+
+    /// A directed scan confirmed this network is the saved name it was asked for.
+    /// A full-scan hit stands: it carries a real signal reading.
+    mutating func remember(_ hit: ScanHit, as name: String) {
+        guard targets[name] == nil else { return }
+        targets[name] = hit
+    }
+
+    private mutating func keep(_ hit: ScanHit, as name: String) {
+        if let kept = targets[name], kept.rssi >= hit.rssi { return }
+        targets[name] = hit
+    }
 
     mutating func recordDirected(_ name: String?, requested: String) -> Bool {
         guard let name, !name.isEmpty else { unnamedDirected = true; return false }
@@ -131,6 +144,14 @@ struct WiFiDiscovery {
         seen.insert(name)
         return true
     }
+}
+
+/// One network a scan returned, in the form the pure logic can compare. `index`
+/// points at the scan result the join uses (CoreWLAN joins by the scanned object).
+struct ScanHit: Equatable, Sendable {
+    let name: String?
+    let rssi: Int
+    let index: Int
 }
 
 /// The saved list, never a broadcast name, determines what can be joined.
@@ -143,31 +164,64 @@ func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = 
     return matches
 }
 
-// RED STUB (today's behaviour from main): one join attempt, 10 min bench for every
-// failure, no join targets. Exists only so the new checks can be shown failing.
-let kWiFiCooldownSeconds = 600.0
-let kWiFiCooldownMaxSeconds = 7200.0
+
+let kWiFiCooldownSeconds = 600.0        // a Wi-Fi with no internet sits out 10 min, doubling
+let kWiFiCooldownMaxSeconds = 7200.0    // per repeat failure, capped at 2 h (car Wi-Fi etc.)
+/// How long a saved network sits out after macOS refused to join it for now.
+/// Under one look-back interval (kPollSeconds * kHotspotLookbackChecks ≈ 60 s), so the
+/// next look finds it eligible instead of "cooling down".
 let kWiFiRefusedCooldownSeconds = 45.0
-let kJoinRetryPauseSeconds = 4.0
+let kJoinRetryPauseSeconds = 4.0        // between tries of one join (phone or saved Wi-Fi)
+
+/// networksetup's wording when macOS can't take a join yet: the network dropped out
+/// of the scan cache, or the Wi-Fi daemon answered with an error it reports as
+/// temporary. Waiting a few seconds and asking again usually works.
+func isTransientJoinError(_ text: String) -> Bool {
+    text.contains("Could not find network") || text.contains("-3900")
+}
+
+/// One join, tried again after a pause when macOS refused it for a transient reason.
+/// `error` nil = joined; `tries` counts calls to `attempt`.
 struct JoinOutcome: Equatable, Sendable {
     let error: String?
     let tries: Int
+    /// The join was stopped because the Mac moved to another link before the next try.
     var superseded = false
     var transient: Bool { error.map(isTransientJoinError) ?? false }
 }
-func isTransientJoinError(_ text: String) -> Bool { false }
+
+/// `stillWanted` is asked after each pause: false stops before the next try, so a
+/// newer choice (a manual join, another network) is never overridden.
 func joinRetryingTransient(attempts: Int = 3, attempt: () -> String?, pause: () -> Void,
                            stillWanted: () -> Bool) -> JoinOutcome {
-    JoinOutcome(error: attempt(), tries: 1)
+    var error: String?
+    var tries = 0
+    while tries < attempts {
+        tries += 1
+        error = attempt()
+        guard let err = error, isTransientJoinError(err), tries < attempts else { break }
+        // Asked before and after the pause: a manual join must not wait out a pause first.
+        guard stillWanted() else { return JoinOutcome(error: err, tries: tries, superseded: true) }
+        pause()
+        guard stillWanted() else { return JoinOutcome(error: err, tries: tries, superseded: true) }
+    }
+    return JoinOutcome(error: error, tries: tries)
 }
+
 extension WiFiPath {
-    func mayRetryJoin(on latest: WiFiPath?) -> Bool { false }
+    /// Between tries: carry on from the link the search started on, or from no link
+    /// (a failed join can drop it). Any other link is a newer choice; leave it alone.
+    func mayRetryJoin(on latest: WiFiPath?) -> Bool {
+        guard let latest else { return false }
+        return latest == self || !latest.associated
+    }
 }
+
+/// How long a saved network sits out after it failed. Refused for now (transient
+/// join error): under one look-back interval, so the next look tries again. Joined
+/// without internet, or refused for any other reason: 10 min. Either doubles per
+/// repeat, capped at 2 h.
 func benchSeconds(failures: Int, transientJoin: Bool) -> TimeInterval {
-    min(kWiFiCooldownSeconds * pow(2, Double(failures - 1)), kWiFiCooldownMaxSeconds)
-}
-struct ScanHit: Equatable, Sendable {
-    let name: String?
-    let rssi: Int
-    let index: Int
+    let base = transientJoin ? kWiFiRefusedCooldownSeconds : kWiFiCooldownSeconds
+    return min(base * pow(2, Double(max(failures, 1) - 1)), kWiFiCooldownMaxSeconds)
 }

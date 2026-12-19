@@ -16,8 +16,6 @@ let kPollSeconds = 15.0
 let kFastPollSeconds = 2.0
 let kHotspotLookbackChecks = 4          // on the phone: look for remembered Wi-Fi every ~60s
 let kWiFiTrialSeconds = 45.0            // a newly joined Wi-Fi must show internet within this
-let kWiFiCooldownSeconds = 600.0        // a Wi-Fi with no internet sits out 10 min, doubling
-let kWiFiCooldownMaxSeconds = 7200.0    // per repeat failure, capped at 2 h (car Wi-Fi etc.)
 let kDeadPhoneRedialChecks = 8          // on the phone with no internet: re-dial every ~2-4 min
 
 /// The hotspot name is per-user configuration, never compiled in.
@@ -220,6 +218,12 @@ struct WiFiSurvey: Sendable {
     let detail: String
     var problem: String? = nil
     var incomplete = false
+    /// For each in-range name, the scan result to join (index into `scanResults`),
+    /// where a scan returned one. CoreWLAN joins by that object; a name alone goes
+    /// through networksetup, a separate process that cannot see this Mac's Wi-Fi state
+    /// (measured 2026-12-19).
+    var joinHits: [String: Int] = [:]
+    var scannedNetworks = ScannedNetworks()
 
     static func unavailable(_ reason: String) -> Self {
         Self(inRange: [], detail: "scan not attempted", problem: reason)
@@ -240,8 +244,10 @@ func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
     guard let saved = preferredWiFiNetworks() else {
         return .unavailable("Couldn’t read saved Wi-Fi networks")
     }
-    let scan = try? iface.scanForNetworks(withName: nil)
-    var discovery = WiFiDiscovery(names: scan?.map { $0.ssid })
+    let scanned = try? iface.scanForNetworks(withName: nil)
+    var scan = scanned.map { Array($0) } ?? []
+    var discovery = WiFiDiscovery(names: scanned?.map { $0.ssid }, saved: saved,
+                                  scan: scan.enumerated().map { ScanHit(name: $1.ssid, rssi: $1.rssiValue, index: $0) })
     // A visible match may itself be excluded, cooling down or our current link.
     // Look up the other saved names too; never discard a full-scan hit on timeout.
     var looked = 0, errors = 0, cutShort = false
@@ -250,16 +256,50 @@ func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
         if ProcessInfo.processInfo.systemUptime > deadline { cutShort = true; break }
         looked += 1
         guard let hits = try? iface.scanForNetworks(withName: name) else { errors += 1; continue }
-        for hit in hits { _ = discovery.recordDirected(hit.ssid, requested: name) }
+        for hit in hits where discovery.recordDirected(hit.ssid, requested: name) {
+            discovery.remember(ScanHit(name: hit.ssid, rssi: hit.rssiValue, index: scan.count), as: name)
+            scan.append(hit)
+        }
     }
     let inRange = rememberedMatches(saved: saved, seen: discovery.seen)
-    let detail = "heard \(scan?.count ?? 0) network(s)\(scan == nil ? " (scan failed)" : ""), \(discovery.unnamed) unnamed; " +
+    let detail = "heard \(scanned?.count ?? 0) network(s)\(scanned == nil ? " (scan failed)" : ""), \(discovery.unnamed) unnamed; " +
         "looked up \(looked) of \(saved.count) saved by name, \(errors) errors\(cutShort ? " (cut at \(Int(kSurveyBudgetSeconds))s)" : "")"
-    let incomplete = scan == nil || cutShort || errors > 0 || discovery.hasUnnamed
+    let incomplete = scanned == nil || cutShort || errors > 0 || discovery.hasUnnamed
     var problem: String?
     if discovery.namesUnavailable(matches: inRange) { problem = "Some Wi-Fi names are unavailable. No saved match confirmed" }
     else if inRange.isEmpty && incomplete { problem = "Wi-Fi search incomplete. Try again" }
-    return WiFiSurvey(inRange: inRange, detail: detail, problem: problem, incomplete: incomplete)
+    var survey = WiFiSurvey(inRange: inRange, detail: detail, problem: problem, incomplete: incomplete)
+    for (name, hit) in discovery.targets { survey.joinHits[name] = hit.index }
+    survey.scannedNetworks = ScannedNetworks(scan)
+    return survey
+}
+
+/// Scan results for the join. CWNetwork is an immutable result the Wi-Fi daemon
+/// filled in; the SDK does not mark it Sendable, so the handoff from the search's
+/// task to the join task is declared here and nowhere else. Read-only after handoff.
+struct ScannedNetworks: @unchecked Sendable {
+    private let networks: [CWNetwork]
+    init(_ networks: [CWNetwork] = []) { self.networks = networks }
+    func at(_ index: Int?) -> CWNetwork? { index.flatMap { networks.indices.contains($0) ? networks[$0] : nil } }
+}
+
+/// Join a remembered network from Maxbar's own process, which holds the Location
+/// consent that lets CoreWLAN see it. nil = joined. `networksetup -setairportnetwork`
+/// is only the fallback: on macOS 27 it reports the Mac as not associated even while
+/// connected and answered -3900 to 11 of 12 automatic joins (2026-11-21 to 2026-12-19).
+func joinWiFi(network: CWNetwork?, name ssid: String) -> String? {
+    if let network, let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) {
+        do {
+            try iface.associate(to: network, password: nil)
+            return nil
+        } catch {
+            let e = error as NSError
+            return "Error: \(e.code)  \(e.localizedDescription)"
+        }
+    }
+    let (code, out) = run("/usr/sbin/networksetup", ["-setairportnetwork", kWiFiDevice, ssid], timeout: 40)
+    if code == 0 && out.isEmpty { return nil }
+    return out.isEmpty ? "join timed out (exit \(code))" : out
 }
 
 /// Join a remembered network with its saved password. nil = joined.
@@ -509,9 +549,8 @@ func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil,
         let (code, text) = run("/usr/sbin/networksetup", args, timeout: 40)
         out = text.isEmpty && code != 0 ? "join timed out (exit \(code))" : text
         if out.isEmpty { return .joined }
-        let transient = out.contains("Could not find network") || out.contains("-3900")
-        guard transient, attempt < 3 else { break }
-        Thread.sleep(forTimeInterval: 4)
+        guard isTransientJoinError(out), attempt < 3 else { break }
+        Thread.sleep(forTimeInterval: kJoinRetryPauseSeconds)
     }
     return .failed(out)
 }
@@ -543,6 +582,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     private var addingExclusion = false                     // "Add network…" is loading names or showing its dialog
     private var wifiCooldown: [String: Date] = [:]          // Wi-Fi that had no internet → retry after
     private var wifiFailures: [String: Int] = [:]           // repeat failures → longer cooldown
+    private var wifiRefusals: [String: Int] = [:]           // joins macOS refused for now → own backoff
     private var handJoined = false          // "Join hotspot now" chose the phone: stay until the Mac leaves it
     private var offPhonePolls = 0           // consecutive polls off the phone (ends a hand-join)
     private var onHotspotNow = false          // last poll's reading, for the menu text
@@ -811,7 +851,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         renderMenu()
     }
 
-    private var automaticWiFi: Task<String?, Never>?
+    private var automaticWiFi: Task<JoinOutcome?, Never>?
     private var automaticDial: Task<DialResult, Never>?
     private var manualJoining = false
     private var manualAttempt = 0
@@ -977,7 +1017,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
         if !closed, wasClosed {
             if !benchedWhileLidClosed.isEmpty {
-                for ssid in benchedWhileLidClosed { wifiCooldown[ssid] = nil; wifiFailures[ssid] = nil }
+                for ssid in benchedWhileLidClosed { wifiCooldown[ssid] = nil; wifiFailures[ssid] = nil; wifiRefusals[ssid] = nil }
                 log("Lid opened — giving \(benchedWhileLidClosed.sorted().joined(separator: ", ")) another chance")
                 benchedWhileLidClosed = []
             }
@@ -1012,12 +1052,15 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Bench a Wi-Fi that showed no internet: 10 min, doubling per repeat failure,
-    /// capped (a car Wi-Fi with no uplink stays in range for hours). A pass resets it.
-    private func bench(_ ssid: String, now: Date, why: String = "has no internet") {
-        let n = (wifiFailures[ssid] ?? 0) + 1
-        wifiFailures[ssid] = n
-        let secs = min(kWiFiCooldownSeconds * pow(2, Double(n - 1)), kWiFiCooldownMaxSeconds)
+    /// Bench a Wi-Fi that failed, doubling per repeat failure and capped (a car Wi-Fi
+    /// with no uplink stays in range for hours); see benchSeconds. A pass resets it.
+    /// A refused join keeps its own count: refusals must not lengthen the bench of a
+    /// later "joined, but no internet" on the same network, or the other way round.
+    private func bench(_ ssid: String, now: Date, why: String = "has no internet", transientJoin: Bool = false) {
+        let n = (transientJoin ? wifiRefusals[ssid] ?? 0 : wifiFailures[ssid] ?? 0) + 1
+        if transientJoin { wifiRefusals[ssid] = n; wifiFailures[ssid] = nil }
+        else { wifiFailures[ssid] = n; wifiRefusals[ssid] = nil }
+        let secs = benchSeconds(failures: n, transientJoin: transientJoin)
         wifiCooldown[ssid] = now + secs
         if lidWasClosed { benchedWhileLidClosed.insert(ssid) }
         log("\(ssid) \(why) — not trying it again for \(Int(secs / 60)) min\(lidWasClosed ? " (or until the lid opens)" : "")")
@@ -1069,26 +1112,34 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             }
             // The list can change during the ~25s search: look again right before joining.
             if WiFiExclusionStore().contains(ssid) { continue }
-            let join = Task.detached(priority: .utility) { () -> String? in
+            // macOS often refuses a join for a few seconds (-3900 tmpErr right after
+            // the search's scans): try again rather than giving up on the first answer.
+            let join = Task.detached(priority: .utility) { () -> JoinOutcome? in
                 guard !Task.isCancelled else { return nil }
-                return joinWiFi(ssid)
+                return joinRetryingTransient(
+                    attempt: { joinWiFi(network: survey.scannedNetworks.at(survey.joinHits[ssid]), name: ssid) },
+                    pause: { Thread.sleep(forTimeInterval: kJoinRetryPauseSeconds) },
+                    stillWanted: { !Task.isCancelled && path.mayRetryJoin(on: wifiPath()) })
             }
             automaticWiFi = join
             let result = await join.value
             automaticWiFi = nil
-            guard !join.isCancelled, !manualJoining, autoJoin else {
+            guard !join.isCancelled, !manualJoining, autoJoin, let result, !result.superseded else {
                 log("Automatic Wi-Fi join superseded by a newer selection")
                 outage = OutageGate()
                 return false
             }
-            if let err = result {
-                log("Known Wi-Fi \(ssid) in range (\(reason)) but join failed: \(err.prefix(120))")
-                bench(ssid, now: Date(), why: "didn't join")
+            if let err = result.error {
+                let how = survey.joinHits[ssid] == nil ? "by name" : "direct"
+                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(how)) failed after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(160))")
+                bench(ssid, now: Date(), why: result.transient ? "was refused for now" : "didn't join",
+                      transientJoin: result.transient)
                 // A failed join can knock the Mac off the phone: make sure it gets back.
                 if fromPhone { returningToPhone = true }
                 continue
             }
             log("Joined known Wi-Fi \(ssid) (\(reason))")
+            wifiRefusals[ssid] = nil
             benchedCurrent = nil    // we're moving on; that bench isn't ours to lift
             trialWiFi = (ssid, Date(), fromPhone)
             outage = OutageGate()
@@ -1223,6 +1274,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             } else if online && !onHotspot {
                 log("\(trial.ssid): internet OK")
                 wifiFailures[trial.ssid] = nil
+                wifiRefusals[trial.ssid] = nil
                 trialWiFi = nil
             } else if onHotspot {
                 // A phone gateway right after joining a Wi-Fi: either macOS fell back to
@@ -1258,6 +1310,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             // Back online off the phone: the Wi-Fi we benched at the outage works again.
             if !onHotspot, let b = benchedCurrent {
                 wifiFailures[b] = nil
+                wifiRefusals[b] = nil
                 wifiCooldown[b] = nil
                 benchedCurrent = nil
             }
