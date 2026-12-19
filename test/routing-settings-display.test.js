@@ -114,9 +114,11 @@ test('a Claude account at its pause point reads "5h paused" and names the share'
   Object.assign(am.accounts[0].quota, { unified5h: 0.92, unified5hReset: now + HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
   Object.assign(am.accounts[1].quota, { unified5h: 0.30, unified5hReset: now + HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
   const paused = row(am, 0);
-  assert.match(paused, /5h paused/);
-  assert.match(paused, /paused for new chats at 90%/);
+  assert.match(paused, /5h paused 90%/, 'the status cell carries the share, at every terminal width');
+  assert.match(paused, /paused for new chats at 90%/, 'and the note repeats it on a wide terminal');
   assert.doesNotMatch(paused, /5h full/);
+  const narrow = strip(tuiFor(am)._renderAcct(0, 5, true, false, true, 80));
+  assert.match(narrow, /5h paused 90%/, `80 columns, the minimum bar width: ${narrow}`);
   assert.doesNotMatch(row(am, 1), /paused/);
 });
 
@@ -124,7 +126,7 @@ test('a GLM account names its own pause point (100%), not Claude\'s', () => {
   const am = new AccountManager([glm('g1')], 0.9);
   Object.assign(am.accounts[0].quota, { providerSes: 1, providerSesReset: Date.now() + HOUR, providerWk: 0.4 });
   const r = row(am, 0);
-  assert.match(r, /5h paused/);
+  assert.match(r, /5h paused 100%/);
   assert.match(r, /paused for new chats at 100%/);
 });
 
@@ -134,16 +136,23 @@ test('a capped account says the cap paused it', () => {
   Object.assign(am.accounts[0].quota, { unified5h: 0.6, unified5hReset: now + HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
   const r = row(am, 0);
   assert.match(r, /\bcapped\b/);
-  assert.match(r, /cap 50% · paused for new chats/);
+  assert.match(r, /cap 50% · paused/);
   assert.doesNotMatch(r, /paused for new chats at/, 'one note per row: the cap names it');
 });
 
 test('a Claude row with no 5-hour reading says its pause point is not in force', () => {
   const am = new AccountManager([oauth('quiet'), glm('g1')], 0.9);
-  assert.match(row(am, 0), /5h no reading · pause point not in force/);
-  assert.doesNotMatch(row(am, 1), /no reading/, 'not on GLM rows: their missing reading reads "probing"');
+  assert.match(row(am, 0), /unchecked/, 'the status cell says the account was not checked');
+  assert.match(row(am, 0), /pause point not in force: no 5h reading/);
+  assert.doesNotMatch(row(am, 1), /unchecked/, 'not on GLM rows: their missing reading reads "probing"');
+  const narrow = strip(tuiFor(am)._renderAcct(0, 5, true, false, true, 80));
+  assert.match(narrow, /unchecked/, `visible at 80 columns: ${narrow}`);
   am.accounts[0].enabled = false;
-  assert.doesNotMatch(row(am, 0), /no reading/, 'not on a disabled row');
+  assert.doesNotMatch(row(am, 0), /unchecked/, 'not on a disabled row');
+  Object.assign(am.accounts[0].quota, { unified5h: 0.3, unified5hReset: Date.now() + HOUR });
+  am.accounts[0].enabled = true;
+  assert.match(row(am, 0), /\bactive\b/, 'with a reading the row reads active again');
+  assert.doesNotMatch(row(am, 0), /unchecked/);
 });
 
 test('a Never cell that leaves accounts idle while chats wait gets a notice naming the key', () => {
@@ -223,4 +232,17 @@ test('on a short terminal the table and refusal lines give way, so the keys stay
   assert.ok(!short.some(l => l.startsWith(' Where a chat may move')), short.join('\n'));
   assert.ok(short.some(l => l.startsWith(' m Mode')), 'the settings themselves stay');
   assert.ok(2 + short.length <= 24 - 6, `room for the account list: ${short.length} detail lines`);
+});
+
+test('the status cell is as wide as before on every new word (the bars stay aligned)', () => {
+  const am = new AccountManager([oauth('a1'), oauth('a2'), oauth('a3')], 0.9);
+  const now = Date.now();
+  Object.assign(am.accounts[0].quota, { unified5h: 0.95, unified5hReset: now + HOUR });
+  Object.assign(am.accounts[2].quota, { unified5h: 0.3, unified5hReset: now + HOUR });
+  const tui = tuiFor(am);
+  const cell = (i) => { const l = strip(tui._renderAcct(i, 11, true)); return l.slice(l.indexOf('Anthropic') + 10).slice(0, 13); };
+  assert.equal(cell(0), '5h paused 90%', 'Claude at its cutoff');
+  assert.equal(cell(1), 'unchecked    ', 'no 5-hour reading');
+  assert.equal(cell(2), 'active       ', 'a checked, available account');
+  assert.equal('throttled 59s'.length, 13, 'the widest existing word still fits');
 });

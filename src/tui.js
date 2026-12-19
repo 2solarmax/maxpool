@@ -852,10 +852,10 @@ function capText(a, benched, am) {
   const t = (eff != null && eff.pct !== floorPct)
     ? `cap ${floorPct}%>${eff.pct}% ${eff.window}`
     : `cap ${floorPct}%`;
-  return benched ? yellow(`${t} · paused for new chats`) : dim(t);
+  return benched ? yellow(`${t} · paused`) : dim(t);
 }
 
-/** "paused for new chats at 90%" when the row's 5-hour reading has reached the point where
+/** "paused at 90%" when the row's 5-hour reading has reached the point where
  *  the router stops giving it new chats (owner 2026-12-14: "5h full" said full; the account
  *  is paused, at a share that differs by provider and cap). '' otherwise. */
 function pausePointText(am, a, now = Date.now()) {
@@ -874,7 +874,7 @@ function noReadingText(a) {
   const q = a.quota || {};
   if (q.unified5h != null || (q.tokensLimit != null && q.tokensRemaining != null)
       || (q.requestsLimit != null && q.requestsRemaining != null)) return '';
-  return dim('5h no reading · pause point not in force');
+  return '5h unchecked';   // truthy: the caller decides how to show it
 }
 
 /** What routing is ACTUALLY enforcing on this account right now: the worse (lower) of
@@ -910,7 +910,7 @@ function settingsTags(am, a) {
   const benched = capBenched(am, a);
   const capTag = capText(a, benched, am);
   if (capTag) tags.push(capTag);
-  // The 5-hour pause point, named where the row is paused by it (a cap names its own above).
+  // The pause point rides in the status cell at every width; this note repeats it on a wide terminal.
   const pause = !benched && a?.enabled !== false ? pausePointText(am, a) : '';
   if (pause) tags.push(pause);
   // A switched-off account whose credentials ALSO died keeps "disabled" in the status
@@ -4113,7 +4113,13 @@ export class TUI {
     // "disabled" stays the headline so the disabled inventory remains readable.
     else if (a.subscriptionGone) effectiveStatus = a.enabled === false ? 'disabled-nosub' : 'no sub';
     switch (effectiveStatus) {
-      case 'active':    status = isCur ? green('active') : 'active'; break;
+      // A Claude account with no 5-hour reading is never paused by the router, and reads
+      // 'active' exactly like one that was checked: say that it was not (owner 2026-12-14).
+      case 'active': {
+        const unchecked = noReadingText(a);
+        status = unchecked ? dim('unchecked') : (isCur ? green('active') : 'active');
+        break;
+      }
       case 'reauth':    status = red('reauth'); break;
       case 'blocked':   status = gray('exhausted'); break;
       case 'probing':   status = green('probing'); break;
@@ -4145,10 +4151,16 @@ export class TUI {
         break;
       }
       case 'exhausted': status = gray('exhausted'); break;
-      case 'capped':    status = yellow('capped'); break;
+      case 'capped':    status = yellow('capped'); break;   // its cap is named by the cap tag
       // Renamed from "5h full" (owner 2026-12-14): the window is not used up, the account
       // has reached the point where it stops taking new chats. The tail says at what share.
-      case '5h full':   status = yellow('5h paused'); break;
+      // The pause point rides in the status cell, which every width from 80 columns shows;
+      // the longer note after the bars appears only on a wide terminal.
+      case '5h full': {
+        const at = pausePoint(this.am, a, new Date());
+        status = yellow(`5h paused ${Math.round(at * 100)}%`);
+        break;
+      }
       case 'error':     status = red('error'); break;
       default:          status = a.status || 'ready';
     }
@@ -4371,8 +4383,8 @@ export class TUI {
     // headers don't carry them). If the probe has gone stale, say so — and name the
     // cause (e.g. rate-limited) when a probe failure is on record — rather than imply
     // the last-known value is current.
-    const noReading = noReadingText(a);
-    if (noReading) tails.push([`  ${noReading}`, false]);
+    const noReading = a?.enabled === false || a.refreshDead || a.subscriptionGone ? '' : noReadingText(a);
+    if (noReading) tails.push([`  ${dim('pause point not in force: no 5h reading')}`, false]);
     tails.push([this._probeHealthNote(a, showFable), false]);
     const act = loadText(this._accountLoad(a));
     if (act) tails.push([`  ${dim(act)}`, false]);
