@@ -306,7 +306,16 @@ do {
     check(isTransientJoinError(tmpErr), "-3900 tmpErr is a temporary refusal")
     check(isTransientJoinError(notFound), "network not found right after a scan is temporary")
     check(!isTransientJoinError("join timed out (exit 9)"), "a timed-out join is not retried")
-    check(!isTransientJoinError("Failed to join network \(home).\nError: -3905"), "other join errors are not retried")
+    let cwTimeout = "Error: -3905  The operation couldn’t be completed."
+    check(isTransientJoinError(cwTimeout), "a CoreWLAN join timeout is retried too")
+    check(isTransientJoinError("Error: -3900  The operation couldn’t be completed."), "a CoreWLAN invalid-parameter error is retried")
+    check(!isTransientJoinError("Error: -3909  Association denied"), "an association refused by the network is not retried")
+    check(!isTransientJoinError("Error: -1  launch failed"), "an unknown negative code is not retried")
+    check(!isTransientJoinError("Error: 3900  no minus sign"), "the minus sign is part of the code")
+    check(!isTransientJoinError("Wi-Fi interface unavailable"), "a missing interface is not retried")
+    check(joinErrorText(-3905, "timed out") == "Error: -3905  timed out", "both join routes format errors alike")
+    check(transientPhoneJoinError(tmpErr) && transientPhoneJoinError(notFound), "the phone join still retries its two answers")
+    check(!transientPhoneJoinError(cwTimeout), "the phone join's rule is unchanged: a timeout is not retried there")
 
     // `wanted` is read each time, so a test can flip it while the join is paused.
     // `asked` records, for each time the choice was consulted, whether a pause had

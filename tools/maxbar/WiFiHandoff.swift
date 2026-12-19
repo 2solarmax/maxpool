@@ -173,11 +173,32 @@ let kWiFiCooldownMaxSeconds = 7200.0    // per repeat failure, capped at 2 h (ca
 let kWiFiRefusedCooldownSeconds = 45.0
 let kJoinRetryPauseSeconds = 4.0        // between tries of one join (phone or saved Wi-Fi)
 
+/// CoreWLAN error codes for which waiting a few seconds and asking again is
+/// reasonable. networksetup prints them as "Error: <code> ... tmpErr".
+enum CWJoinError: Int {
+    case invalidParameter = -3900   // a scan result the daemon no longer holds; a fresh scan fixes it
+    case timeout = -3905            // the association did not finish in time
+}
+
 /// networksetup's wording when macOS can't take a join yet: the network dropped out
-/// of the scan cache, or the Wi-Fi daemon answered with an error it reports as
-/// temporary. Waiting a few seconds and asking again usually works.
+/// of the scan cache, or the Wi-Fi daemon answered with one of the codes above.
+/// Joins report errors as "Error: <code>" (see joinErrorText), by either route.
+/// The phone join keeps its own rule (transientPhoneJoinError), unchanged.
 func isTransientJoinError(_ text: String) -> Bool {
+    if text.contains("Could not find network") { return true }
+    guard let range = text.range(of: "Error: -") else { return false }
+    let digits = text[range.upperBound...].prefix { $0.isNumber }
+    return Int("-" + digits).flatMap(CWJoinError.init(rawValue:)) != nil
+}
+
+/// The phone join's rule, as it has always been: only these two answers are retried.
+func transientPhoneJoinError(_ text: String) -> Bool {
     text.contains("Could not find network") || text.contains("-3900")
+}
+
+/// One error text for both join routes, so the retry logic and the log read the same.
+func joinErrorText(_ code: Int, _ message: String) -> String {
+    "Error: \(code)  \(message)"
 }
 
 /// One join, tried again after a pause when macOS refused it for a transient reason.

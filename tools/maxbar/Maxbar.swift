@@ -294,7 +294,7 @@ func joinWiFi(network: CWNetwork?, name ssid: String) -> String? {
             return nil
         } catch {
             let e = error as NSError
-            return "Error: \(e.code)  \(e.localizedDescription)"
+            return joinErrorText(e.code, e.localizedDescription)
         }
     }
     let (code, out) = run("/usr/sbin/networksetup", ["-setairportnetwork", kWiFiDevice, ssid], timeout: 40)
@@ -549,7 +549,7 @@ func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil,
         let (code, text) = run("/usr/sbin/networksetup", args, timeout: 40)
         out = text.isEmpty && code != 0 ? "join timed out (exit \(code))" : text
         if out.isEmpty { return .joined }
-        guard isTransientJoinError(out), attempt < 3 else { break }
+        guard transientPhoneJoinError(out), attempt < 3 else { break }
         Thread.sleep(forTimeInterval: kJoinRetryPauseSeconds)
     }
     return .failed(out)
