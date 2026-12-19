@@ -50,6 +50,47 @@ jobs:
           fi
           echo "$out" | grep -q '^FAIL ' || { echo "$out"; echo "mutant died without a failed check (compile error?)"; exit 1; }
           echo "mutant killed by a failed check"
+      - name: Saved-network join retry fails on a broken bound (mutation)
+        run: |
+          # Prove the new join checks can fail. Each mutant changes one line of the
+          # retry logic and must fail the check named next to it. Naming the check
+          # keeps a compile error or an unrelated failure from passing as a kill.
+          run_mutant() {
+            local name="$1" file="$2" old="$3" new="$4" expect="$5"
+            local dir="$RUNNER_TEMP/mutant-$name"
+            mkdir -p "$dir"
+            python3 - "$file" "$dir/$(basename "$file")" "$old" "$new" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          old, new = sys.argv[3], sys.argv[4]
+          if src.count(old) != 1:
+              sys.exit("mutation did not apply exactly once: update the pattern in maxbar.yml")
+          pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="utf-8")
+          PY
+            local out
+            if out=$(bash tools/maxbar/test_wifi_exclusions.sh tools/maxbar/WiFiExclusions.swift "$dir/$(basename "$file")" 2>&1); then
+              echo "$out"; echo "mutant '$name' survived: the checks cannot fail"; exit 1
+            fi
+            echo "$out" | grep -q "^FAIL .*$expect" || { echo "$out"; echo "mutant '$name' did not fail its check (compile error?)"; exit 1; }
+            echo "mutant '$name' killed by: $(echo "$out" | grep "^FAIL .*$expect" | head -1)"
+          }
+          H=tools/maxbar/WiFiHandoff.swift
+          run_mutant fourth-try "$H" \
+            'isTransientJoinError(err), tries < attempts else { break }' \
+            'isTransientJoinError(err), tries < attempts + 1 else { break }' \
+            'gives up after three temporary refusals'
+          run_mutant no-stop-on-move "$H" \
+            'if self == latest || !latest.associated { return nil }' \
+            'return nil' \
+            'never retry over a network someone else joined'
+          run_mutant long-refusal-bench "$H" \
+            'let base = transientJoin ? kWiFiRefusedCooldownSeconds : kWiFiCooldownSeconds' \
+            'let base = kWiFiCooldownSeconds' \
+            'a refused join sits out the short pause'
+          run_mutant retry-a-timeout "$H" \
+            'return Int("-" + digits) == CWJoinError.invalidParameter.rawValue' \
+            'return true' \
+            'a join timeout is not retried'
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists
