@@ -100,9 +100,9 @@ export function readReportedSettings(status) {
     claudeToGlm: setting(r.claudeToGlm, isFallback),
     claudeToKimi: setting(r.claudeToKimi, isFallback),
     chatgptSessions: setting(r.chatgptSessions, codex),
-    busyWaitMs: setting(r.busyWaitMs, num),
+    busyWaitMs: setting(r.busyWaitMs, (v) => num(v) && v >= 0 && v < 86_400_000),
     weeklyAware: setting(r.weeklyAware, (v) => typeof v === 'boolean'),
-    pausePoint: setting(r.pausePoint, num),
+    pausePoint: setting(r.pausePoint, (v) => num(v) && v > 0 && v <= 1),
   };
 }
 
@@ -124,7 +124,7 @@ const setReading = (a, used, now) => {
  *  for the next turn twice: once while that account is loaded but serving, and once while
  *  it is paused at its 5-hour point. table[from][to] is
  *    'anytime'  the chat moved while its own account could still serve
- *    'when-out' it moved only when its own account was paused
+ *    'when-out' it moved only when its own account was paused (5-hour reading at 100%)
  *    'never'    it did not move
  *  Peak hours are left out: they change the order inside a provider, not whether a chat
  *  may cross. DISPLAY ONLY: the live router is never touched. */
@@ -145,7 +145,8 @@ export function crossProviderTable(AccountManager, scheduler = {}) {
     m.noteConversationServed(request(startOn(from)), first.account);
     m.releaseAccount(first, { status: 200, success: true });
     const own = m.accounts.find(a => a.name === from);
-    if (ownState === 'loaded') { own.inFlight = 4; own.activeWeight = 40; } else setReading(own, 0.99, now);
+    // 1.0 is past every pause point (Claude and ChatGPT pause at the cutoff, GLM and Kimi at 100%).
+    if (ownState === 'loaded') { own.inFlight = 4; own.activeWeight = 40; } else setReading(own, 1, now);
     const next = m.acquireAccount(request({}));
     return next?.account?.name === to;
   };

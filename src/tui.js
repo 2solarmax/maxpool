@@ -860,7 +860,7 @@ function capText(a, benched, am) {
  *  is paused, at a share that differs by provider and cap). '' otherwise. */
 function pausePointText(am, a, now = Date.now()) {
   if (!am?._sessionBenchThreshold || !sessionFull(am, a, now)) return '';
-  const bench = am._sessionBenchThreshold(a, now);
+  const bench = pausePoint(am, a, now);
   if (!Number.isFinite(bench)) return '';
   return yellow(`paused for new chats at ${Math.round(bench * 100)}%`);
 }
@@ -872,7 +872,8 @@ function noReadingText(a) {
   if (!a || a.enabled === false || a.refreshDead || a.subscriptionGone || a.poolBenchedBy) return '';
   if (a.type === 'provider' || a.provider === 'codex') return '';
   const q = a.quota || {};
-  if (q.unified5h != null || q.tokensLimit != null || q.requestsLimit != null) return '';
+  if (q.unified5h != null || (q.tokensLimit != null && q.tokensRemaining != null)
+      || (q.requestsLimit != null && q.requestsRemaining != null)) return '';
   return dim('5h no reading · pause point not in force');
 }
 
@@ -999,10 +1000,20 @@ function historyReason(am, a, win, nowOpen) {
   return 'too short';
 }
 
+/** The 5-hour pause point in force for a row. A cloud Claude or ChatGPT row is gated twice:
+ *  by this Mac (its cutoff) and by the cloud (its own, reported in routingSettings), so the
+ *  lower one is what the row really pauses at. GLM and Kimi pause at 100% on both. */
+function pausePoint(am, a, now = Date.now()) {
+  const bench = am?._sessionBenchThreshold?.(a, now);
+  if (!Number.isFinite(bench) || !a?.remote || a.type === 'provider') return bench;
+  const cloud = readReportedSettings(a.remote.link?.status)?.pausePoint?.value;
+  return Number.isFinite(cloud) && cloud < bench ? cloud : bench;
+}
+
 function sessionFull(am, a) {
   const q = a?.quota || {};
   const now = Date.now();
-  const bench = am?._sessionBenchThreshold?.(a, now);
+  const bench = pausePoint(am, a, now);
   if (!Number.isFinite(bench)) return false;
   const expired = reset => reset != null && now >= reset;
   if (q.unified5h != null && !expired(q.unified5hReset) && q.unified5h >= bench) return true;
@@ -2353,7 +2364,7 @@ export class TUI {
         `Let ${label} take over when Claude is out?`,
         // A provider web search no longer keeps a session off Claude: the search is turned
         // into text before an account is chosen (test/glm-web-search-returns-to-claude.test.js).
-        `A session that starts on Claude can finish on ${label}. It goes back to Claude when a Claude account is free.`,
+        `A session that starts on Claude can finish on ${label}. It usually goes back to Claude when a Claude account is free.`,
         apply,
       );
       return;
@@ -2454,8 +2465,9 @@ export class TUI {
    *  pool that does not report one). */
   /** The routing settings that decide where a chat may go, each with where its value comes
    *  from, the linked team pools' values as they report them, and the move-over table of
-   *  the mode in force (stages 1 and 2 of the routing-settings design). Display only. */
-  _routingSettingsLines(W = 80) {
+   *  the mode in force (stages 1 and 2 of the routing-settings design). Display only.
+   *  `optional` = false returns only the settings lines, for a short terminal. */
+  _routingSettingsLines(W = 80, { optional = true } = {}) {
     const s = this.am.routingSettings?.();
     if (!s) return [];
     const out = [];
@@ -2470,17 +2482,23 @@ export class TUI {
       + `   ${dim('GLM and Kimi 100%')}`, W));
     for (const link of this.am.poolLinks || []) {
       const r = readReportedSettings(link.status);
-      const name = cleanLabel(link.name);
-      if (!r) { out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(': settings not reported (older version)')}`, W)); continue; }
+      // The leading "Cloud" is the source label for every value on the line.
+      const name = clipText(cleanLabel(link.name), 20);
+      if (!r) {
+        const why = link.lastOkAt == null ? 'connecting' : 'settings not reported (different version)';
+        out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(`: ${why}`)}`, W));
+        continue;
+      }
       const parts = [];
       if (r.mode) parts.push(this._routingModeDef(r.mode.value).label);
-      if (r.claudeToGlm) parts.push(`g ${FB[r.claudeToGlm.value]}`);
-      if (r.claudeToKimi) parts.push(`k ${FB[r.claudeToKimi.value]}`);
+      if (r.mode?.value === 'sticky') {
+        if (r.claudeToGlm) parts.push(`g ${FB[r.claudeToGlm.value]}`);
+        if (r.claudeToKimi) parts.push(`k ${FB[r.claudeToKimi.value]}`);
+      }
       if (r.pausePoint) parts.push(`pause ${Math.round(r.pausePoint.value * 100)}%`);
-      // The leading "Cloud" is the source label for every value on the line.
-      if (r.mode?.value !== 'sticky') parts.splice(1, 2);
       out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(':')} ${parts.join(dim(' · '))}`, W));
     }
+    if (!optional) return out;
     out.push(...this._moveTableLines(W));
     out.push(...this._refusalLines(W));
     return out;
@@ -2488,7 +2506,8 @@ export class TUI {
 
   /** Requests refused or held in the last hour, by cause, per pool (this one and each team
    *  pool that reports it). The counters are the analytics screen's; the routing screen
-   *  shows them next to the settings that cause them. */
+   *  shows them next to the settings that cause them. A refusal with mixed causes counts
+   *  as "other". */
   _refusalLines(W = 80, now = Date.now()) {
     const out = [];
     let sources = [];
@@ -2497,7 +2516,7 @@ export class TUI {
       const h = src.report?.service?.['1h'];
       if (!h || !(h.requests > 0)) continue;
       const n = (v) => (Number.isFinite(v) ? v : 0);
-      const who = src.name === 'This worker' ? 'Here' : `${cyan('Cloud')} ${cleanLabel(src.name)}`;
+      const who = src.name === 'This worker' ? 'Here' : `${cyan('Cloud')} ${clipText(cleanLabel(src.name), 16)}`;
       const causes = [['busy', h.concurrencyDenied], ['5h', h.sessionDenied], ['weekly', h.weeklyDenied], ['other', h.unclassifiedDenied]]
         .map(([label, v]) => `${label} ${n(v)}`).join(dim(' · '));
       out.push(truncLine(` ${dim('Last hour')}  ${who}: refused ${causes} ${dim(`· ${n(h.queuedRequests)} of ${n(h.requests)} waited`)}`, W));
@@ -2508,8 +2527,9 @@ export class TUI {
   /** crossProviderTable for this pool's settings, recomputed only when a setting it reads changes. */
   _currentMoveTable() {
     const sch = this.am.scheduler || {};
-    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting,
-      ...['zai', 'kimi', 'codex'].map(p => [sch.providers?.[p]?.claudeFallback, sch.providers?.[p]?.sessionRouting])]);
+    const providers = Object.fromEntries(Object.entries(sch.providers || {})
+      .map(([p, v]) => [p, [v?.claudeFallback, v?.sessionRouting]]));
+    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers]);
     if (this._moveTableKey !== key) {
       this._moveTableKey = key;
       try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
@@ -2517,41 +2537,54 @@ export class TUI {
     return this._moveTable;
   }
 
-  /** Accounts of a provider that could take a chat right now: enabled, reachable, not
-   *  paused, capped or out for the week, and not busy. Pure (same predicates as the rows). */
+  /** Accounts of a provider that could take a chat right now and are doing nothing: the
+   *  router's own availability test (status, cooldowns, pause point, cap, weekly band, peak
+   *  bar, link state), not assigned to one person only, and with nothing in flight here or
+   *  on the cloud. _render has already cleared expired readings, so this check changes
+   *  nothing on screen. */
   _roomOn(family) {
     const fam = (a) => (a.type === 'provider' ? a.provider : a.provider === 'codex' ? 'codex' : 'claude');
-    return this.am.accounts.filter(a => fam(a) === family && a.enabled !== false && !a.poolBenchedBy && !a.refreshDead
-      && !(a.remote && (a.remote.link?.lastError || a.remote.link?.lastOkAt == null))
-      && a.status !== 'throttled' && a.status !== 'exhausted' && a.status !== 'error'
-      && !(a.inFlight > 0) && !(a.remote && (a._remoteInflightCount || 0) > 0)
-      && !sessionFull(this.am, a) && !weekFull(this.am, a) && !capBenched(this.am, a));
+    return this.am.accounts.filter(a => {
+      if (fam(a) !== family || a.enabled === false || a.poolBenchedBy) return false;
+      if (a.exclusive || a.remoteAssignment?.exclusive) return false;
+      if (a.inFlight > 0 || (a.remote && (a._remoteInflightCount || 0) > 0)) return false;
+      try { return this.am._isAvailable(a) === true; } catch { return false; }
+    });
   }
 
-  /** A notice for each setting that keeps accounts with room idle while chats wait (owner
-   *  2026-12-14: "Warn when a setting leaves capacity unused"; the morning of 2026-12-14,
-   *  Claude -> GLM Never left GLM accounts idle while requests waited). Shown only while it
-   *  is true; names the setting, the idle capacity and the key that changes it. */
+  /** A notice for each setting that keeps accounts with room idle while chats that could use
+   *  them wait (owner 2026-12-14: "Warn when a setting leaves capacity unused"; the morning
+   *  of 2026-12-14, Claude -> GLM Never left GLM accounts idle while requests waited).
+   *  Shown only while it is true; names the setting, the idle capacity and the key that
+   *  changes it. Only waiting requests that provider could serve are counted. */
   _unusedCapacityNotices() {
-    const waiting = this.am.queueState?.waiting?.length || 0;
-    if (!waiting) return [];
+    const waiting = this.am.queueState?.waiting || [];
+    if (!waiting.length) return [];
     const out = [];
-    const chats = `${waiting} chat${waiting === 1 ? '' : 's'} waiting`;
     const table = this._currentMoveTable();
+    const couldUse = (to, ri = {}) => (ri.profile || 'claude') === 'all'
+      && (!ri.onlyProvider || ri.onlyProvider === to) && !ri.largeContext && !ri.pinAccount
+      && !(to === 'kimi' && ri.hasImage)
+      && !this.am._requiresAnthropicThinkingIntegrity?.(ri);
     for (const [to, key] of [['zai', 'g'], ['kimi', 'k']]) {
+      const n = waiting.filter(tk => couldUse(to, tk.requestInfo)).length;
+      if (!n) continue;
       const room = this._roomOn(to);
-      const local = room.filter(a => !a.remote).length;
-      const cloud = room.length - local;
-      if (table?.claude?.[to] === 'never' && room.length) {
-        const where = [local ? `${local} here` : '', cloud ? `${cloud} on the cloud` : ''].filter(Boolean).join(', ');
-        out.push(`Claude → ${PROVIDER_LABEL[to]} is Never · ${PROVIDER_LABEL[to]} accounts idle (${where}) · ${chats} · ${key} to change`);
+      if (!room.length) continue;
+      const label = PROVIDER_LABEL[to];
+      const cloud = room.filter(a => a.remote).length;
+      const idle = `${room.length} ${label} idle${cloud ? ` (${cloud} cloud)` : ''}`;
+      if (table?.claude?.[to] === 'never') {
+        out.push(`Claude → ${label} Never: ${idle}, ${n} waiting · ${key} to change`);
+        continue;   // this pool's own setting is what holds them back
       }
+      // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
         const cell = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
         const theirs = room.filter(a => a.remote?.link === link).length;
         if (r?.mode?.value === 'sticky' && cell?.value === 'never' && theirs) {
-          out.push(`cloud ${cleanLabel(link.name)}: Claude → ${PROVIDER_LABEL[to]} is Never · ${theirs} idle there · ${chats} · set on the cloud`);
+          out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
         }
       }
     }
@@ -2580,9 +2613,8 @@ export class TUI {
       out.push(truncLine(`   ${pad(PROVIDER_LABEL[from], 9)}${cells.join('')}`, W));
     }
     out.push(truncLine(` ${dim('Never: waits for its own provider · When out: moves only when its own is out')}`, W));
-    if (fams.some(from => fams.some(to => to !== from && table[from]?.[to] == null))) {
-      out.push(truncLine(` ${dim('n/a: no chat starts on that provider under these settings')}`, W));
-    }
+    const na = fams.some(from => fams.some(to => to !== from && table[from]?.[to] == null));
+    out.push(truncLine(` ${dim(`For chats that may use every provider; peak hours not shown${na ? ' · n/a: none start there' : ''}`)}`, W));
     return out;
   }
 
@@ -3865,7 +3897,7 @@ export class TUI {
     // Completed log
     // 2 = separator + footer; confirm adds its detail line; updates adds its detail block.
     const codexAccountActions = this.mode === 'accounts' && this.am.accounts.some(a => a.provider === 'codex');
-    const routingDetail = this.mode === 'routing' ? this._renderRoutingDetail(W, efficiencyNow) : null;
+    const routingDetail = this.mode === 'routing' ? this._renderRoutingDetail(W, efficiencyNow, H) : null;
     const footerH = this.mode === 'confirm' || codexAccountActions ? 3
       : this.mode === 'updates' ? 2 + this._renderUpdatesDetail().length
       : routingDetail ? 2 + routingDetail.length
@@ -5072,7 +5104,7 @@ export class TUI {
    * (2026-10-13: "the cap setting only changes GLM", "I pinned an account and have no
    * idea how to switch it back", "where is the cap for individual accounts?")
    */
-  _renderRoutingDetail(W = 80, now = Date.now()) {
+  _renderRoutingDetail(W = 80, now = Date.now(), H = Infinity) {
     // Every line fits 80 columns: a truncated explanation is no explanation.
     const out = [];
     const recent = this.am.efficiencyOverall?.('last15m', now);
@@ -5096,7 +5128,12 @@ export class TUI {
     if (hasPeak) {
       out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
     }
-    out.push(...this._routingSettingsLines(W));
+    // On a short terminal the table and the refusal counts go first, so the account list
+    // and the key footer stay on screen (at least 6 body rows; 2 = separator + footer).
+    const full = this._routingSettingsLines(W);
+    const tail = 12;   // the lines this function adds after the settings, at most
+    const fits = H - 6 - 2 - (out.length + full.length + tail) >= 0;
+    out.push(...(fits ? full : this._routingSettingsLines(W, { optional: false })));
     const busySource = this.am.routingSettings?.().busyWaitMs?.source;
     out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}${busySource && busySource !== 'env' ? ` ${sourceTag(busySource)}` : ''}`);
     const teamPP = this._teamPerPerson();

@@ -83,7 +83,8 @@ test('the routing screen names each value\'s source, the team pool\'s values and
   const am = new AccountManager([oauth('a1'), glm('g1'), kimi('k1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } });
   am.poolLinks = [
     { name: 'team', status: new AccountManager([oauth('c1')], 0.95, { routingMode: 'sticky' }).getStatus() },
-    { name: 'old', status: { accounts: [] } },
+    { name: 'old', lastOkAt: Date.now(), status: { accounts: [] } },
+    { name: 'new' },
   ];
   const lines = detail(am);
   for (const l of lines) assert.ok(l.length <= 80, `fits 80 columns: "${l}" (${l.length})`);
@@ -92,9 +93,11 @@ test('the routing screen names each value\'s source, the team pool\'s values and
   assert.match(text, /g Claude → GLM {2}When out · local {3}k Claude → Kimi {2}Never · default/);
   assert.match(text, /Pause point {2}Claude and ChatGPT 90% · default/);
   assert.match(text, /^ {3}Cloud team: One account per session · g Never · k Never · pause 95%$/m);
-  assert.match(text, /^ {3}Cloud old: settings not reported \(older version\)$/m);
+  assert.match(text, /^ {3}Cloud old: settings not reported \(different version\)$/m);
+  assert.match(text, /^ {3}Cloud new: connecting$/m, 'a link not polled yet is not blamed on a version');
   assert.match(text, /Where a chat may move/);
-  assert.match(text, /^ {3}Claude {4}— /m, 'a Claude row in the table');
+  assert.match(text, /^ {3}Claude {3}— {10}When out {3}Never/m, 'the Claude row of the table, read from the router');
+  assert.match(text, /For chats that may use every provider; peak hours not shown · n\/a: none start there/);
   assert.match(text, /Wait for busy account {2}60s · default/);
 });
 
@@ -152,15 +155,19 @@ test('a Never cell that leaves accounts idle while chats wait gets a notice nami
   am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
   const tui = tuiFor(am);
   assert.deepEqual(tui._unusedCapacityNotices(), [], 'nothing waiting: no notice');
-  am.queueState.waiting.push({ queuedAt: Date.now() }, { queuedAt: Date.now() });
+  const all = { profile: 'all' };
+  am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: all }, { queuedAt: Date.now(), requestInfo: all },
+    { queuedAt: Date.now(), requestInfo: { profile: 'claude' } });   // a plain Claude chat GLM can never take
   const notices = tui._unusedCapacityNotices();
-  assert.ok(notices.some(n => n === 'Claude → GLM is Never · GLM accounts idle (1 here, 1 on the cloud) · 2 chats waiting · g to change'), notices.join('\n'));
-  assert.ok(notices.some(n => n.startsWith('cloud team: Claude → GLM is Never · 1 idle there')), 'the cloud\'s own Never cell, set on the cloud');
+  assert.deepEqual(notices, ['Claude → GLM Never: 2 GLM idle (1 cloud), 2 waiting · g to change'],
+    'one notice: this pool\'s own setting holds them back, so the cloud\'s is not named twice');
   am.accounts[1].inFlight = 2; am.accounts[2]._remoteInflightCount = 1;
   assert.deepEqual(tui._unusedCapacityNotices(), [], 'no idle GLM account: no notice');
   am.accounts[1].inFlight = 0;
   am.setClaudeFallbackForProvider('zai', 'when-exhausted');
-  assert.ok(!tui._unusedCapacityNotices().some(n => n.startsWith('Claude → GLM')), 'When out: the setting is not holding GLM back');
+  const after = tui._unusedCapacityNotices();
+  assert.ok(!after.some(n => n.startsWith('Claude → GLM')), 'When out: this pool\'s setting is not holding GLM back');
+  assert.deepEqual(after, ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud'], 'the cloud still bars it for the requests it serves');
   am.queueState.waiting.length = 0;
 });
 
@@ -183,4 +190,37 @@ test('the routing screen shows requests refused in the last hour by cause', () =
   const text = detail(am).join('\n');
   assert.match(text, /^ Last hour {2}Here: refused busy 3 · 5h 1 · weekly 0 · other 2 · 5 of 40 waited$/m);
   for (const l of detail(am)) assert.ok(l.length <= 80, l);
+});
+
+test('the table pauses GLM and Kimi at 100% when it checks "When out" (their own pause point)', () => {
+  const t1 = crossProviderTable(AccountManager, { routingMode: 'prefer-claude' });
+  assert.notEqual(t1.zai.kimi, null);
+  const loadedOnly = crossProviderTable(AccountManager, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' }, kimi: { claudeFallback: 'when-exhausted' } } });
+  assert.ok(['when-out', 'anytime'].includes(loadedOnly.zai.claude), `a GLM chat goes back to Claude: ${loadedOnly.zai.claude}`);
+  console.log(`MOVE_TABLE sticky-when-out ${JSON.stringify(loadedOnly)}`);
+});
+
+test('a cloud row pauses at the lower of this Mac\'s cutoff and the cloud\'s', () => {
+  const am = new AccountManager([oauth('c1')], 0.9);
+  const link = { name: 'team', lastOkAt: Date.now(), status: new AccountManager([], 0.85, {}).getStatus() };
+  am.poolLinks = [link];
+  am.accounts[0].remote = { link, linkName: 'team', remoteName: 'c1' };
+  Object.assign(am.accounts[0].quota, { unified5h: 0.87, unified5hReset: Date.now() + HOUR, unified7d: 0.2, unified7dReset: Date.now() + 72 * HOUR });
+  const r = row(am, 0);
+  assert.match(r, /paused for new chats at 85%/, r);
+});
+
+test('a reported pause point outside 0-100% is not shown', () => {
+  assert.equal(readReportedSettings({ routingSettings: { version: 1, pausePoint: { value: 5, source: 'local' } } }).pausePoint, null);
+  assert.equal(readReportedSettings({ routingSettings: { version: 1, pausePoint: { value: 0.9, source: 'local' } } }).pausePoint.value, 0.9);
+});
+
+test('on a short terminal the table and refusal lines give way, so the keys stay on screen', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1'), kimi('k1')], 0.9, { routingMode: 'sticky' });
+  const tall = tuiFor(am)._renderRoutingDetail(80, Date.now(), 60).map(strip);
+  const short = tuiFor(am)._renderRoutingDetail(80, Date.now(), 24).map(strip);
+  assert.ok(tall.some(l => l.startsWith(' Where a chat may move')));
+  assert.ok(!short.some(l => l.startsWith(' Where a chat may move')), short.join('\n'));
+  assert.ok(short.some(l => l.startsWith(' m Mode')), 'the settings themselves stay');
+  assert.ok(2 + short.length <= 24 - 6, `room for the account list: ${short.length} detail lines`);
 });
