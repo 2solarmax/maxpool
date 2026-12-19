@@ -321,11 +321,11 @@ func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String) -> St
     if code == 0 && out.isEmpty { return nil }
     let byName = out.isEmpty ? "join timed out (exit \(code))" : out
     // Keep both answers when both routes failed, so the log shows each.
-    return direct.map { "\($0) | by name: \(byName)" } ?? byName
+    return direct.map { $0 + kByNameAnswer + byName } ?? byName
 }
 
-/// A fresh scan for one saved network, for a retry after the Wi-Fi daemon said it no
-/// longer held the earlier result. nil when no access point answers.
+/// A fresh scan for one saved network, taken right before each join try (the search's
+/// own result is ~25 s old by then). nil when no access point answers.
 func rescanWiFi(named ssid: String) -> CWNetwork? {
     guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) else { return nil }
     let hits = (try? iface.scanForNetworks(withName: ssid)) ?? []
@@ -1194,12 +1194,17 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             }
             if let err = result.error {
                 // A timeout is neither a refusal nor a verdict: the switch may still be
-                // completing. Bench nothing and do not dial the phone across it; the next
-                // poll reads the link and judges it like any other.
+                // completing. Hand it to the trial, as for a join that went through: the
+                // trial benches the network and goes back to the phone if the link has
+                // no internet within kWiFiTrialSeconds, so a network that always times
+                // out still backs off and never strands the Mac.
                 if timedOutJoin(err) {
-                    log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) timed out after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(160)); waiting for the next check")
+                    log("Known Wi-Fi \(ssid) in range (\(reason)): join (\(route)) timed out after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"); checking the link over the trial period")
+                    benchedCurrent = nil
+                    trialWiFi = (ssid, Date(), fromPhone)
                     outage = OutageGate()
-                    return false
+                    hotspotOnlineChecks = 0
+                    return true
                 }
                 log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) failed after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(160))")
                 bench(ssid, now: Date(), why: result.transient ? "was refused for now" : "didn't join",

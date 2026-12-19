@@ -319,10 +319,17 @@ do {
     check(!transientPhoneJoinError(cwTimeout), "the phone join's rule is unchanged: a timeout is not retried there")
 
     // When the direct route is refused, the same try falls back to networksetup and
-    // the answer carries both. Both refused: still a refusal, so it is retried.
-    let bothRefused = "Error: -3900  The operation couldn’t be completed. | by name: \(tmpErr)"
+    // the answer carries both. The by-name answer decides what happens next.
+    let bothRefused = "Error: -3900  The operation couldn’t be completed." + kByNameAnswer + tmpErr
     check(isTransientJoinError(bothRefused), "a refusal by both routes is retried")
     check(!timedOutJoin(bothRefused), "a refusal by both routes is not a timeout")
+    let directRefusedNameTimedOut = "Error: -3900  refused" + kByNameAnswer + "join timed out (exit 15)"
+    check(!isTransientJoinError(directRefusedNameTimedOut) && !timedOutJoin(directRefusedNameTimedOut),
+          "after a direct refusal, a by-name timeout keeps networksetup's own handling")
+    let directRefusedNameDenied = "Error: -3900  refused" + kByNameAnswer + "Failed to join network \(home).\nError: -3909  denied"
+    check(!isTransientJoinError(directRefusedNameDenied), "after a direct refusal, a by-name denial is not retried")
+    check(joinVerdict(bothRefused) == Substring(tmpErr), "the verdict is the by-name answer")
+    check(joinVerdict(cwTimeout) == Substring(cwTimeout), "a single answer is its own verdict")
     check(timedOutJoin(cwTimeout), "a CoreWLAN timeout is recognised")
     check(!timedOutJoin(tmpErr) && !timedOutJoin(notFound), "a refusal is not a timeout")
     check(!timedOutJoin("join timed out (exit 9)"), "networksetup killed at its limit keeps its old handling")

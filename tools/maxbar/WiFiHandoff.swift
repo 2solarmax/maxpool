@@ -192,12 +192,26 @@ enum CWJoinError: Int {
     case timeout = -3905
 }
 
+/// The separator between the two answers when the direct route was refused and the
+/// same try fell back to networksetup (joinWiFi in Maxbar.swift).
+let kByNameAnswer = " | by name: "
+
+/// The answer that decides what happens next: the last route's. After a direct
+/// refusal the try went on by name, so that answer is the verdict; the direct one is
+/// kept in the full text only for the log.
+func joinVerdict(_ text: String) -> Substring {
+    guard let range = text.range(of: kByNameAnswer, options: .backwards) else { return Substring(text) }
+    return text[range.upperBound...]
+}
+
 /// A saved-network join is worth another try when macOS answered "invalid
-/// parameter" (by either route; each retry rescans and joins a fresh result) or
-/// networksetup could not find the network in its cache. A timeout (-3905) is not
-/// retried: the association may still be completing, and another join would cut
-/// across it. Joins report errors as "Error: <code>  <message>" (joinErrorText).
+/// parameter" (each retry rescans and joins a fresh result) or networksetup could
+/// not find the network in its cache. A timeout (-3905) is not retried: the
+/// association may still be completing, and another join would cut across it.
+/// Joins report errors as "Error: <code>  <message>" (joinErrorText); only the last
+/// route's answer counts (joinVerdict).
 func isTransientJoinError(_ text: String) -> Bool {
+    let text = joinVerdict(text)
     if text.contains("Could not find network") { return true }
     guard let range = text.range(of: "Error: -") else { return false }
     let digits = text[range.upperBound...].prefix { $0.isNumber }
@@ -214,12 +228,12 @@ func joinErrorText(_ code: Int, _ message: String) -> String {
     "Error: \(code)  \(message)"
 }
 
-/// CoreWLAN answered that the association timed out (-3905). The switch may still
-/// complete, so the join is not judged as failed. A refusal anywhere in the answer
-/// outranks it: then the network really did turn the Mac away. networksetup killed
-/// at its own limit ("join timed out") is not this: it keeps its old handling.
+/// CoreWLAN answered that the association timed out (-3905), so the switch may still
+/// complete and the join goes to the trial instead of being judged failed. Only a
+/// direct answer can be this: a direct timeout never falls back to networksetup, and
+/// networksetup killed at its own limit ("join timed out") keeps its old handling.
 func timedOutJoin(_ text: String) -> Bool {
-    guard !isTransientJoinError(text) else { return false }
+    let text = joinVerdict(text)
     guard let range = text.range(of: "Error: -") else { return false }
     let digits = text[range.upperBound...].prefix { $0.isNumber }
     return Int("-" + digits) == CWJoinError.timeout.rawValue
