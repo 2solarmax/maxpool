@@ -6967,67 +6967,77 @@ export class AccountManager {
   }
 
   /** A shared quota needs every contributor: each local ledger name (a row, an alias, or a
-   *  mirror's pre-migration name), each linked pool, and the windows still open elsewhere.
-   *  Reports only; placement keeps capacityHistory as it was. */
+   *  mirror's pre-migration name), each linked pool, and the windows still open in any of
+   *  them. Reports only; placement keeps capacityHistory as it was. */
   capacityReportHistory(a, window) {
     const group = this.capacityGroupOf(a);
     const length = WINDOW_MS_BY_KIND[window];
     const localNames = new Set(group.filter(x => !x.remote).map(x => x.name));
     const sources = [], held = [], seen = new Set();
     let cutoff = -Infinity;
-    const add = (member, cycles, limit, own) => {
-      if (!Array.isArray(cycles)) return;
-      // Either the ledger or the link can omit older windows. Apply a full
-      // source's boundary to all contributors, not just the laptop.
-      if (cycles.length >= limit) {
-        const keys = cycles.map(cycleKey).filter(Number.isFinite);
-        if (keys.length) cutoff = Math.max(cutoff, Math.min(...keys) - MERGE_TOLERANCE_MS);
+    // Each window is this identity's ('mine'), provably another account's ('foreign': left
+    // out, it never shared this quota), or of unknown owner ('unknown': it may have, so
+    // an overlapping window elsewhere is withheld).
+    const add = (member, cycles, limit, owner, open) => {
+      if (Array.isArray(cycles)) {
+        // Either the ledger or the link can omit older windows. Apply a full
+        // source's boundary to all contributors, not just the laptop.
+        if (cycles.length >= limit) {
+          const keys = cycles.map(cycleKey).filter(Number.isFinite);
+          if (keys.length) cutoff = Math.max(cutoff, Math.min(...keys) - MERGE_TOLERANCE_MS);
+        }
+        const owned = [];
+        for (const c of cycles) {
+          const who = owner(c);
+          if (who === 'foreign') continue;
+          // A ledger window saved before refill stamps still carries its readings: mark
+          // the refill on the report's copy, so a merge never pairs two tanks.
+          if (who === 'mine') owned.push(member.remote ? c : { ...c, ...refillFields(c) });
+          // A window on the older token axis is use of the same quota that cannot be paired.
+          if (who !== 'mine' || c.axis !== 'all') held.push({ member, cycle: c, unproven: who !== 'mine' && c.axis === 'all' });
+        }
+        sources.push({ member, owned });
       }
-      const owned = [];
-      for (const c of cycles) {
-        const proven = own(c);
-        if (proven) owned.push(proven);
-        // A window on the older token axis is use of the same quota that cannot be paired.
-        if (!proven || c.axis !== 'all') held.push({ member, cycle: c, unproven: !proven && c.axis === 'all' });
+      // A window still open in this source over the same span is use of that quota the
+      // report cannot see yet.
+      // A late first request leaves startedAt after the window began: the vendor's
+      // window start, when known, bounds the span so it never reaches into the next one.
+      const from = Number.isFinite(open?.windowStartedAt) ? open.windowStartedAt : open?.startedAt;
+      if (open?.tokensSoFar > 0 && Number.isFinite(from) && owner(open) !== 'foreign') {
+        held.push({ member, cycle: { startedAt: from, endedAt: from + length }, unproven: false });
       }
-      sources.push({ member, owned });
     };
     for (const x of group) {
       if (!x.remote) {
         if (seen.has(x.name)) continue;
         seen.add(x.name);
-        // A ledger window saved before refill stamps still carries its readings: mark the
-        // refill on the report's copy, so a merge never pairs two tanks.
-        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW,
-          c => this.capacityOwnedBy(x, c) && { ...c, ...refillFields(c) });
+        const keys = new Set(this._capacityIdentityKeys(x));
+        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW, c => {
+          if (this.capacityOwnedBy(x, c)) return 'mine';
+          const owners = typeof c.owner === 'string' ? [c.owner, ...(c.otherOwners || [])] : [];
+          return owners.length && owners.every(k => typeof k === 'string' && !keys.has(k)) ? 'foreign' : 'unknown';
+        }, this.capacity.openCycle(x.name, window));
         continue;
       }
       add(x, x.remoteCycles?.[window], Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]),
-        c => c.owned === true && c);
+        c => c.owned === true ? 'mine' : 'unknown', x.remoteOpen?.[window]);
       // Placement also reads this ledger under a mirror's pre-migration name, left by the
-      // laptop account that moved to the pool. A window there is this identity's only when
-      // its owner stamp, or the identity its name was bound to, is this mirror's own; an
-      // unrelated account that once had the name proves nothing.
+      // laptop account that moved to the pool. A name held now by another local account is
+      // that account's ledger, not this one's. Otherwise a window is this identity's only
+      // when its owner stamp, or the identity its name was bound to, is this mirror's own.
       const old = x.remote.remoteName;
-      if (old && !localNames.has(old) && !seen.has(old)) {
-        seen.add(old);
-        const id = this.capacityIdentity(x);
-        const mine = new Set(id ? [JSON.stringify([cacheProvider(x), id]),
-          ...(id.startsWith('uuid:') ? [JSON.stringify([cacheProvider(x), id.split(':', 2).join(':')])] : [])] : []);
-        const bound = this.capacity.identityOf(old);
-        add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW, c => {
-          const owners = c.owner === undefined ? [bound] : [c.owner, ...(c.otherOwners || [])];
-          return owners.every(k => typeof k === 'string' && mine.has(k)) && { ...c, ...refillFields(c) };
-        });
-      }
-    }
-    // A window still open on another member over the same span is use of that quota
-    // the report cannot see yet.
-    for (const x of group) {
-      const open = x.remote ? x.remoteOpen?.[window] : this.capacity.openCycle(x.name, window);
-      if (open?.tokensSoFar > 0 && Number.isFinite(open.startedAt)) {
-        held.push({ member: x, cycle: { startedAt: open.startedAt, endedAt: open.startedAt + length }, unproven: false });
-      }
+      if (!old || localNames.has(old) || seen.has(old) || this.accounts.some(y => !y.remote && y.name === old)) continue;
+      seen.add(old);
+      const { mine, maybe } = this._mirrorOwnerKeys(x);
+      const bound = this.capacity.identityOf(old);
+      // 'unattributed' and a login form shared by two of this user's organizations name no
+      // owner; any other key names another account.
+      const whose = k => mine.has(k) ? 'mine' : maybe.has(k) || k === 'unattributed' ? 'unknown' : 'foreign';
+      add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW, c => {
+        const owners = (c.owner === undefined ? [bound] : [c.owner, ...(c.otherOwners || [])]).filter(k => typeof k === 'string');
+        const kinds = new Set(owners.map(whose));
+        return kinds.size === 1 && !kinds.has('unknown') ? [...kinds][0] : 'unknown';
+      }, this.capacity.openCycle(old, window));
     }
     // The same window, or any span the two share beyond the merge tolerance.
     const overlaps = (w, c) => Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS
@@ -7044,6 +7054,32 @@ export class AccountManager {
       else local = mergeCycles(local, usable);
     }
     return { history: mergeCycles(local, remote), withheld, unproven: held.some(h => h.unproven) };
+  }
+
+  /** The owner keys a laptop account of this mirror's identity would have stamped, in
+   *  the same forms as _localCacheKeys and _capacityAccountIdentities, computed without
+   *  recording anything. A login without an organization matches only while the user has
+   *  at most one organization here, so two subscriptions never share its history; with
+   *  more, that form is `maybe`: it may be this subscription's or another's. */
+  _mirrorOwnerKeys(x) {
+    const provider = cacheProvider(x);
+    const keys = new Set(), maybe = new Set();
+    if (x.type === 'oauth' && x.remoteUuid) {
+      const uuid = x.remoteUuid, org = x.remoteOrganizationUuid || null;
+      const orgs = new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === uuid)
+        .map(a => a.remoteOrganizationUuid || a.organizationUuid).filter(Boolean));
+      if (org) keys.add(JSON.stringify([provider, `uuid:${uuid}:${org}`]));
+      const loose = orgs.size <= 1 ? keys : maybe;
+      loose.add(JSON.stringify([provider, `uuid:${uuid}`]));
+      loose.add(JSON.stringify([provider, 'unknown-organization:' + uuid]));
+      // A native Codex login is keyed by its user and workspace; the mirror carries both.
+      const native = org && nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
+      if (native) keys.add(JSON.stringify([provider, native]));
+    } else {
+      const id = this.capacityIdentity(x);
+      if (id) keys.add(JSON.stringify([provider, id]));
+    }
+    return { mine: keys, maybe };
   }
 
   /** Whether every identity that added tokens to a window is this row's. A window from

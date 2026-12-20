@@ -1192,8 +1192,9 @@ function capacityTable(rows, W, cost) {
   let cols = ['Account', 'Provider', 'Where', 'Plan', 'Current', 'Prev', 'Med-3', 'Med-all', 'N', cost];
   const widths = new Map(cols.map(c => [c, Math.max(cellWidth(c), ...rows.map(r => vw(r[c])))]));
   const width = () => cols.reduce((n, c) => n + widths.get(c) + 2, 0);
-  // The price per million is what this page is for, so it outlives the summary columns.
-  for (const drop of ['Where', 'Plan', 'Med-3', 'N', 'Med-all', cost, 'Provider', 'Prev']) {
+  // The price per million is what this page is for, so it outlives the summary columns,
+  // and Med-3, which it is computed from, outlives the other summaries.
+  for (const drop of ['Where', 'Plan', 'Med-all', 'N', 'Med-3', cost, 'Provider', 'Prev']) {
     if (width() + (projected ? 9 : 0) <= W) break;
     cols = cols.filter(c => c !== drop);
   }
@@ -4934,10 +4935,11 @@ export class TUI {
       const { current, used, stats, scale, only5h } = report;
       const billing = bills[i];
       const tokens = n => n == null ? '--' : formatTokens(n * scale);
-      const pct = used != null && used <= 1 ? dim(` @${Math.round(used * 100)}%${only5h && win === 'wk' ? '/5h' : ''}`) : '';
       const cost = gray(pricePerMTokens(billing, report));
       const note = only5h && win === 'wk';
       const forecast = note && current == null && stats;
+      // A projection is not this window's reading, so it carries no live percentage.
+      const pct = used != null && used <= 1 && !forecast ? dim(` @${Math.round(used * 100)}%${note ? '/5h' : ''}`) : '';
       const value = forecast ? tokens(stats.recent) + ' Proj' : tokens(current);
       return {
         Account: sliceCells(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
@@ -4966,7 +4968,8 @@ export class TUI {
       'Different tokenizers and workloads make provider comparisons approximate',
       `${costLabel} = Cost ÷ weekly Med-3 in millions × 30.44/7, each row in its own currency`,
       'Live = priced on the open window. Renews = next renewal price. Est = default',
-      'Est shows only while no plan file is configured. No data = no weekly basis',
+      'Est shows only while no plan file is configured',
+      'Cost column: -- = no price on record. No data = no weekly basis',
       'Current -- with @% = too little data, shared window or unverified usage',
     ];
     if (reports.some(r => r.only5h)) {

@@ -30,14 +30,18 @@ before or after a restart. A replacement of the same kind cannot be told apart
 from a key rotation.
 One week used by several pools is one shared quota. The report reads every
 contributor: each local ledger name, each linked pool, and a ledger left under a
-mirror's pre-migration name. When another contributor's part is not proven, is on
-the older token axis, is still an open window, or a full source may have dropped
-older weeks, the report withholds those weeks across all sources. Counting part of
+mirror's pre-migration name. Each window there is this identity's (its owner stamp
+or bound identity is one the pool's account would have written), another account's
+(never shared this quota, so it counts for nothing), or of unknown owner. When another
+contributor's part is not proven, is on the older token axis, is still an open window
+(bounded by its known window start), or a full source may have dropped older weeks, the
+report withholds those weeks across all sources. Counting part of
 the tokens would read a smaller tank and a higher cost per token. N carries † when
 history is withheld. A ledger window saved before refill stamps is marked from its
 own readings, so a merge never pairs two tanks. Routing still reads its own ledger.
 A plan recorded under any local alias of an identity prices the row, whatever the
-table order.
+table order; a current term beats an ended one. A projected 5h-only figure carries no
+live percentage, and Med-3, the basis of the price, stays beside it on narrow screens.
 A linked window ends at its quota reset even when it started late. The first
 reading after a small refill is kept on the cycle, because sample thinning can
 drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud
