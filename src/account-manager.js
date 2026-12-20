@@ -4176,8 +4176,10 @@ export class AccountManager {
   _pinBusyForNew(a, now = Date.now()) {
     if (this._recentlyRefusedBusy(a, now)) return true;
     const depth = this._remoteDepthEstimate(a, now);
+    // One short of the limit, but never below one: at a limit of 1 an idle row (depth 0)
+    // must stay open to new placements, else it gets no new work at all (2026-12-20).
     return Boolean(a.remote && Number.isFinite(a._remotePinLimit) && depth != null
-      && depth >= a._remotePinLimit - 1);
+      && depth >= Math.max(1, a._remotePinLimit - 1));
   }
 
   /** A local provider row already at the pin-busy depth: NEW placements should prefer any
@@ -7418,10 +7420,11 @@ export class AccountManager {
         // inFlight still counts the refused request itself (its lease is released after
         // this call), so the row carried one fewer when the provider said no.
         // A refusal that lands while the row is already benched is the same burst: it keeps the
-        // lower limit rather than following the in-flight count back up.
-        account.providerCap = (account.providerCap && account.status === 'throttled' && account.rateLimitedUntil > now)
-          ? Math.min(account.providerCap, Math.max(1, (account.inFlight || 0) - 1))
-          : Math.max(1, (account.inFlight || 0) - 1);
+        // limit the burst's first refusal taught. Each refused request leaves before the next
+        // refusal is read, so following the in-flight count stepped one burst of six refusals
+        // 5 -> 4 -> 3 -> 2 -> 1 and held the row at one request for an hour (2026-12-20).
+        const sameBurst = account.providerCap && account.status === 'throttled' && account.rateLimitedUntil > now;
+        if (!sameBurst) account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
         account.providerCapAt = now;
       }
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
