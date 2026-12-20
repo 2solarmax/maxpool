@@ -19,6 +19,10 @@ export const LIMIT_DEFAULTS = Object.freeze({
   trialEveryMs: 30 * 60_000,
   trialJitterMs: 10 * 60_000,
   trialBackoffMs: Object.freeze([60, 120, 240].map(m => m * 60_000)),
+  // How long a cut record is kept: the pool's 30 s matching window plus a margin for a
+  // reply that is still in flight when the window closes (never longer: a cut that was
+  // not shown to be the provider's in time is the account's own and stays).
+  cutRecordMs: 35 * 1_000,
   // Sticky busy wait (Mac side): a warm conversation waits for its busy account only when
   // the expected wait for a slot is shorter than what moving costs. moveBaseMs is the
   // measured extra first-byte time of a move (2026-11-19); moveColdMsPerKB prices the
@@ -80,8 +84,8 @@ export function sanitizeLimitsConfig(raw) {
 }
 
 /** start / floor / ceiling for one account: provider entry, then per-account bounds, all
- *  clamped under the hard per-account cap (which nothing can raise). Without a configured
- *  ceiling a Claude account may not grow past its start value (see the header). */
+ *  clamped under the hard per-account cap (which nothing can raise). One rule for every
+ *  family: without a configured ceiling an account may trial up to the hard cap. */
 export function limitBounds(cfg, family, name, hardCap, defaultStart = LIMIT_DEFAULTS.start) {
   const p = cfg.providers[family] || {};
   const a = cfg.accounts[name] || {};
@@ -89,7 +93,7 @@ export function limitBounds(cfg, family, name, hardCap, defaultStart = LIMIT_DEF
   const floor = Math.max(1, a.floor ?? p.floor ?? LIMIT_DEFAULTS.floor);
   const wantedStart = Math.max(floor, p.start ?? defaultStart);
   const configured = a.ceiling ?? p.ceiling ?? null;
-  const ceiling = Math.min(cap, configured ?? (family === 'claude' ? wantedStart : cap));
+  const ceiling = Math.min(cap, configured ?? cap);
   // `capped`: an owner-configured ceiling, which bounds admission even with no refusal.
   return { start: Math.min(ceiling, wantedStart), floor: Math.min(ceiling, floor), ceiling, capped: configured != null };
 }
@@ -100,7 +104,10 @@ export function trialJitterMs(name) {
 
 export function newLimitState(now) {
   return { value: null, provenLimit: null, firstUseAt: now, lastDecreaseAt: null, lastRefusalAt: null,
-    lastTrialAt: null, trialFailures: 0, decreaseSeq: 0, usedOk: 0 };
+    lastTrialAt: null, trialFailures: 0, decreaseSeq: 0, usedOk: 0,
+    // Which incident the last counted refusal belonged to (never saved: a restored state
+    // matches no cut record, so nothing learned before a restart is ever undone).
+    refusalId: null };
 }
 
 /** Clamp a learned value into the bounds in force (a changed start or ceiling applies at once). */
@@ -154,6 +161,22 @@ export function applyRefusal(state, b, { inFlight, factor, now, sameBurst, seq, 
   state.lastDecreaseAt = now;
   state.decreaseSeq = seq;
   return { from, to: currentLimit(state, b), decreased: true, trialFailed: false };
+}
+
+// A refusal of ambiguous meaning is cut like an account one, on the chance that it is the
+// account's own limit. When the pool then shows it was the provider's (the same fingerprint
+// on a second account, or the same 529 on every eligible one), the cut is undone: the
+// fields that refusal changed go back to what they were, and the working limit comes back
+// to what the cut started from or stays above it (growth under the cut was still earned).
+// Only the account's LATEST refusal can be undone: a record whose incident is not the
+// state's current one belongs to an earlier incident, and a later refusal keeps its cut.
+export function undoCut(cut) {
+  const state = cut.account.adaptiveLimit;
+  if (cut.undone || state == null || state.refusalId !== cut.id) return;
+  Object.assign(state, cut.before);
+  state.value = Math.max(cut.from, state.value ?? 0);
+  state.provenLimit = Math.max(cut.from, state.provenLimit ?? 0);
+  cut.undone = true;
 }
 
 // Estimate uncached bytes from the fraction of input not read from cache.

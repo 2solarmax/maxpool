@@ -41,7 +41,7 @@ import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings } from './routing-settings.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
-  latencyHold, trialDueAt, exportLimit, importLimit, limitGated,
+  latencyHold, trialDueAt, exportLimit, importLimit, limitGated, undoCut,
   ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES, LIMIT_DEFAULTS,
 } from './adaptive-limit.js';
 
@@ -889,6 +889,8 @@ export class AccountManager {
     this._leaseSeq = 0;
     // The one trial in flight per limit family (claude / zai / kimi / codex): family → lease.
     this._limitTrials = new Map();
+    this._refusalSeq = 0;
+    this._ambiguousCuts = [];
     this.perPerson = new PerPersonRouter({
       getAccounts: () => this.accounts,
       seedUse: () => new Map([...this.callerWindowStats()].map(([n, w]) => [n, w?.d7?.req || 0])),
@@ -2565,6 +2567,8 @@ export class AccountManager {
     if (!fingerprint) return false;
     const now = Date.now();
     const windowMs = 30_000;
+    // Cut records outlive the matching window by a margin only (adaptive-limit.js).
+    this._ambiguousCuts = this._ambiguousCuts.filter(cut => now - cut.cutAt < LIMIT_DEFAULTS.cutRecordMs);
     for (const [key, incident] of this.ambiguousRateLimits) {
       if (now - incident.lastAt > windowMs) this.ambiguousRateLimits.delete(key);
     }
@@ -2591,6 +2595,11 @@ export class AccountManager {
       account.lastError = null;
       account.lastErrorAt = null;
       account.provisionalRateLimitFingerprint = null;
+    }
+    // The same fingerprint on two accounts is the provider refusing, not either account:
+    // the limit cuts it caused are not this account's either (adaptive-limit.js).
+    for (const cut of this._ambiguousCuts) {
+      if (cut.fingerprint === fingerprint) undoCut(cut);
     }
     this.ambiguousRateLimits.delete(fingerprint);
     return true;
@@ -4276,8 +4285,7 @@ export class AccountManager {
     return this._limitsConfig().mode === 'adaptive';
   }
 
-  /** The limit family: every Anthropic account (OAuth or API key) is 'claude', so the
-   *  Claude defaults (ceiling = start) and providers.claude apply to all of them. */
+  /** Both Anthropic OAuth and API keys use providers.claude. */
   _limitFamily(account) {
     return accountFamily(account);
   }
@@ -4352,11 +4360,11 @@ export class AccountManager {
     return Boolean(cap && account.inFlight >= cap);
   }
 
-  /** Is this refusal a "too many at once" signal for the account? The server says so
-   *  explicitly (`limitSignal`); a direct caller is read from the z.ai code / Kimi type. */
+  /** Is this refusal a "too many at once" signal for the account? One rule for every
+   *  family: the server says so explicitly (`limitSignal`), having read what the provider's
+   *  refusal means (a quota wall, a request-shape rejection and an explicit shared throttle
+   *  are not the account's depth). A direct caller is read from the z.ai code / Kimi type. */
   _limitSignalOf(account, options = {}) {
-    // Anthropic throttles describe quota or organisation pressure, never per-row depth.
-    if (isClaudeAccount(account)) return false;
     if (typeof options.limitSignal === 'boolean') return options.limitSignal;
     if (account.type !== 'provider' || (options.status || 429) !== 429 || options.zaiSessionDeadline != null) return false;
     if (account.provider === 'zai') return ZAI_LIMIT_CODES.has(String(options.providerCode ?? ''));
@@ -4382,10 +4390,28 @@ export class AccountManager {
     const sameBurst = seq != null
       ? seq <= s.decreaseSeq
       : Boolean(s.burstUntil && s.burstUntil > benchNow && account.status === 'throttled' && account.rateLimitedUntil > benchNow);
+    // A 529 belongs to one retry chain; ambiguous 429s match across requests.
+    const cuts = options.incident ? (options.incident.cuts ??= []) : this._ambiguousCuts;
+    const fingerprint = options.fingerprint;
+    const previous = fingerprint && cuts.findLast(c => !c.undone && c.id === s.refusalId && c.fingerprint === fingerprint && c.account === account);
+    // What this refusal is about to change, so a promotion can put it back.
+    const before = fingerprint && !previous ? {
+      lastRefusalAt: s.lastRefusalAt, lastDecreaseAt: s.lastDecreaseAt, decreaseSeq: s.decreaseSeq,
+      burstUntil: s.burstUntil, lastTrialAt: s.lastTrialAt, trialFailures: s.trialFailures, usedOk: s.usedOk,
+    } : null;
     if (options.lease?.trial) s.lastTrialAt = options.lease.startedAt;
     const r = applyRefusal(s, b, {
       inFlight: account.inFlight, factor: cfg.decreaseFactor, now, sameBurst, seq: this._leaseSeq, trial: Boolean(options.lease?.trial), gated,
     });
+    // Every counted refusal is a new incident on this account, even in the same millisecond
+    // or lease burst as the one before: an older record can then no longer match it. The
+    // exception is another reply of the same fingerprint still belonging to the recorded
+    // incident, which only refreshes that record's time.
+    if (previous) previous.cutAt = now;
+    else {
+      s.refusalId = ++this._refusalSeq;
+      if (fingerprint && r.decreased) cuts.push({ fingerprint, account, cutAt: now, from: r.from, to: r.to, undone: false, id: s.refusalId, before });
+    }
     const code = options.providerCode != null && /^\d{1,8}$/.test(String(options.providerCode)) ? ` code ${options.providerCode}` : '';
     if (r.trialFailed) {
       console.log(`[Maxpool] Account "${account.name}" limit ${r.from} (trial beyond it refused; next trial in ${Math.round((trialDueAt(s, account.name) - now) / 60_000)} min)`);
@@ -4496,10 +4522,9 @@ export class AccountManager {
 
   _restoreLimit(row, entry, now) {
     const state = importLimit(entry, now);
-    if (!state || row.remote || row.inFlight || isClaudeAccount(row)) return;
-    // A takeover can restore a snapshot taken before the outgoing worker's last cut, so this
-    // worker's newer observation wins for the limit itself. The bench that snapshot carries
-    // is absolute and still applies.
+    if (!state || row.remote || row.inFlight) return;
+    // Boot and takeover read separate snapshots. Order cuts and provider refusals
+    // independently: a quota refusal can extend a bench without cutting the limit.
     const live = row.adaptiveLimit;
     const newer = Boolean(live?.lastDecreaseAt != null && (state.lastDecreaseAt == null || live.lastDecreaseAt > state.lastDecreaseAt));
     if (row.type !== 'provider') {
@@ -4507,23 +4532,30 @@ export class AccountManager {
       return;
     }
     const streakAt = Number.isSafeInteger(entry.streakAt) && entry.streakAt <= now + 60_000 ? entry.streakAt : state.lastRefusalAt;
-    if (streakAt != null) {
+    const keepLocal = newer && (row.providerRateLimitAt ?? live.lastRefusalAt) > (streakAt ?? -1);
+    if (!keepLocal && streakAt != null) {
       row.providerRateLimitAt = streakAt;
       row.providerRateLimitStreak = Math.min(64, Math.max(0, Math.floor(Number(entry.streak) || 0)));
     }
     if (state.lastRefusalAt != null && Number.isSafeInteger(entry.benchUntil) && entry.benchUntil > now
       && entry.benchUntil <= now + 86400_000 && row.status !== 'error') {
+      const localBench = newer && row.status === 'throttled' ? row.rateLimitedUntil : null;
       row.status = 'throttled';
       row.lastError = 'rate_limited';
-      row.rateLimitedUntil = entry.benchUntil;
-      state.burstUntil = Number.isSafeInteger(entry.burstUntil) ? Math.min(entry.burstUntil, entry.benchUntil) : entry.benchUntil;
-      if (row.provider === 'zai' && entry.zaiBench) {
+      row.rateLimitedUntil = Math.max(localBench || 0, entry.benchUntil);
+      if (!newer) state.burstUntil = Number.isSafeInteger(entry.burstUntil) ? Math.min(entry.burstUntil, entry.benchUntil) : entry.benchUntil;
+      if (!keepLocal && row.provider === 'zai' && entry.zaiBench) {
         const { sessionDeadline, otherUntil } = entry.zaiBench;
         row.zaiBench = { sessionDeadline: Number.isSafeInteger(sessionDeadline) ? sessionDeadline : null,
           otherUntil: Number.isSafeInteger(otherUntil) ? otherUntil : null };
       }
     }
-    if (newer) return;
+    if (newer) {
+      // This worker's own cut is the more recent one: its limit stays, its burst runs to
+      // the bench actually in force (the later of the two, when both snapshots had one).
+      if (row.status === 'throttled' && row.rateLimitedUntil > now) live.burstUntil = row.rateLimitedUntil;
+      return;
+    }
     row.adaptiveLimit = state;
   }
 
@@ -7935,9 +7967,12 @@ export class AccountManager {
     console.log(`[Maxpool] Account "${account.name}" cooling down for ${Math.ceil(cooldown / 1000)}s after ${reason}`);
   }
 
-  markProvisionalUpstreamFailure(accountIndex, status, fingerprint, retryAfterSeconds = 10) {
+  markProvisionalUpstreamFailure(accountIndex, status, fingerprint, retryAfterSeconds = 10, incident, lease) {
     const account = this.accounts[accountIndex];
     if (!account) return;
+    if (status === 529 && incident && lease) {
+      this._limitNoteRefusal(account, { limitSignal: true, fingerprint, incident, lease });
+    }
     const retryAfter = Math.min(clampRetryAfterSeconds(retryAfterSeconds), 30);
     account.provisionalUpstreamUntil = Math.max(
       account.provisionalUpstreamUntil || 0,
@@ -7950,7 +7985,8 @@ export class AccountManager {
     console.log(`[Maxpool] Account "${account.name}" returned HTTP ${status}; trying another Claude account and retrying this one in ${retryAfter}s`);
   }
 
-  clearProvisionalUpstreamFailures(fingerprint, accountIndexes) {
+  clearProvisionalUpstreamFailures(fingerprint, accountIndexes, cuts = []) {
+    for (const cut of cuts) undoCut(cut);
     for (const index of accountIndexes) {
       const account = this.accounts[index];
       if (!account || account.provisionalUpstreamFingerprint !== fingerprint) continue;

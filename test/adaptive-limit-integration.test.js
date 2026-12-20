@@ -386,3 +386,171 @@ for (const route of ['native', 'translated']) {
     }
   });
 }
+
+// ── Claude: one rule for every family ───────────────────────────────────────────────────
+// An API-key row is an Anthropic account (the Claude family). The real proxy classifies
+// each 429 (classifyRateLimit → concurrencyRefusal) and only then applies the limit.
+const claudeRow = (name, upstream) => ({ name, type: 'apikey', apiKey: `fixture-${name}`, upstream });
+
+/** A Claude upstream that refuses once `cap` requests are in flight, with `refusal`
+ *  (headers + error body) per status, holding the refusals until released. */
+function fakeClaude(cap, reply) {
+  const s = { cap, reply, active: [], rejected: [], log: [], hold: false };
+  s.handler = (req, res) => {
+    req.resume();
+    if (req.method !== 'POST' || req.url !== '/v1/messages') return reply(res, 404, {});
+    const depth = s.active.length + 1;
+    const refused = depth > s.cap;
+    s.log.push({ refused, depth });
+    if (!refused) s.active.push(res);
+    else if (s.hold) s.rejected.push(res);
+    else s.reply(res);
+  };
+  s.release = () => { s.hold = false; for (const res of s.rejected.splice(0)) s.reply(res); };
+  s.finish = () => {
+    for (const res of s.active.splice(0)) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(answer));
+    }
+  };
+  return s;
+}
+
+const ACCOUNT_429 = { type: 'rate_limit_error', message: 'Request pressure incident #1' };
+// The bare `rate_limit_error` "limit" body is the per-account rate limit as the fixtures
+// record it; the quota wordings and the spent buckets are the walls.
+for (const [name, headers, body, lowers] of [
+  ['the account rate limit (room in both windows)', { 'anthropic-ratelimit-unified-status': 'allowed', 'anthropic-ratelimit-unified-5h-utilization': '0.3',
+    'anthropic-ratelimit-unified-7d-utilization': '0.4' }, { type: 'rate_limit_error', message: 'limit' }, 'lower'],
+  ['the account rate limit (no quota headers)', {}, { type: 'rate_limit_error', message: 'limit' }, 'lower'],
+  ['a five-hour wall', { 'anthropic-ratelimit-unified-5h-utilization': '1', 'anthropic-ratelimit-unified-7d-utilization': '0.4' }, ACCOUNT_429, 'keep'],
+  ['a weekly wall', { 'anthropic-ratelimit-unified-7d-utilization': '1' }, ACCOUNT_429, 'keep'],
+  ['a quota body', {}, { type: 'rate_limit_error', message: 'This request would exceed your account limit' }, 'keep'],
+  ['unified-status rejected', { 'anthropic-ratelimit-unified-status': 'rejected' }, { type: 'rate_limit_error', message: 'limit' }, 'keep'],
+  ['an explicit shared throttle', { 'anthropic-ratelimit-unified-status': 'allowed' },
+    { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, 'keep'],
+]) {
+  test(`Claude HTTP 429, ${name}: ${lowers === 'lower' ? 'the limit is cut by the one rule' : 'the limit is not a signal'}`, async t => {
+    const { AccountManager } = await import('../src/account-manager.js');
+    const { createProxyServer } = await import('../src/server.js');
+    const error = body.error ? body : { type: 'error', error: body };
+    const up = fakeClaude(6, (res) => { res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '2', ...headers }); res.end(JSON.stringify(error)); });
+    const upstream = await listen(t, http.createServer(up.handler));
+    const am = new AccountManager([claudeRow('claude-a', upstream)], 0.9, { routingMode: 'balance' });
+    const proxy = await listen(t, createProxyServer(am, { upstream, queue: { enabled: false }, proxy: { apiKey: 'fixture' } }));
+    const row = am.accounts[0];
+    // Before any refusal nothing queues: six requests are admitted at once and all served.
+    const first = Array.from({ length: 6 }, () => post(`${proxy}/v1/messages`, message));
+    await until(() => up.active.length === 6, 'six Claude requests in flight at once');
+    up.finish();
+    for (const r of first) assert.equal((await r).status, 200);
+    assert.deepEqual([am.limitStatus(row).value, am.limitStatus(row).gated], [6, false]);
+    // The seventh, refused while six run: the serving path classifies it.
+    up.hold = true;
+    const held = Array.from({ length: 6 }, () => post(`${proxy}/v1/messages`, message));
+    await until(() => up.active.length === 6, 'six in flight again');
+    const refused = post(`${proxy}/v1/messages`, message);
+    await until(() => up.rejected.length === 1, 'the seventh is refused');
+    up.release();
+    await refused;
+    assert.deepEqual([am.limitStatus(row).learned, am.limitStatus(row).gated],
+      lowers === 'lower' ? [4, true] : [6, false], lowers === 'lower' ? 'six others in flight: floor(min(6, 6) x 0.7) = 4' : `${name}: no cut`);
+    up.finish();
+    for (const r of held) await r;
+    // Every 429 benches its row for the retry-after (as before); only a limit signal
+    // leaves a cut behind, and that is what the hour-long gate reads.
+    assert.equal(am.limitStatus(row).lastRefusalAt !== null, lowers === 'lower', `${name}: ${lowers === 'lower' ? 'a counted refusal' : 'no counted refusal'}`);
+  });
+}
+
+test('Claude HTTP 429, ambiguous: the cut is undone when a second account shows the same fingerprint', { timeout: 20_000 }, async t => {
+  const { AccountManager } = await import('../src/account-manager.js');
+  const { createProxyServer } = await import('../src/server.js');
+  const refuse = (res) => { res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '2' }); res.end(JSON.stringify({ type: 'error', error: ACCOUNT_429 })); };
+  const a = fakeClaude(6, refuse);
+  const b = fakeClaude(6, refuse);
+  const upA = await listen(t, http.createServer(a.handler));
+  const upB = await listen(t, http.createServer(b.handler));
+  // Each account serves one profile, so a request's profile names the account it reaches.
+  const am = new AccountManager([
+    { ...claudeRow('claude-a', upA), profiles: ['a'] }, { ...claudeRow('claude-b', upB), profiles: ['b'] },
+  ], 0.9, { routingMode: 'balance' });
+  const proxy = await listen(t, createProxyServer(am, { upstream: upA, queue: { enabled: false }, proxy: { apiKey: 'fixture' } }));
+  const [ra, rb] = am.accounts;
+  const send = (profile) => post(`${proxy}/v1/messages`, message, { 'x-maxpool-profile': profile });
+  const st = (row) => am.limitStatus(row);
+  // Account A alone: six in flight, a seventh is refused with no quota headers and no
+  // quota wording. A's cut stands until a second account shows the same fingerprint.
+  a.hold = true;
+  const six = Array.from({ length: 6 }, () => send('a'));
+  await until(() => a.active.length === 6, 'six in flight on A');
+  const seventh = send('a');
+  await until(() => a.rejected.length === 1, 'A refuses its seventh');
+  a.release();
+  await seventh;   // no other route serves profile "a": the refusal reaches the client
+  a.finish();
+  for (const r of six) await r;
+  assert.deepEqual([st(ra).learned, st(ra).gated], [4, true], 'fixture: A cut 6 -> 4 on its own ambiguous refusal');
+  // Account B refuses the same way: the pool promotes a shared throttle and undoes A's cut.
+  b.hold = true;
+  const sixB = Array.from({ length: 6 }, () => send('b'));
+  await until(() => b.active.length === 6, 'six in flight on B');
+  const seventhB = send('b');
+  await until(() => b.rejected.length === 1, 'B refuses its seventh with the same fingerprint');
+  b.release();
+  await seventhB;
+  assert.ok(am.upstreamThrottle.until > 0, 'the shared throttle opened');
+  assert.deepEqual([st(ra).learned, st(ra).gated, st(ra).lastRefusalAt], [6, false, null], 'A\'s cut was undone: the refusal was the provider\'s');
+  assert.deepEqual([st(rb).learned, st(rb).gated], [6, false], 'and B never carried one');
+  b.finish();
+  for (const r of sixB) await r;
+});
+
+test('Claude HTTP 529: on one account it lowers the limit; the request-wide 529 that opens the shared throttle does not', { timeout: 20_000 }, async t => {
+  const { AccountManager } = await import('../src/account-manager.js');
+  const { createProxyServer } = await import('../src/server.js');
+  const overloaded = (res) => { res.writeHead(529, { 'content-type': 'application/json', 'retry-after': '2' }); res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })); };
+  const st = (am, name) => am.limitStatus(am.accounts.find(r => r.name === name));
+  // One account overloaded beside five of its own requests, the other healthy: the 529 is
+  // this account's, so its limit is cut by the one rule and no shared throttle opens.
+  {
+    const a = fakeClaude(6, overloaded);
+    const b = fakeClaude(6, overloaded);
+    const upA = await listen(t, http.createServer(a.handler));
+    const upB = await listen(t, http.createServer(b.handler));
+    const am = new AccountManager([{ ...claudeRow('claude-a', upA), profiles: ['a'] }, { ...claudeRow('claude-b', upB), profiles: ['b'] }],
+      0.9, { routingMode: 'balance' });
+    const proxy = await listen(t, createProxyServer(am, { upstream: upA, queue: { enabled: false }, proxy: { apiKey: 'fixture' } }));
+    const send = (profile) => post(`${proxy}/v1/messages`, message, { 'x-maxpool-profile': profile });
+    a.hold = true;
+    const six = Array.from({ length: 6 }, () => send('a'));
+    await until(() => a.active.length === 6, 'six in flight on A');
+    const seventh = send('a');
+    await until(() => a.rejected.length === 1, 'A answers its seventh with a 529');
+    a.release();
+    await seventh;
+    assert.deepEqual([st(am, 'claude-a').learned, st(am, 'claude-a').gated], [4, true], 'six others in flight: floor(min(6, 6) x 0.7) = 4: the account\'s own 529 cut its limit');
+    assert.equal(st(am, 'claude-b').learned, 6, 'the healthy account is untouched');
+    assert.equal(am.getStatus().upstreamThrottle.active, false, 'one account: no shared throttle');
+    a.finish();
+    for (const r of six) await r;
+  }
+  // Every eligible account answers the same 529: the provider is overloaded, the shared
+  // throttle opens, and no account keeps a cut for it.
+  {
+    const a = fakeClaude(0, overloaded);
+    const b = fakeClaude(0, overloaded);
+    const upA = await listen(t, http.createServer(a.handler));
+    const upB = await listen(t, http.createServer(b.handler));
+    const am = new AccountManager([{ ...claudeRow('claude-c', upA), profiles: ['all'] }, { ...claudeRow('claude-d', upB), profiles: ['all'] }],
+      0.9, { routingMode: 'balance' });
+    const proxy = await listen(t, createProxyServer(am, { upstream: upA, queue: { enabled: false }, proxy: { apiKey: 'fixture' } }));
+    const res = await post(`${proxy}/v1/messages`, message);
+    await res.text();
+    assert.equal(res.status, 529);
+    assert.deepEqual([a.log.length, b.log.length], [1, 1], 'both accounts answered the same 529');
+    assert.equal(am.getStatus().upstreamThrottle.active, true, 'the shared throttle opened');
+    assert.deepEqual(am.accounts.map(r => [st(am, r.name).learned, st(am, r.name).gated, st(am, r.name).lastRefusalAt]),
+      [[6, false, null], [6, false, null]], 'no account keeps a cut for the provider\'s overload');
+  }
+});
