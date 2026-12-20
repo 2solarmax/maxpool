@@ -32,7 +32,9 @@ reading after a small refill is kept on the cycle, because sample thinning can
 drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud
 week that spans a refill on either side is marked as a refill when merged, so the
 router no longer divides summed tokens by a post-refill quota (it read 2.2× the
-tank); that week has no estimate in either view, as a local refill week already had. At 80 columns the price column outlives the summary
+tank); that merged week has no estimate in either view. A local refill week is still
+measured from its readings after the refill. A 2-9 point dip that is not a refill (a late
+reading) also withholds a merged week; re-measure if merged weeks go blank often. At 80 columns the price column outlives the summary
 columns, every legend line fits, and the legend names each marker, the first-week
 date and the 5h projection in both views.
 

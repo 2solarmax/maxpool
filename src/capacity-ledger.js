@@ -278,8 +278,9 @@ const cycleKey = (c) => c.resetAt ?? c.endedAt;
  *  each series counts only its own pool's tokens), so a merged cycle drops its samples
  *  and is estimated as summed tokens / max util at close (needs util >= 0.5, as for any
  *  close-time reading). A refill on either side makes that division wrong, so it marks
- *  the merged cycle like any other refill: such a week has no estimate. Disjoint cycles
- *  pass through untouched, samples included. */
+ *  the merged cycle as spanning a refill. The merge keeps no samples, so that week has no
+ *  estimate, unlike a local refill week, which is still measured from its post-refill
+ *  readings. Disjoint cycles pass through untouched, samples included. */
 export function mergeCycles(localCycles, remoteCycles) {
   const local = (localCycles || []).map(c => ({ ...c }));
   const used = new Set();
