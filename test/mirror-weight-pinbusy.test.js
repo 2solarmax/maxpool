@@ -60,3 +60,9 @@ test('a cloud row whose pin limit is 1 still takes new placements while idle, an
   am.noteRemoteDepth(a.name, 1, 1);
   assert.equal(am._pinBusyForNew(a), true, 'one running at a limit of 1: full for new placements');
 });
+
+test('a cloud row whose pin limit is 2 still reserves the last slot for its holder', () => {
+  const am = linked([ROW('a', { inFlight: 1, pinBusyAt: 2 }), ROW('b')]);
+  const a = am.accounts.find(x => x.name === 'a ☁');
+  assert.equal(am._pinBusyForNew(a), true);
+});

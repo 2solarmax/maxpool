@@ -123,49 +123,78 @@ test('a new refusal overwrites the limit', () => {
   settle(am, held);
 });
 
-test('refusals that land while the row is benched keep the first limit: one burst is one cut', () => {
+// Keep every deadline on the same clock, including the actual provider cooldown.
+function clock(t) {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  return ms => { now += ms; };
+}
+
+test('refusals that land while the row is benched keep the first limit: one burst is one cut', t => {
+  const advance = clock(t);
   const am = manager([glm('g1')]);
   const a = am.accounts[0];
-  const held = refuse(am, 5);   // six running: the first refusal teaches 5
-  assert.equal(a.providerCap, 5);
-  // The rest of the burst is refused while the row is still benched, one at a time: each
-  // refusal is read before its lease is released, so in-flight goes 5, 4, 3, 2, 1.
+  const held = refuse(am, 5);
   const dated = a.providerCapAt;
+  advance(10_000); // past the provider hint (5 s), inside the actual cooldown (60 s)
+  assert.ok(a.rateLimitedUntil > Date.now());
   for (const l of held) {
     am.markRateLimited(0, 5, { status: 429, recordFailure: false });
     am.releaseAccount(l, { status: 429, error: 'rate_limited' });
     assert.equal(a.providerCap, 5, `still 5 with ${a.inFlight} running`);
   }
   assert.equal(a.providerCapAt, dated, 'the same burst does not renew the limit for another hour');
-  assert.equal(a.inFlight, 0, 'fixture: the whole burst is refused');
+  assert.equal(a.inFlight, 0);
 });
 
-test('a bench from another cause is not the same burst: a later refusal still lowers the limit', () => {
+test('a bench from another cause is not the same burst: a later refusal still lowers the limit', t => {
+  const advance = clock(t);
   const am = manager([glm('g1')]);
   const a = am.accounts[0];
   settle(am, refuse(am, 4));
-  assert.equal(a.providerCap, 4);
-  a.providerCapAt = Date.now() - 50 * 60_000;   // an old limit
-  // Another cause benches the row (a long 403), then a request already running is refused.
+  advance(50 * 60_000);
+  assert.ok(a.rateLimitedUntil < Date.now(), 'the original cooldown ended');
+  const forbidden = am.acquireAccount(ri());
+  const limited = am.acquireAccount(ri());
+  assert.ok(forbidden && limited, 'both requests started before the 403');
+  assert.equal(a.providerCap, 4, 'the old limit has not expired');
   am.markRateLimited(0, 600, { status: 403, recordFailure: false });
-  assert.equal(a.status, 'throttled', 'fixture: benched for another reason');
-  const held = am.acquireAccount(ri());
-  am.releaseAccount(held, { status: 429, error: 'rate_limited' });
+  am.releaseAccount(forbidden, { status: 403, error: 'forbidden' });
+  assert.equal(a.status, 'throttled');
+  assert.equal(a.inFlight, 1);
+  const until = a.rateLimitedUntil;
   am.markRateLimited(0, 5, { status: 429, recordFailure: false });
-  assert.equal(a.providerCap, 1, 'the new refusal teaches the depth it saw (nothing else was running)');
-  assert.ok(a.providerCapAt > Date.now() - 1000, 'and the limit is dated now');
+  am.releaseAccount(limited, { status: 429, error: 'rate_limited' });
+  assert.equal(a.providerCap, 1, 'the 429 saw no other running request');
+  assert.equal(a.providerCapAt, Date.now());
+  assert.equal(a.rateLimitedUntil, until, 'respect the longer block');
+  assert.equal(a.inFlight, 0);
 });
 
-test('a new burst after the first bench has run out lowers the limit again', () => {
+test('a new burst after the first bench has run out lowers the limit again', t => {
+  const advance = clock(t);
   const am = manager([glm('g1')]);
-  const a = am.accounts[0];
   settle(am, refuse(am, 4));
-  assert.equal(a.providerCap, 4);
-  a.rateLimitedUntil = Date.now() - 1;   // the bench ran out
-  const held = [am.acquireAccount(ri()), am.acquireAccount(ri())];
-  am.releaseAccount(held[0], { status: 429, error: 'rate_limited' });
-  am.markRateLimited(0, 5, { status: 429, recordFailure: false });
-  assert.equal(a.providerCap, 1, 'a later burst teaches the depth it saw');
+  advance(61_000);
+  const held = refuse(am, 1);
+  assert.equal(am.accounts[0].providerCap, 1);
+  settle(am, held);
+});
+
+test('an expired limit is not advertised or applied to the first linked request', t => {
+  const advance = clock(t);
+  const am = manager([glm('g1')]);
+  const [running] = refuse(am, 1);
+  assert.equal(am.getStatus().accounts[0].pinBusyAt, 1);
+  advance(61 * 60_000);
+  const row = am.getStatus().accounts[0];
+  assert.equal(row.pinBusyAt, 6);
+  assert.equal(row.providerCap, null);
+  assert.equal(am.accounts[0].providerCap, 1, 'status reads do not edit the live account');
+  const next = am.acquireAccount(ri({ pinAccount: 'g1' }));
+  assert.equal(next?.account, am.accounts[0]);
+  ok(am, next);
+  ok(am, running);
 });
 
 test('a limit with no refusal for an hour is forgotten', () => {

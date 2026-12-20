@@ -1549,7 +1549,7 @@ async function forwardRequest(
         if (pinned) {
           res.setHeader('x-maxpool-pin-inflight', String(pinned.inFlight || 0));
           // The effective depth limit: the learned provider cap when it is lower (same as getStatus().pinBusyAt).
-          res.setHeader('x-maxpool-pin-limit', String(Math.min(accountManager._pinBusyLimit(pinned), pinned.providerCap || Infinity)));
+          res.setHeader('x-maxpool-pin-limit', String(accountManager.pinDepthLimit(pinned)));
         }
       } catch { /* headers sent */ }
       sendErrorResponse(res, requestInfo, 503, { type: 'error', error: {

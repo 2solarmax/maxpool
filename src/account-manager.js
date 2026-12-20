@@ -2346,6 +2346,12 @@ export class AccountManager {
     return Boolean(account.providerCap && now - (account.providerCapAt || 0) > PROVIDER_CAP_FORGET_MS);
   }
 
+  // Status, retry planning and the first linked pin can precede _isAvailable. Never
+  // advertise an expired limit while waiting for a real placement to clear its state.
+  _effectiveProviderCap(account, now = Date.now()) {
+    return this._providerCapStale(account, now) ? null : account.providerCap ?? null;
+  }
+
   /** Drop a learned provider concurrency limit once an hour has passed with no new refusal. */
   _forgetStaleProviderCap(account, now = Date.now()) {
     if (this._providerCapStale(account, now)) {
@@ -2419,7 +2425,7 @@ export class AccountManager {
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount) return false;
     // `ignoreProviderCap` lets a pinned request ask whether the row is otherwise usable, so a
     // cap-full row answers 'busy' (a slot frees in seconds) rather than 'unavailable'.
-    const providerCap = options.peek && this._providerCapStale(account, now) ? null : account.providerCap;
+    const providerCap = options.peek ? this._effectiveProviderCap(account, now) : account.providerCap;
     if (!options.ignoreProviderCap && providerCap && account.inFlight >= providerCap) return false;
     if (this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) return false;
     if (account.status === 'exhausted' || account.status === 'error') return false;
@@ -3568,11 +3574,13 @@ export class AccountManager {
     // self-clearing block (a sibling completing frees a slot in seconds). HOLD a
     // bounded re-poll rather than error-fasting (Infinity): the symmetric case to a
     // concurrency-capped weekly-critical account, which already holds finite above.
+    const providerCap = this._effectiveProviderCap(account, now);
+    const capFull = providerCap != null && account.inFlight >= providerCap;
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount
-        || (account.providerCap && account.inFlight >= account.providerCap)
+        || capFull
         || this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) {
       // Held only by the provider's learned limit (not the safety or global ceilings)?
-      const providerCapOnly = Boolean(account.providerCap && account.inFlight >= account.providerCap)
+      const providerCapOnly = capFull
         && account.inFlight < this.scheduler.safetyMaxActivePerAccount
         && this.getGlobalInFlight() < this.scheduler.safetyMaxGlobalActive;
       return { cause: 'concurrency_cap', retryAt: null, queueable: false, transientCap: true, providerCapOnly };
@@ -4171,6 +4179,10 @@ export class AccountManager {
     return 2 * this.scheduler.perAccountConcurrencyTarget;
   }
 
+  pinDepthLimit(account, now = Date.now()) {
+    return Math.min(this._pinBusyLimit(account), this._effectiveProviderCap(account, now) ?? Infinity);
+  }
+
   /** A cloud row NEW placements should skip right now: it just refused busy
    *  (pinBusyUntil), or its last known depth is one short of the cloud's pin limit.
    *  Placement-scoped only — never in _isAvailable, so a holder still reaches it. */
@@ -4308,7 +4320,7 @@ export class AccountManager {
       // unavailable one (rate-limited, cooling, exhausted) matches here and is rejected
       // by the selection loop's _isAvailable, so the refusal reads 'unavailable' and the
       // edge moves at once instead of waiting out its budget on it.
-      const depthLimit = Math.min(this._pinBusyLimit(account), account.providerCap || Infinity);
+      const depthLimit = this.pinDepthLimit(account);
       if ((account.inFlight || 0) >= depthLimit
         && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo) })) {
         // A negotiated set's other members are simply skipped: "busy" (wait for a slot)
@@ -7412,29 +7424,11 @@ export class AccountManager {
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
-      // A SHORT refusal (not a five-hour or weekly wall): the provider refused one more
-      // request while `inFlight` others were running, so that depth is the row's real
-      // concurrency limit for now. Without it every waiter lands on the row the instant its
-      // bench expires, all but one are refused, and the row is benched again.
-      // z.ai only: the refusals this measures were z.ai's, and Kimi's limits were never seen to need it.
-      let taughtBurst = false;
-      if (zai && sessionDeadline == null && benchSeconds < 30 * 60) {
-        // inFlight still counts the refused request itself (its lease is released after
-        // this call), so the row carried one fewer when the provider said no.
-        // A refusal that lands while the row is already benched is the same burst: it keeps the
-        // limit the burst's first refusal taught. Each refused request leaves before the next
-        // refusal is read, so following the in-flight count stepped one burst of six refusals
-        // 5 -> 4 -> 3 -> 2 -> 1 and held the row at one request for an hour (2026-12-20).
-        // A refusal is the same burst as the one that taught the limit while that bench still
-        // has time to run. A bench from another cause (a long 403, a quota wall) outlives it,
-        // so a refusal that lands on such a bench is a new burst and teaches what it saw.
-        const sameBurst = account.providerCap && account.providerCapBurstUntil > now && account.rateLimitedUntil > now;
-        taughtBurst = !sameBurst;
-        if (taughtBurst) {
-          account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
-          account.providerCapAt = now;
-        }
-      }
+      // Learn only from the first short z.ai refusal of a burst. Later replies see
+      // fewer leases as siblings finish, not evidence of a lower concurrency limit.
+      // A different cooldown (403 or quota) does not identify a refusal burst.
+      const sameBurst = account.providerCapBurstUntil > now && account.rateLimitedUntil > now;
+      const learnCap = zai && sessionDeadline == null && retryAfter < 30 * 60 && !sameBurst;
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
         benchSeconds = Math.max(retryAfter, Math.ceil((account.rateLimitedUntil - now) / 1000));
       } else {
@@ -7444,8 +7438,12 @@ export class AccountManager {
         account.providerRateLimitStreak = streak + 1;
       }
       account.providerRateLimitAt = now;
-      // The bench this refusal leaves the row on is the burst its limit was learned from.
-      if (taughtBurst) account.providerCapBurstUntil = now + benchSeconds * 1000;
+      if (learnCap) {
+        // The refused lease is still counted. Use the actual cooldown, not the shorter hint.
+        account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
+        account.providerCapAt = now;
+        account.providerCapBurstUntil = now + benchSeconds * 1000;
+      }
     }
     // z.ai's numeric error code (1302 concurrency, 1303 frequency, ...) so a refusal can be
     // classified later. Digits only; the message text is never logged.
@@ -8907,8 +8905,8 @@ export class AccountManager {
         // The cloud's pin limit for this row (linked pools skip it one short of this).
         // The depth a NEW pinned request is refused at. A learned provider cap lowers it,
         // so a pool linked to this one ranks the row "one short" while it is eased back in.
-        pinBusyAt: a.remote ? null : Math.min(this._pinBusyLimit(a), a.providerCap || Infinity),
-        providerCap: a.providerCap ?? null,
+        pinBusyAt: a.remote ? null : this.pinDepthLimit(a, now),
+        providerCap: this._effectiveProviderCap(a, now),
         // A cloud row's cache figures as the SERVING pool exported them (team-wide on
         // that account); null on an older cloud or a local row.
         accountCache: a.remote ? null : this._ownerCacheWindows(a, now),
