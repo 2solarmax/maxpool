@@ -11,17 +11,16 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 
+const oauth = (name) => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 });
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = s => { s.closeAllConnections?.(); return new Promise(r => s.close(r)); };
 
 const BODY = JSON.stringify({ model: 'test', messages: [{ role: 'user', content: 'x'.repeat(600) }] });
 
-// A provider's short refusal (the z.ai shape: a numeric code, no quota wall). The
-// Anthropic-shaped fixture this replaced declared the account weekly-capped for days, so
-// the pool rightly refused instead of holding.
+// An account's short refusal (the pool's own 429 shape: no quota wall, a retry hint).
 const rateLimited = res => {
-  res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '5' });
-  res.end(JSON.stringify({ error: { type: 'rate_limit_error', code: '1302', message: 'Concurrency limit reached' } }));
+  res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+  res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'rejected' } }));
 };
 
 // `answer(res, am)` refuses the first send and frees the account shortly after.
@@ -36,10 +35,7 @@ async function run(answer) {
     res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }));
   });
   const upstreamPort = await listen(upstream);
-  // A provider row: the refusal below is a provider refusal, and a provider row is what
-  // the queue's large-body path serves.
-  am = new AccountManager([{ name: 'g1', type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://glm' }], 0.9,
-    { routingMode: 'balance', crossProviderFallbackPolicy: 'when-exhausted' });
+  am = new AccountManager([oauth('a1')], 0.9);
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'tc-test' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
