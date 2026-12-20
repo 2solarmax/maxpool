@@ -629,6 +629,7 @@ do {
     // A discarded poll never restarts a timed-out trial's clock, except the poll that first finds the target.
     check(trialClockMayRestart(fromTimeout: false), "a discarded poll restarts the trial of a join that went through")
     check(!trialClockMayRestart(fromTimeout: true), "a timed-out join's trial clock is not pushed forward")
+    check(trialClockMayRestart(fromTimeout: true, reached: true), "a timed-out join that reached the target restarts its clock like any join")
 
     // Right before each join route: the user's live choice decides.
     check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: nil) == .go, "nothing changed: the join goes ahead")

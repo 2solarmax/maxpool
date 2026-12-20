@@ -633,7 +633,8 @@ func trialReached(link: TrialLink) -> Bool { link == .target }
 /// pushing its clock forward would defer its verdict for as long as those polls last.
 /// (The first poll that finds the Mac on the target starts a timed-out join's internet
 /// trial; the controller does that when it sees the target.)
-func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }
+/// A timed-out join that has reached the target is judged as a join, so its clock restarts too.
+func trialClockMayRestart(fromTimeout: Bool, reached: Bool = false) -> Bool { !fromTimeout || reached }
 
 /// How long a timed-out join may stay pending in all, counting polls that could not judge
 /// it (route changed during the probe, VPN holding): twice its trial.
@@ -648,9 +649,9 @@ func timeoutTrialMayStayPending(elapsed: TimeInterval, trialSeconds: TimeInterva
 }
 
 /// Whether a poll that could not judge a timed-out trial retires it. Only one that never
-/// reached the target: once the Mac has been on it, the trial's clock no longer moves
-/// (trialClockMayRestart), so the first poll that can judge gives its verdict, and a
-/// target with no internet is benched rather than dropped.
+/// reached the target: once the Mac has been on it, the trial is judged as a join (its clock
+/// restarts on polls that cannot judge, as an ordinary join's does), and a target with no
+/// internet is benched rather than dropped.
 func timedOutTrialRetires(reached: Bool, sinceBegan: TimeInterval, trialSeconds: TimeInterval) -> Bool {
     !reached && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds)
 }

@@ -315,20 +315,26 @@ func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String,
 /// of a saved secured network is never returned.
 func rescanWiFi(named ssid: String) -> CWNetwork? {
     guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) else { return nil }
-    var hits = ((try? iface.scanForNetworks(withName: ssid)) ?? []).filter { $0.ssid == ssid }
-    // A directed lookup can miss a network the full scan hears (seen on this Mac): fall back to
-    // a full scan, so the direct route still runs for a network the search found that way.
-    if hits.isEmpty { hits = ((try? iface.scanForNetworks(withName: nil)) ?? []).filter { $0.ssid == ssid } }
-    guard !hits.isEmpty else { return nil }
     guard let saved = savedSecurity(of: ssid, profiles: savedProfiles()) else {
         log("Known Wi-Fi \(ssid): its saved security could not be read; not joining an access point directly")
         return nil
     }
     let offers: (CWNetwork) -> OfferedWiFiAuth = { network in offeredWiFiAuth { network.supportsSecurity(rawSecurity($0)) } }
-    let matching = hits.filter { accessPointMatchesSaved(saved, offers: offers($0)) }
+    // A directed lookup can miss a usable access point the full scan hears (seen on this Mac):
+    // when it finds none that offers the saved security, look in a full scan too.
+    var scan = "directed"
+    var hits = ((try? iface.scanForNetworks(withName: ssid)) ?? []).filter { $0.ssid == ssid }
+    var matching = hits.filter { accessPointMatchesSaved(saved, offers: offers($0)) }
+    if matching.isEmpty {
+        let full = ((try? iface.scanForNetworks(withName: nil)) ?? []).filter { $0.ssid == ssid }
+        let fullMatching = full.filter { accessPointMatchesSaved(saved, offers: offers($0)) }
+        if !fullMatching.isEmpty || hits.isEmpty { scan = "full"; hits = full; matching = fullMatching }
+    }
+    guard !hits.isEmpty else { return nil }
     if matching.count < hits.count {
         log("Known Wi-Fi \(ssid): \(hits.count - matching.count) of \(hits.count) access point(s) with its name do not offer its saved security; not joining \(matching.isEmpty ? "any directly" : "those")")
     }
+    if !matching.isEmpty { log("Known Wi-Fi \(ssid): access point found by the \(scan) scan; trying the direct route") }
     return matching.max { $0.rssiValue < $1.rssiValue }
 }
 
@@ -1482,7 +1488,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         guard let path = after, before == path else {
             log("Wi-Fi or VPN route changed or unreadable during probe; discarding result")
             retireOvertimedTrial()
-            if let trial = trialWiFi, trialClockMayRestart(fromTimeout: trial.fromTimeout) { trialWiFi?.at = Date() }
+            if let trial = trialWiFi, trialClockMayRestart(fromTimeout: trial.fromTimeout, reached: trial.reached) { trialWiFi?.at = Date() }
             renderMenu()
             return
         }
@@ -1490,7 +1496,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         onHotspotNow = onHotspot
         // A timed-out join is judged by the trial below (it may still complete, and a
         // refusal re-dials nothing), so only a join that went through ends here.
-        if path.protectedByTunnel && online && onHotspot, let trial = trialWiFi, !trial.fromTimeout,
+        if path.protectedByTunnel && online && onHotspot, let trial = trialWiFi, !trial.fromTimeout || trial.reached,
            trialOwnPhone(path, target: trial.ssid, hotspot: hotspot) {
             // Do not redial through a live VPN or let a bounced trial block later scans.
             bench(trial.ssid, now: Date(), why: "led to a phone hotspot")
@@ -1501,7 +1507,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             vpnOutageLogged = true
             returningToPhone = nil
             retireOvertimedTrial()
-            if let trial = trialWiFi, trialClockMayRestart(fromTimeout: trial.fromTimeout) { trialWiFi?.at = Date() }
+            if let trial = trialWiFi, trialClockMayRestart(fromTimeout: trial.fromTimeout, reached: trial.reached) { trialWiFi?.at = Date() }
             renderMenu()
             return
         }
