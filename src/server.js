@@ -1956,7 +1956,7 @@ async function forwardRequest(
             // chunk stops it. Only the grace TIMER is cleared after the sleep; a committed
             // heartbeat keeps running. No lease and no queue ticket is held while waiting.
             const grace = armStreamForwardGrace(res, requestInfo, queueConfig, accountManager);
-            requestInfo._service?.wait();
+            requestInfo._service?.wait({ sticky: true });
             const stayed = await sleepUnlessClientGone(waitMs, req, res);
             requestInfo._service?.resume();
             if (grace) clearTimeout(grace);
@@ -5534,7 +5534,7 @@ async function queueAndRetryInner(
   console.log(`[Maxpool] ${reason}; queueing request for up to ${Math.ceil(remaining / 1000)}s (cause: ${cause}, retry: ${retryPlan.cause}${requestInfo.queueHoldChain ? ', hold-chain: reset beyond window' : ''})`);
   ensureQueueHeartbeat(res, requestInfo, queueConfig, accountManager);
 
-  requestInfo._service?.wait();
+  requestInfo._service?.wait({ network: cause === 'network' });
   let available;
   try {
     available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now(), holdExcluded);

@@ -335,11 +335,15 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-20 · #16 — Separate own-account waits from capacity waits
+
+Headroom still reports every router wait, but a request waiting only for its own account is not evidence of a shortage. Use queue waits for the waited share, slowest 5%, live hold age and minimum lasting waits for the refusal share. A request held for both reasons counts once as a queue wait. Any refusal still makes headroom at least tight. Network recovery holds are described as queue waits, not waits for free accounts. Only workers that advertise reason accounting show the own-account explanation. Routing is unchanged.
+
 ### 2026-12-20 · #15 — Adaptive admission for Claude, Codex, GLM and Kimi
 
 Measure simultaneous requests on the serving worker. One burst of account-level throttling lowers the working limit once. Quota resets, provider cooldowns and hard ceilings still apply. For Claude, wait 30 seconds before learning from a short 429 with both quota windows healthy. Require another Claude account to complete an answer and discard the observation on conflicting evidence. The request itself does not wait for classification. A 529 never teaches an individual limit.
 
-Recover on completed answers under load after 15 clean minutes. During recovery, try one additional real request per family at a time after 30–40 minutes, never synthetic traffic. A refused trial retains the learned limit until a successful trial, spacing retries at 1, 2 and then 4 hours. Otherwise the ordinary gate expires after one hour. `routing.limits.mode: "off"` retains the previous routing behavior.
+Keep serving at the reduced limit until a real request completes at the next depth. If no eligible route has room, the serving worker can admit one extra request per family, including a linked pin to its nominated account during recovery. Trials are due after 30–40 minutes, or after 15 clean minutes when completed answers have used the working depth. A refused extra request keeps the working limit and spaces retries at 1, 2, then 4 hours; this survives restart. The ordinary one-hour gate does not override recovery. `routing.limits.mode: "off"` retains the previous routing behavior.
 
 ### 2026-12-17 · #14 — Make Wi-Fi name access explicit
 
