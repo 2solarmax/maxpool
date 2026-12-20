@@ -1259,7 +1259,8 @@ test('a row with withheld weeks says why, beside a measured week or an unmeasura
 // A renewal-quote mark is not a fact of the term, so it must survive the plan merge.
 test('merged plan rows keep their renewal-quote mark', t => {
   const account = { type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org' };
-  const file = (subs, pool) => ({ ...registry(t, subs, pool).ui.subscriptionRegistries[0] });
+  // A private registry file that a local account reads (no pool).
+  const file = subs => ({ file: registry(t, subs).ui.subscriptionRegistries[0].file });
   const files = (...entries) => ({ ui: { subscriptionRegistries: entries } });
   // Two currency-less quote rows in two files beside a local plan at the same price.
   const am = new AccountManager([{ ...account, plan: { priceUsd: 150, billingMonths: 1 } }], 0.9);
