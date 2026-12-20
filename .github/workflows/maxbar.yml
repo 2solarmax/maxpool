@@ -226,6 +226,14 @@ jobs:
             'let kByNameAnswer = "\u{0} | by name: "' \
             'let kByNameAnswer = " | by name: "' \
             'a not-found answer whose network name looks like the route separator is still a refusal'
+          run_mutant phone-name-dropped "$H" \
+            'func trialPhoneName(_ path: WiFiPath) -> String? { path.isPhone ? path.phoneName : nil }' \
+            'func trialPhoneName(_ path: WiFiPath) -> String? { nil }' \
+            'another phone'"'"'s own name reaches the classifier'
+          run_mutant refusal-arms-return "$H" \
+            'fromPhone && linkAfter?.associated == false' \
+            'fromPhone' \
+            'a refusal that left the phone link in place owes no way back'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \

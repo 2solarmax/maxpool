@@ -651,6 +651,23 @@ do {
           "another phone picked by hand is another link, never a reason to dial the configured phone")
     check(!trialPhoneLink(onPhone: false, currentName: phone, target: home, hotspot: phone), "off the phone subnet is not a phone link")
 
+    // The controller's phone name reaches the classifier: the path's own name is nil on a phone link.
+    var otherPhone = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    otherPhone.phoneName = car
+    check(trialPhoneName(otherPhone) == car && !trialPhoneLink(onPhone: otherPhone.isPhone, currentName: trialPhoneName(otherPhone), target: home, hotspot: phone),
+          "another phone's own name reaches the classifier, so it is another link")
+    var plainWiFi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
+    plainWiFi.phoneName = car
+    check(trialPhoneName(plainWiFi) == nil, "a name is a phone name only on a phone link")
+
+    // A failed join owes the way back to the phone only when the link is gone after it.
+    check(failedJoinArmsReturn(fromPhone: true, linkAfter: WiFiPath(associated: false, router: nil, route: nil)),
+          "a failed join that dropped the link owes the way back")
+    check(!failedJoinArmsReturn(fromPhone: true, linkAfter: WiFiPath(associated: true, router: "172.20.10.1", route: "en0")),
+          "a refusal that left the phone link in place owes no way back")
+    check(!failedJoinArmsReturn(fromPhone: true, linkAfter: nil) && !failedJoinArmsReturn(fromPhone: false, linkAfter: WiFiPath(associated: false, router: nil, route: nil)),
+          "an unreadable link, or a join not from the phone, owes no way back")
+
     // The outage bench is skipped only for a confirmed look-alike.
     check(outageBenchApplies(saved: .secured, linkSecurity: .wpa2Personal), "the saved network itself is benched at an outage")
     check(!outageBenchApplies(saved: .secured, linkSecurity: .open), "a confirmed open look-alike does not bench the saved network")

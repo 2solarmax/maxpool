@@ -14,6 +14,7 @@ struct WiFiPath: Equatable, Sendable {
     var nextHop: String? = nil
     var channel: Int? = nil
     var vpnServiceActive = false
+    var phoneName: String? = nil   // a phone link's own name (networkName stays nil there, so no phone is benched)
 
     // An enabled split-tunnel service need not own the route to a given IP.
     static func activeVPN(in listing: String, status: Int32 = 0) -> Bool? {
@@ -632,6 +633,24 @@ func returnToPhoneMayDial(associated: Bool, onLeftFor: Bool) -> Bool {
 /// another link, never a reason to dial the configured phone.
 func trialPhoneLink(onPhone: Bool, currentName: String?, target: String, hotspot: String) -> Bool {
     onPhone && (currentName == nil || currentName == target || currentName == hotspot)
+}
+
+/// The name trialPhoneLink judges a phone link by: the phone's own name, read separately
+/// because the path's networkName is nil on every phone link.
+func trialPhoneName(_ path: WiFiPath) -> String? { path.isPhone ? path.phoneName : nil }
+
+/// The way back to the phone Maxbar owes after leaving it. `leftFor` is set only when
+/// Maxbar's own join reached that saved network and it had no internet: the Mac may then
+/// dial from that very network (proven). Otherwise only from no link.
+struct ReturnToPhone: Equatable, Sendable {
+    let leftFor: String?
+}
+
+/// Whether a failed join from the phone owes the way back: only when the link is gone
+/// after it. A refusal that left the phone link in place owes nothing, and a link someone
+/// picked meanwhile is theirs.
+func failedJoinArmsReturn(fromPhone: Bool, linkAfter: WiFiPath?) -> Bool {
+    fromPhone && linkAfter?.associated == false
 }
 
 /// Whether the outage bench applies to the network the Mac is on. It is skipped only for a
