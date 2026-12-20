@@ -779,17 +779,18 @@ async function serverWorkerCommand() {
   if (savedState?.quota) accountManager.restoreQuotaState(savedState.quota);
   accountManager.restoreSessionProviders(savedState?.sessionProviders);
   accountManager.restoreNativeCodexConversationOwners(savedState?.nativeCodexConversationOwners);
+  // Measured maxpool downtime = state-file last write → boot. A seamless reload
+  // worker's state was handed over live (no gap) → null skips the partial check.
+  // Measured now; the ledger itself is restored after every provider has loaded.
+  const capacityBootAt = Date.now();
+  let capacityDowntimeMs = null;
   if (savedState?.capacity) {
-    // Measured maxpool downtime = state-file last write → boot. A seamless reload
-    // worker's state was handed over live (no gap) → null skips the partial check.
-    let downtimeMs = null;
     try {
       if (!isReloadWorker) {
         const st = await stat(getStatePath());
-        downtimeMs = Date.now() - st.mtimeMs;
+        capacityDowntimeMs = capacityBootAt - st.mtimeMs;
       }
-    } catch { downtimeMs = null; }
-    accountManager.restoreCapacityState(savedState.capacity, Date.now(), downtimeMs);
+    } catch { capacityDowntimeMs = null; }
   }
   // Runtime fallback providers (glm-fallback/kimi-fallback) are created lazily from
   // `cc all` request headers, not config — so without restoring them here a restart
@@ -835,6 +836,12 @@ async function serverWorkerCommand() {
     }
   }
 
+  // History saved before identity stamps is bound once to the account holding each
+  // name, so every source of accounts (config OAuth, runtime and config providers)
+  // must be loaded first. Nothing above reads or writes the ledger.
+  if (savedState?.capacity) {
+    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs);
+  }
   accountManager.restoreEfficiencyHours(savedState?.efficiencyHours);
   accountManager.restoreAccountCacheHours(savedState?.efficiencyHours);
 

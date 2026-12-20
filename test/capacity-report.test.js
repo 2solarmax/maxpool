@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
@@ -311,4 +311,86 @@ test('5h-only row scales live, last, recent and all independently, leaving the s
   assert.match(row, /168M\s+@50%\/5h\s+134M\s+101M\s+84M\s+4×5h.*5h only/);
   const narrow = page(am, {}, 80).find(l => l.includes('short '));
   assert.ok(narrow.length <= 80 && narrow.includes('5h only'), narrow);
+});
+
+test('a cold boot binds history only after every account source has loaded', () => {
+  // The worker restores the ledger after config, runtime and config-provider accounts.
+  const boot = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
+  const restore = boot.indexOf('accountManager.restoreCapacityState(savedState.capacity');
+  assert.ok(restore > 0, 'the cold-boot restore exists');
+  for (const source of ['accountManager.restoreRuntimeProviders(savedState.runtimeProviders)', 'accountManager.loadConfigProviders(entries)']) {
+    assert.ok(boot.indexOf(source) > 0 && boot.indexOf(source) < restore, `${source} runs before the ledger is restored`);
+  }
+  // Why the order matters: an unstamped provider week saved before the upgrade.
+  const saved = new CapacityLedger();
+  saved.accrue('glm', { input: 4e9 }, now - week, ['wk']);
+  saved.closeCycle('glm', 'wk', now, { finalUtilization: 1 });
+  const payload = saved.serialize();
+  const provider = [{ name: 'glm', provider: 'zai', token: 'fixture-key', profiles: ['all'] }];
+  const ordered = new AccountManager([], 0.9);
+  ordered.loadConfigProviders(provider);
+  ordered.restoreCapacityState(payload);
+  assert.match(page(ordered).find(l => l.includes('glm ')), /4\.0B\s+4\.0B\s+4\.0B\s+1/);
+  const early = new AccountManager([], 0.9);
+  early.restoreCapacityState(payload);
+  early.loadConfigProviders(provider);
+  assert.match(page(early).find(l => l.includes('glm ')), /unproven/, 'restoring first leaves the week unattributed');
+});
+
+test('a linked window ends at its quota reset even when it started late', () => {
+  const open = { startedAt: now - 2 * 3600e3, tokensSoFar: 2e8, peakUtilization: 0.5,
+    samples: [{ t: now - 3600e3, tokens: 1e8, util: 0.4 }, { t: now - 60e3, tokens: 2e8, util: 0.5 }] };
+  const live = mirror([], open);
+  assert.match(codex(page(live)), /1\.0B\s+@50%/, 'precondition: the window counts before its reset');
+  live.accounts[0].quota.unified7dReset = now - 60e3;
+  const row = codex(page(live));
+  assert.doesNotMatch(row, /1\.0B|@50%|live/, row);
+  assert.doesNotMatch(codex(page(live, {}, 180, 'ses')), /1\.0B/);
+});
+
+test('a small refill survives sample thinning in the report and the link export', () => {
+  const am = new AccountManager([{ name: 'thin', type: 'oauth', accountUuid: 'thin' }], 0.9);
+  am.accrueCapacity(0, { input: 1 }, now - week);
+  const o = am.capacity.openCycle('thin', 'wk');
+  o.windowStartedAt = o.startedAt;
+  // 0..31%, a refill to 26%, then 32..63%. Before the refill 100M tokens per point;
+  // after it 37 points hold 3.7B more tokens: one tank is 10.0B. Pairing 0% with 63%
+  // across the refill would read 11B.
+  const readings = [...Array.from({ length: 32 }, (_, u) => [u, u * 1e8]), [26, 3.2e9],
+    ...Array.from({ length: 32 }, (_, i) => [32 + i, 3.2e9 + (6 + i) * 1e8])];
+  readings.forEach(([u, tokens], i) => {
+    am.capacity.openCycle('thin', 'wk').tokensSoFar = tokens;
+    am.capacity.noteUtilizationObserved(now - week + (i + 1) * 60e3, [{ name: 'thin', window: 'wk', utilization: u / 100 }]);
+  });
+  am.capacity.closeCycle('thin', 'wk', now, { finalUtilization: 0.63 });
+  const closed = am.capacity.closedCycles('thin', 'wk').at(-1);
+  assert.equal(closed.spansRefill, undefined, 'precondition: below the 10-point placement refill');
+  assert.ok(!closed.samples.some(s => s.util === 0.26), 'precondition: thinning dropped the refill reading');
+  assert.match(page(am).find(l => l.includes('thin ')), /10\.0B\s+10\.0B\s+10\.0B\s+1/);
+  const [exported] = am.capacity.exportCycles('thin', 'wk', 1, () => true);
+  assert.equal(exported.refillReading.util, 0.26);
+  assert.equal(exported.samples.length, 16, 'placement samples keep the usual thinning');
+  assert.match(codex(page(mirror([{ ...exported, owned: true }]))), /10\.0B\s+10\.0B\s+10\.0B\s+1/);
+});
+
+test('the page keeps its price at 80 columns and explains every marker in full', () => {
+  const am = mirror([{ ...cycle }], null, [{ type: 'provider', name: 'short', provider: 'zai', authToken: 'fixture', profiles: ['all'] }]);
+  am.accounts[0].quota.weeklyAbsent = true;
+  for (let i = 1; i <= 2; i++) {
+    am.capacity.accrue('short', { input: 1e8 }, now - (3 - i) * 5 * 3600e3, ['ses']);
+    am.capacity.closeCycle('short', 'ses', now - (2 - i) * 5 * 3600e3, { finalUtilization: 1 });
+  }
+  const anon = new AccountManager([{ name: 'anon', type: 'oauth' }], 0.9);
+  for (const [view, lines] of [['wk', page(am, {}, 80)], ['ses', page(am, {}, 80, 'ses')], ['wk', page(anon, {}, 80)]]) {
+    const header = lines.find(l => l.includes('Account') && l.includes('Current'));
+    assert.match(header, /\$\/1M/, `${view}: the price column stays at 80 columns`);
+    for (const line of lines) assert.ok(line.length <= 80, `${view}: ${line.length} cells: ${line}`);
+  }
+  const legend = page(am, {}, 80, 'ses').join('\n');
+  assert.match(legend, /Account \? = identity unknown\. Plan \? = no terms/);
+  assert.match(legend, /1st wk MM-DD = first week ends then/);
+  assert.match(legend, /5h only: weekly = 5h × 33\.6 in weekly columns and cost/, 'the 5h view explains the projected cost too');
+  assert.match(legend, /\$\/1M = monthly plan price/, 'the legend names the header the table shows');
+  // Two 100M sessions: the weekly projection is the median × 33.6.
+  assert.match(page(am, {}, 120).find(l => l.includes('short ')), /3\.4B proj/);
 });

@@ -16,10 +16,17 @@
 
 ---
 
-## 2026-12-20 — capacity history labels
+## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
 Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.
+A worker restores its capacity ledger after every account source has loaded,
+so weeks saved before identity stamps stay with the provider that measured them.
+A linked window ends at its quota reset even when it started late. The first
+reading after a small refill is kept on the cycle, because sample thinning can
+drop it and pair two tanks. At 80 columns the price column outlives the summary
+columns, every legend line fits, and the legend names each marker, the first-week
+date and the 5h projection in both views.
 
 ## 2026-12-18 — unreadable images in a replayed transcript
 

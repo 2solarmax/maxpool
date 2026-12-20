@@ -955,12 +955,6 @@ function protectedNoteWidth(am, accounts) {
   return w;
 }
 
-/** The session (5h) window is what keeps traffic off this account: a pure mirror of
- *  the router's _isSessionQuotaUnavailable, without its expiry-clearing write.
- *  Which readings expire on their reset is the ROUTER's rule, copied here: it clears
- *  the Claude 5h reading and the API-key limits when their reset passes, but NEVER
- *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
- *  provider past its reset stamp is still refused and must not read "active". */
 /** Capacity cost in the plan currency, not a usage charge or currency conversion. */
 function pricePerMTokens({ monthly, mark, renewal, est }, { weeklyTokens, livePrice }) {
   if (!Number.isFinite(monthly) || monthly < 0) return '--';
@@ -990,6 +984,12 @@ function pausePoint(am, a, now = Date.now()) {
   return Number.isFinite(cloud) && cloud < bench ? cloud : bench;
 }
 
+/** The session (5h) window is what keeps traffic off this account: a pure mirror of
+ *  the router's _isSessionQuotaUnavailable, without its expiry-clearing write.
+ *  Which readings expire on their reset is the ROUTER's rule, copied here: it clears
+ *  the Claude 5h reading and the API-key limits when their reset passes, but NEVER
+ *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
+ *  provider past its reset stamp is still refused and must not read "active". */
 function sessionFull(am, a) {
   const q = a?.quota || {};
   const now = Date.now();
@@ -1182,13 +1182,17 @@ function timestamp() {
 // ── TUI class ────────────────────────────────────────────────
 
 // Keep the exception on its row even at 80 columns. Drop whole columns, not digits.
-function capacityTable(rows, W) {
+export function capacityCostLabel(bills) {
+  return bills.some(b => b.foreign) ? 'Cost/1M' : '$/1M';
+}
+
+function capacityTable(rows, W, cost) {
   const projected = rows.some(r => r.note);
-  const cost = rows.some(r => r.foreign) ? 'Cost/1M' : '$/1M';
   let cols = ['Account', 'Provider', 'Where', 'Plan', 'Current', 'Prev', 'Med-3', 'Med-all', 'N', cost];
   const widths = new Map(cols.map(c => [c, Math.max(cellWidth(c), ...rows.map(r => vw(r[c])))]));
   const width = () => cols.reduce((n, c) => n + widths.get(c) + 2, 0);
-  for (const drop of ['Where', 'Plan', cost, 'Med-3', 'N', 'Med-all', 'Provider', 'Prev']) {
+  // The price per million is what this page is for, so it outlives the summary columns.
+  for (const drop of ['Where', 'Plan', 'Med-3', 'N', 'Med-all', cost, 'Provider', 'Prev']) {
     if (width() + (projected ? 9 : 0) <= W) break;
     cols = cols.filter(c => c !== drop);
   }
@@ -4920,16 +4924,19 @@ export class TUI {
     const out = ['', ` ${bold(title)}  ${dim('Estimated processed tokens per full window')}`, ''];
     if (!this.am.capacity) return [...out, yellow('  Capacity ledger unavailable on this worker.')];
     const accounts = this.am.capacityRows(this._displayOrder(), { hideDisabled: this.hideDisabled });
-    const rows = accounts.map(row => {
-      const report = capacityReport(this.am, row, win);
+    const bills = accounts.map(row => capacityBilling(this.config, this.am, row));
+    const reports = accounts.map(row => capacityReport(this.am, row, win));
+    const costLabel = capacityCostLabel(bills);
+    const rows = accounts.map((row, i) => {
+      const report = reports[i];
       const { current, used, stats, scale, only5h } = report;
-      const billing = capacityBilling(this.config, this.am, row);
+      const billing = bills[i];
       const tokens = n => n == null ? '--' : formatTokens(n * scale);
       const pct = used != null && used <= 1 ? dim(` @${Math.round(used * 100)}%${only5h && win === 'wk' ? '/5h' : ''}`) : '';
       const cost = gray(pricePerMTokens(billing, report));
       const note = only5h && win === 'wk';
       const forecast = note && current == null && stats;
-      const value = forecast ? tokens(stats.recent) + ' est' : tokens(current);
+      const value = forecast ? tokens(stats.recent) + ' proj' : tokens(current);
       return {
         Account: sliceCells(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
         Provider: gray(providerLabel(this.am.accounts[row.index])), Where: gray(row.where || '--'),
@@ -4937,24 +4944,29 @@ export class TUI {
         Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),
         'Med-3': tokens(stats?.recent), 'Med-all': tokens(stats?.avg),
         N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') + (note ? '×5h' : '') : '--',
-        '$/1M': cost, 'Cost/1M': cost, foreign: billing.mark && billing.mark !== '$', note,
+        '$/1M': cost, 'Cost/1M': cost, note,
       };
     });
-    out.push(...capacityTable(rows, W), '');
+    out.push(...capacityTable(rows, W, costLabel), '');
     const legend = [
       'Capacity = tokens a FULL window holds at the observed mix of requests',
       'Current @% = quota used now. Prev = last measured window. Dates are UTC',
       'Tokens ÷ quota used, or changes between readings after a reset or late start',
       'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
       'N counts measured windows, not polls. * combines laptop and cloud usage',
-      'Old count = pre-2026-11-06 data. No sample = too little. Unproven = owner unknown',
+      'Old count = before 2026-11-06. No sample = too little to measure',
+      'Unproven = owner unknown. Account ? = identity unknown. Plan ? = no terms',
+      '1st wk MM-DD = first week ends then. No week yet / first 5h = none finished',
       'Tokens = processed tokens (provider-native), including cache reads and writes',
       'Different tokenizers and workloads make provider comparisons approximate',
-      'Cost/1M = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)',
-      'Live = first estimate. Renews = next renewal price, not this period. Est = default price',
-      'Plan = renewal or recorded price. ? = missing terms. No data = no weekly basis',
+      `${costLabel} = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)`,
+      'Live = first estimate. Renews = next renewal price. Est = default price',
+      'Plan = renewal or recorded price. No data = no weekly basis',
     ];
-    if (rows.some(r => r.note)) legend.push('5h only: weekly = 5h × 33.6. N and % are 5h. Est uses Med-3. Peaks vary');
+    if (reports.some(r => r.only5h)) {
+      legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. Proj = Med-3 × 33.6');
+      legend.push('Peaks vary: the projection assumes every 5-hour window is used in full');
+    }
     for (const text of legend) out.push(' ' + dim(text));
     return out;
   }

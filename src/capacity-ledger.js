@@ -117,8 +117,8 @@ export function median(arr) {
 }
 
 /** The readings after the last refill. A fall of two points or more is a refill;
- *  one point is percentage rounding between neighbouring readings. Exports apply this
- *  before thinning, so a compressed list never hides a refill from a linked report. */
+ *  one point is percentage rounding between neighbouring readings. Thinning can drop the
+ *  drop itself, so the writer also keeps the first reading after it (`refillReading`). */
 export function afterRefill(samples) {
   const all = Array.isArray(samples) ? samples : [];
   const drop = all.findLastIndex((s, i) => i > 0 && s?.util <= all[i - 1]?.util - 0.02 + 1e-9);
@@ -130,10 +130,15 @@ function exportSamples(samples) {
   return thin(samples, EXPORT_SAMPLES).map(({ t, tokens, util }) => ({ t, tokens, util }));
 }
 
-// Reports only: the first reading after a refill, which thinning may drop.
-function refillFields(tail) {
-  if (!tail.refill) return {};
-  const { t, tokens, util } = tail.samples[0];
+// Reports only: the first reading after the latest refill. Thinning may drop it from
+// the samples, so the writer also keeps it on the cycle (`refillReading`).
+function refillFields(cycle) {
+  const tail = afterRefill(cycle?.samples);
+  const seen = tail.refill ? tail.samples[0] : null;
+  const kept = cycle?.refillReading;
+  const r = Number.isFinite(kept?.t) && !(seen?.t > kept.t) ? kept : seen;
+  if (!r) return {};
+  const { t, tokens, util } = r;
   return { refillAt: t, refillReading: { t, tokens, util } };
 }
 
@@ -655,6 +660,7 @@ export class CapacityLedger {
       // percentage counts everything). Dropping it here made every tank read "bounded".
       ...(open.windowStartedAt != null ? { windowStartedAt: open.windowStartedAt } : {}),
       ...(open.peakReset ? { spansRefill: true } : {}),
+      ...(open.refillReading ? { refillReading: { ...open.refillReading } } : {}),
       ...(open.owner !== undefined ? { owner: open.owner, otherOwners: open.otherOwners || [] } : {}),
       ...(open.samples?.length ? { samples: thin(open.samples) } : {}),
       axis: open.axis || 'io',
@@ -757,6 +763,7 @@ export class CapacityLedger {
         open.peakUtilization = m.utilization;
         open.peakReset = true;
         open.samples = [];     // pre-refill readings describe a different tank
+        delete open.refillReading;
       } else if (!Number.isFinite(open.peakUtilization) || m.utilization > open.peakUtilization) {
         open.peakUtilization = m.utilization;
       }
@@ -765,6 +772,11 @@ export class CapacityLedger {
       // the closest bracket of when that level was crossed; repeats add nothing.
       open.samples = open.samples || [];
       const lastS = open.samples[open.samples.length - 1];
+      // Reports only: a smaller refill (two points or more) stays in the samples, where
+      // thinning can drop it. Keep its first reading so a report never pairs two tanks.
+      if (lastS && lastS.util - m.utilization >= 0.02 - 1e-9) {
+        open.refillReading = { t: at, tokens: open.tokensSoFar, util: m.utilization };
+      }
       if (!lastS || lastS.util !== m.utilization) {
         open.samples.push({
           t: at, tokens: open.tokensSoFar, util: m.utilization,
@@ -864,14 +876,13 @@ export class CapacityLedger {
     const closed = (this._accounts.get(name)?.[window]?.closed || []).slice(-limit);
     return closed.map(c => {
       const e = cycleEstimate(c);
-      const tail = afterRefill(c.samples);
       const o = {
         startedAt: c.startedAt, endedAt: c.endedAt, resetAt: c.resetAt ?? null,
         axis: c.axis ?? 'io',
         tokens: c.tokens, complete: c.complete, disabledDuring: Boolean(c.disabledDuring),
         ...(c.partialReason ? { partialReason: c.partialReason } : {}),
         ...(c.spansRefill ? { spansRefill: true } : {}),
-        ...refillFields(tail),
+        ...refillFields(c),
         ...(Number.isFinite(c.finalUtilization) ? { finalUtilization: c.finalUtilization } : {}),
         ...(c.windowStartedAt != null ? { windowStartedAt: c.windowStartedAt } : {}),
         ...(e && e.method === 'slopes' ? { est: Math.round(e.tokens) } : {}),
@@ -895,11 +906,10 @@ export class CapacityLedger {
     // demanding three drops a 2-segment open week (the exporter's own live estimate
     // would be withheld for no reason — the consumer falls back to absolute anyway).
     const est = segmentSlopes(o.samples || []);
-    const tail = afterRefill(o.samples);
     return {
       startedAt: o.startedAt,
       disabledDuring: Boolean(o.disabledDuring), peakReset: Boolean(o.peakReset),
-      ...refillFields(tail),
+      ...refillFields(o),
       ...(owned ? { owned: Boolean(owned(o)) } : {}),
       ...(o.windowStartedAt != null ? { windowStartedAt: o.windowStartedAt } : {}),
       tokensSoFar: o.tokensSoFar,

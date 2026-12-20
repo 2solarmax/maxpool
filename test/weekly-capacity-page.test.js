@@ -143,7 +143,7 @@ test('D11/D12: with no live estimate project the median and identify the 5h basi
   const txt = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = txt.split('\n').find(l => l.includes('glm max'));
   assert.ok(row, 'row present');
-  assert.match(row, /18\.7B est\s+22\.4B\s+18\.7B\s+18\.7B\s+2×5h\s+--\s+5h only/);
+  assert.match(row, /18\.7B proj\s+22\.4B\s+18\.7B\s+18\.7B\s+2×5h\s+--\s+5h only/);
 });
 
 // ── D13: the Plan column shows the live z.ai price when no plan object exists ──
