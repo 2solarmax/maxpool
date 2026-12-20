@@ -7417,6 +7417,7 @@ export class AccountManager {
       // concurrency limit for now. Without it every waiter lands on the row the instant its
       // bench expires, all but one are refused, and the row is benched again.
       // z.ai only: the refusals this measures were z.ai's, and Kimi's limits were never seen to need it.
+      let taughtBurst = false;
       if (zai && sessionDeadline == null && benchSeconds < 30 * 60) {
         // inFlight still counts the refused request itself (its lease is released after
         // this call), so the row carried one fewer when the provider said no.
@@ -7424,13 +7425,14 @@ export class AccountManager {
         // limit the burst's first refusal taught. Each refused request leaves before the next
         // refusal is read, so following the in-flight count stepped one burst of six refusals
         // 5 -> 4 -> 3 -> 2 -> 1 and held the row at one request for an hour (2026-12-20).
-        // The bench a counted refusal put the row on ends no later than the one running now: a
-        // later refusal is a new burst (or a bench from another cause, which teaches nothing).
-        const sameBurst = account.providerCap && account.providerCapBurstUntil >= now && account.rateLimitedUntil > now;
-        if (!sameBurst) {
+        // A refusal is the same burst as the one that taught the limit while that bench still
+        // has time to run. A bench from another cause (a long 403, a quota wall) outlives it,
+        // so a refusal that lands on such a bench is a new burst and teaches what it saw.
+        const sameBurst = account.providerCap && account.providerCapBurstUntil > now && account.rateLimitedUntil > now;
+        taughtBurst = !sameBurst;
+        if (taughtBurst) {
           account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
           account.providerCapAt = now;
-          account.providerCapBurstUntil = account.rateLimitedUntil > now ? account.rateLimitedUntil : now + benchSeconds * 1000;
         }
       }
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
@@ -7442,6 +7444,8 @@ export class AccountManager {
         account.providerRateLimitStreak = streak + 1;
       }
       account.providerRateLimitAt = now;
+      // The bench this refusal leaves the row on is the burst its limit was learned from.
+      if (taughtBurst) account.providerCapBurstUntil = now + benchSeconds * 1000;
     }
     // z.ai's numeric error code (1302 concurrency, 1303 frequency, ...) so a refusal can be
     // classified later. Digits only; the message text is never logged.
