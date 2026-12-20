@@ -70,11 +70,10 @@ function refuse(am, index, leaseObj, options = {}) {
   am.releaseAccount(leaseObj, { status: 429, error: 'rate_limited' });
 }
 
-/** `n` successes on the only row that each USED its limit: limit - 2 requests are held in
- *  the background, so every one of the `n` starts limit - 1 deep. */
+/** `n` completed answers admitted at the working depth. */
 function usedRound(am, n) {
   const limit = am.accountLimit(am.accounts[0]);
-  const background = lease(am, Math.max(0, limit - 2));
+  const background = lease(am, limit - 1);
   for (let i = 0; i < n; i++) ok(am, lease(am, 1)[0]);
   for (const l of background) drop(am, l);
 }
@@ -86,7 +85,7 @@ function burstOfSix(am, options = { providerCode: '1302' }) {
 
 // ── decrease: once per burst ────────────────────────────────────────────────────────────
 // (U1, the six-refusal burst, is in adaptive-limit-regression.test.js.)
-test('the limit is a gate only after a refusal: before it and an hour after it, admission is as before', () => {
+test('the clock does not lift a reduced limit at the one-hour boundary', () => {
   const { am, clock } = manager([glm('glm-a')]);
   const a = am.accounts[0];
   assert.equal(concurrentNow(am, 12), 12, 'never refused: no gate at the start value (the old depth, only the hard cap of 50)');
@@ -96,25 +95,19 @@ test('the limit is a gate only after a refusal: before it and an hour after it, 
   readmit(a);
   assert.equal(st(am).gated, true, 'refused for being too busy: the limit is a gate');
   assert.equal(concurrentNow(am, 12), 3);
-  clock.now = t0 + HOUR - 1;
-  assert.equal(concurrentNow(am, 12), 3, 'for the whole hour after the refusal');
-  clock.now = t0 + HOUR;
-  assert.equal(st(am).gated, false, 'an hour with no refusal: the gate lifts');
-  assert.equal(concurrentNow(am, 12), 12, 'and admission is as before the refusal');
-  assert.equal(st(am).learned, 3, 'the learned number stays (nothing moves on time alone)');
-  assert.equal(st(am).value, 6, 'while the limit in force is back at the start value (pin depth, warm hold, room)');
-  assert.equal(am.pinDepthLimit(a), 6);
-  // A new refusal does not establish a higher limit just because the gate was open.
-  const ten = lease(am, 10);
-  refuse(am, 0, ten[0], { providerCode: '1302' });
-  for (const l of ten.slice(1)) drop(am, l);
-  assert.deepEqual([st(am).gated, st(am).value], [true, 4], 'refused at 10 in flight: floor(min(6, 9) x 0.7) = 4');
+  for (const at of [HOUR - 1, HOUR]) {
+    clock.now = t0 + at;
+    assert.equal(st(am).gated, true, 'the gate stays while recovering');
+    assert.equal(concurrentNow(am, 12), 4, 'three baseline leases plus one due trial');
+    assert.equal(st(am).value, 3, 'without a successful trial, the limit never moves');
+    assert.equal(am.pinDepthLimit(a), 3);
+  }
 });
 
 // z.ai 1313 (fair use) and 1302 (concurrency), each on its own: the same cut, the same
 // service at the lower limit, the same demand-driven recovery to the proven level.
 for (const code of ['1302', '1313']) {
-  test(`U5: z.ai ${code} lowers the limit by the one rule, the account keeps serving up to it, and demand brings it back after 15 clean minutes`, () => {
+  test(`U5: z.ai ${code} lowers the limit by the one rule, the account keeps serving up to it, and used demand makes the next trial due after 15 clean minutes`, () => {
     const { am, clock } = manager([glm('glm-a')]);
     const a = am.accounts[0];
     const t0 = clock.now;
@@ -130,13 +123,19 @@ for (const code of ['1302', '1313']) {
     assert.equal(a.restricted, undefined, `code ${code}: no special state`);
     clock.now = t0 + 15 * MIN - 1;
     usedRound(am, 2);
-    assert.equal(st(am).value, 2, `code ${code}: one ms before the clean boundary, used capacity does not grow it yet`);
+    assert.equal(st(am).value, 2, `code ${code}: one ms before the clean boundary, used capacity changes nothing`);
+    assert.equal(st(am).trialDueAt, t0 + 15 * MIN, `code ${code}: the used round brings the trial to the clean boundary`);
     clock.now = t0 + 15 * MIN;
     usedRound(am, 2);
-    assert.equal(st(am).value, 3, `code ${code}: after 15 clean minutes, one round of used successes adds one`);
+    assert.equal(st(am).value, 2, `code ${code}: a success at depth two proves nothing about depth three`);
+    // One extra real request, beyond the limit, is the trial.
+    const fill = lease(am, 2);
+    const trial = am.acquireAccount(ri());
+    assert.equal(trial?.trial?.base, 2, `code ${code}: the next request runs one beyond the limit`);
+    ok(am, trial);
+    for (const l of fill) drop(am, l);
+    assert.equal(st(am).value, 3, `code ${code}: the served trial adds one`);
     assert.equal(concurrentNow(am), 3);
-    for (const n of [3, 4, 5, 6]) usedRound(am, n);
-    assert.equal(st(am).value, 6, `code ${code}: never past the proven level without a trial`);
   });
 }
 
@@ -198,7 +197,13 @@ test('no growth while idle overnight: a learned limit stays where the refusal pu
   assert.equal(st(am).learned, 3, 'twelve idle hours later: still 3 (no time-only step)');
   assert.equal(st(am).lastTrialAt, null, 'and no trial ran while idle');
   usedRound(am, 3);
-  assert.equal(st(am).learned, 4, 'real demand that uses the limit brings it back up');
+  assert.equal(st(am).learned, 3, 'real demand that uses the limit proves only that depth');
+  const fill = lease(am, 3);
+  const trial = am.acquireAccount(ri());
+  assert.ok(trial?.trial, 'the long-clean demand runs one trial beyond it');
+  ok(am, trial);
+  for (const l of fill) drop(am, l);
+  assert.equal(st(am).learned, 4, 'the served trial brings it back up');
 });
 
 // ── trials above the proven level ───────────────────────────────────────────────────────
@@ -306,7 +311,7 @@ test('refused trials keep admission gated until one real trial succeeds, with 60
   assert.equal(concurrentNow(active, 12), 12, 'ordinary admission is restored');
 });
 
-test('a refused trial does not cut the limit; a refusal of the proven level itself still does', () => {
+test('a trial and its baseline siblings teach once per burst; a fresh baseline refusal still cuts', () => {
   const { am, clock } = manager([glm('glm-a')]);
   const a = am.accounts[0];
   const t0 = clock.now;
@@ -317,20 +322,21 @@ test('a refused trial does not cut the limit; a refusal of the proven level itse
   assert.ok(trial?.trial, 'fixture: a trial runs');
   refuse(am, 0, trial, { providerCode: '1302' });
   assert.equal(st(am).value, 6, 'the trial\'s own refusal leaves the limit at the proven level');
-  // A request that started before the trial and is refused afterwards: a new, counted burst
-  // (its lease is newer than the last decrease), so the limit is cut as for any refusal.
   refuse(am, 0, held.pop(), { providerCode: '1302' });
-  assert.equal(st(am).value, 3, 'a refusal of the proven level itself cuts the limit: floor(min(6, 5) x 0.7) = 3 (6 in flight)');
-  assert.equal(st(am).provenLimit, 6);
+  assert.deepEqual([st(am).value, st(am).trialFailures], [6, 1], 'same burst: no second cut or failure');
   for (const l of held) drop(am, l);
   readmit(a);
+  const fresh = lease(am, 6);
+  refuse(am, 0, fresh.pop(), { providerCode: '1302' });
+  assert.deepEqual([st(am).value, st(am).provenLimit, st(am).trialFailures], [3, 6, 1], 'fresh baseline refusal cuts but does not increment trial failures');
+  for (const l of fresh) drop(am, l);
 });
 
 // ── Claude: the same rule ───────────────────────────────────────────────────────────────
 // The serving path decides what a Claude refusal means (concurrencyRefusal, below); the
 // manager then applies the one rule. Only an explicit per-account signal lowers the limit
 // exactly as a z.ai or Kimi one does.
-test('an explicit Claude concurrency refusal lowers the limit by the same rule, gates admission for an hour, and never adds a wait before it', () => {
+test('an explicit Claude concurrency refusal lowers the limit by the same rule, gates admission during recovery, and never adds a wait before it', () => {
   const { am, clock } = manager([claude('claude-a')]);
   const a = am.accounts[0];
   const t0 = clock.now;
@@ -346,7 +352,7 @@ test('an explicit Claude concurrency refusal lowers the limit by the same rule, 
   readmit(a);
   assert.equal(concurrentNow(am, 12), 3, 'for the hour after the refusal the limit gates admission');
   clock.now = t0 + HOUR;
-  assert.equal(concurrentNow(am, 12), 12, 'an hour after it: admission is as before');
+  assert.equal(concurrentNow(am, 12), 4, 'an hour after it: three baseline leases plus one due trial');
   assert.equal(st(am).learned, 3, 'and the learned number stays');
   assert.notEqual(a.status, 'error');
 });
@@ -361,31 +367,26 @@ test('every Anthropic account is in the Claude family: an API-key account gets p
   assert.equal(concurrentNow(bounded.am), 5, 'and its configured ceiling bounds admission');
 });
 
-test('a Claude account grows through used demand and one trial like every other family', () => {
+test('a Claude account grows one served trial at a time like every other family', () => {
   const { am, clock } = manager([claude('claude-a')]);
   const a = am.accounts[0];
-  const t0 = clock.now;
   const six = lease(am, 6);
   refuse(am, 0, six[0], { limitSignal: true });   // 6 -> 3, proven 6
   for (const l of six.slice(1)) drop(am, l);
+  const cutAt = clock.now;
   readmit(a);
-  // Used demand after 15 clean minutes brings the limit back one step at a time.
-  clock.now = t0 + 15 * MIN;
-  usedRound(am, 3);
-  assert.equal(st(am).value, 4, 'three requests that used a limit of 3: one step up');
-  for (const n of [4, 5]) usedRound(am, n);
-  assert.equal(st(am).value, 6, 'back at the proven level; further growth needs a trial');
-  // One trial beyond the proven level, served: the limit and the proven level move up.
-  clock.now = t0 + 30 * MIN + trialJitterMs('claude-a');
-  const held = lease(am, 6);
-  const trial = am.acquireAccount(ri());
-  assert.ok(trial?.trial, 'a Claude account runs a trial beyond its limit');
-  assert.equal(a.inFlight, 7);
-  assert.equal(am.acquireAccount(ri()), null, 'one trial at a time');
-  ok(am, trial);
-  for (const l of held) drop(am, l);
-  assert.deepEqual([st(am).value, st(am).provenLimit], [7, 7], 'the served trial grew the limit past the old start value');
-  assert.equal(am.pinDepthLimit(a), 7, 'and the pin depth follows it');
+  for (const n of [3, 4, 5]) {
+    usedRound(am, n);
+    clock.now = st(am).trialDueAt;
+    const fill = lease(am, n);
+    const step = am.acquireAccount(ri());
+    assert.ok(step?.trial, `a trial runs beyond ${n}`);
+    ok(am, step);
+    for (const l of fill) drop(am, l);
+  }
+  assert.equal(st(am).value, 6, 'back at the proven level; further growth needs a trial above it');
+  assert.equal(clock.now, cutAt + 45 * MIN);
+  assert.equal(am.pinDepthLimit(a), 6, 'pins see the recovered depth');
 });
 
 test('Claude 429s classified as unknown, quota or shared do not immediately change the learned limit', () => {
@@ -626,13 +627,11 @@ test('a deep all-refused burst never proves a higher depth, even after restart',
     assert.equal(st(m).provenLimit, 6);
   }
   clock.now += 39 * MIN;
-  usedRound(restored, 4);
-  usedRound(restored, 5);
-  const full = lease(restored, 6);
+  const full = lease(restored, 4);
   const trial = restored.acquireAccount(ri());
-  assert.equal(trial?.trial?.base, 6);
+  assert.equal(trial?.trial?.base, 4);
   ok(restored, trial);
-  assert.equal(st(restored).provenLimit, 7, 'only a served trial can raise the high-water mark');
+  assert.deepEqual([st(restored).value, st(restored).provenLimit], [5, 6], 'a served trial restores only the depth it tested');
   for (const l of full) drop(restored, l);
 });
 
@@ -658,7 +657,7 @@ test('a mixed burst preserves its actual deadline and only the original concurre
     clock.now = deadline - 1;
     for (const m of [am, restored]) assert.equal(concurrentNow(m), 0);
     clock.now++;
-    for (const m of [am, restored]) assert.equal(concurrentNow(m), seconds === 60 ? 1 : 12);
+    for (const m of [am, restored]) assert.equal(concurrentNow(m), seconds === 60 ? 1 : 2);
   }
 });
 
@@ -698,11 +697,17 @@ test('U8: limits are saved and restored by account name, as absolute times; unto
   assert.equal(next.am.exportLimitState()['glm-a'].limit, 3, 'and saved again');
 
   const old = manager([glm('glm-a')]);
-  old.am.restoreLimitState({ 'glm-a': { ...saved['glm-a'], lastRefusalAt: old.clock.now - 2 * 24 * HOUR } });
+  const oldAt = old.clock.now - 2 * 24 * HOUR;
+  old.am.restoreLimitState({ 'glm-a': { ...saved['glm-a'], firstUseAt: oldAt, lastDecreaseAt: oldAt, lastRefusalAt: oldAt } });
   assert.equal(st(old.am).learned, 3, 'a limit two days old is still the learned limit: it comes back by demand, never by forgetting');
-  assert.deepEqual([st(old.am).gated, st(old.am).value], [false, 6], 'but no longer a gate: the limit in force is the start value');
-  usedRound(old.am, 3);
-  assert.equal(st(old.am).learned, 4, 'and the refusal is long clean, so demand grows it at once');
+  assert.deepEqual([st(old.am).gated, st(old.am).value], [true, 3], 'and still a gate: only a served trial lifts it');
+  assert.equal(old.am.pinDepthLimit(old.am.accounts[0]), 3, 'the pin depth follows the working limit');
+  const oldFill = lease(old.am, 3);
+  const oldTrial = old.am.acquireAccount(ri());
+  assert.ok(oldTrial?.trial, 'the refusal is long clean: a real request runs one trial beyond it');
+  ok(old.am, oldTrial);
+  for (const l of oldFill) drop(old.am, l);
+  assert.equal(st(old.am).learned, 4, 'the served trial grows it');
   const junk = manager([glm('glm-a')]);
   junk.am.restoreLimitState({ 'glm-a': { limit: 'x', at: Date.now() } });
   junk.am.restoreLimitState(['not', 'an', 'object']);
@@ -772,20 +777,19 @@ test('restart: elapsed time is counted once — during the bench and a trial', (
     for (const [name, m] of [['A', A], ['B', B]]) {
       m.clock.now = t0 + at;
       usedRound(m.am, 3);
-      seen[name].push(st(m.am).value);
+      const fill = lease(m.am, 3);
+      const trial = m.am.acquireAccount(ri());
+      seen[name].push(trial?.trial?.base ?? null);
+      if (trial) ok(m.am, trial);
+      for (const l of fill) drop(m.am, l);
     }
   }
-  assert.deepEqual(seen.A, [3, 4], 'uninterrupted: no growth at 14:59, one step at 15:00');
+  assert.deepEqual(seen.A, [null, 3], 'uninterrupted: no trial at 14:59, one at 15:00');
   assert.deepEqual(seen.B, seen.A, 'restarted: the same, downtime counted once');
 
-  usedRound(B.am, 2);
   const resumed = manager([glm('glm-a')]).am;
   resumed.restoreLimitState(JSON.parse(JSON.stringify(B.am.exportLimitState())));
   assert.equal(concurrentNow(resumed), 4, 'saving a recovered step never replays it');
-  usedRound(resumed, 1);
-  assert.equal(st(resumed).value, 4);
-  usedRound(resumed, 1);
-  assert.equal(st(resumed).value, 5, 'only the two missing successes were required');
 
   // 2. A trial was running when the pool stopped: its outcome is unknown, so it neither
   //    promotes nor counts as refused, and the next real message can try again.
@@ -952,16 +956,23 @@ test('only a real model answer grows a limit or promotes a trial (not an error s
     drop(t.am, retry);
     for (const l of held) drop(t.am, l);
     assert.deepEqual([st(t.am).learned, st(t.am).provenLimit], [6, 6], `${what}: the trial does not promote`);
-    // A growth round below the proven level, 15 clean minutes after a cut.
+    // A trial below the proven level, 15 clean minutes after a cut.
     const g = manager([glm('glm-a')]);
     burstOfSix(g.am);                 // 6 -> 3, proven 6
     g.clock.now += 15 * MIN;
-    const background = lease(g.am, 1);   // each request below starts 2 deep = limit - 1
-    for (let i = 0; i < 3; i++) end(g.am, lease(g.am, 1)[0]);
-    assert.equal(st(g.am).learned, 3, `${what}: three of them do not grow the limit`);
-    for (let i = 0; i < 3; i++) ok(g.am, lease(g.am, 1)[0]);
-    assert.equal(st(g.am).learned, 4, `${what}: positive control: three real answers do`);
-    for (const l of background) drop(g.am, l);
+    usedRound(g.am, 3);
+    const fill = lease(g.am, 3);
+    const step = g.am.acquireAccount(ri());
+    assert.ok(step?.trial, `fixture (${what}): a trial runs`);
+    end(g.am, step);
+    assert.equal(st(g.am).learned, 3, `${what}: it does not promote`);
+    for (const l of fill) drop(g.am, l);
+    const again = lease(g.am, 3);
+    const real = g.am.acquireAccount(ri());
+    assert.ok(real?.trial, `${what}: the next real request takes the trial`);
+    ok(g.am, real);
+    assert.equal(st(g.am).learned, 4, `${what}: positive control: a real answer does`);
+    for (const l of again) drop(g.am, l);
   }
 });
 
@@ -1010,17 +1021,27 @@ test('a raised start value lifts a saved lower limit by the normal climb and nev
   am.setLimitsSource(() => ({ providers: { zai: { start: 6 } } }));
   assert.deepEqual([st(am).start, st(am).learned, st(am).provenLimit], [6, 4, 6], 'the recovery target is at least the new start');
   assert.equal(concurrentNow(am), 4, 'the saved limit is not jumped: still 4 while gated');
-  usedRound(am, 4);
-  assert.equal(st(am).learned, 5, 'used demand climbs it');
-  usedRound(am, 5);
-  assert.equal(st(am).learned, 6, 'up to the new start (it used to stay at 4 for good)');
+  for (const expected of [5, 6]) {
+    clock.now = Math.max(clock.now, st(am).trialDueAt);
+    const fill = lease(am, expected - 1);
+    const step = am.acquireAccount(ri());
+    assert.ok(step?.trial, 'one trial beyond the saved limit');
+    ok(am, step);
+    for (const l of fill) drop(am, l);
+    assert.equal(st(am).learned, expected, 'up to the new start one served trial at a time');
+  }
   assert.notEqual(st(am).trialDueAt, null, 'and trials above it are possible again');
 
   const capped = manager([glm('glm-b')], { limits: { accounts: { 'glm-b': { ceiling: 3 } } } });
   capped.am.restoreLimitState({ 'glm-b': { limit: 3, provenLimit: 3, lastRefusalAt: clock.now - 20 * MIN } });
   capped.am.setLimitsSource(() => ({}));
   assert.deepEqual([st(capped.am).ceiling, st(capped.am).learned, st(capped.am).provenLimit], [50, 3, 6], 'ceiling removed: the target is the start again');
-  usedRound(capped.am, 3);
+  clock.now = Math.max(clock.now, st(capped.am).trialDueAt);
+  const cappedFill = lease(capped.am, 3);
+  const cappedStep = capped.am.acquireAccount(ri());
+  assert.ok(cappedStep?.trial, 'one trial beyond it');
+  ok(capped.am, cappedStep);
+  for (const l of cappedFill) drop(capped.am, l);
   assert.equal(st(capped.am).learned, 4);
 });
 

@@ -70,22 +70,21 @@ test('asking without writing gives the router\'s own answer, and writing nothing
     // An hour with no refusal forgets the limit. The screen reads it as gone and must not forget it.
     ['learned GLM limit an hour old, row full', (am) => { Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 61 * 60_000, inFlight: 1 }); }, true],
   ];
-  // The adaptive limit (the default mode): lowered below its start value by a refusal, a
-  // row takes no more than its limit for the hour after that refusal; past the hour it is
-  // no gate (admission as before the limit existed), and the screen must agree both ways.
+  // The reduced limit still binds after an idle night; the screen must agree with
+  // ordinary admission and must never reserve a trial.
   const adaptive = [
-    ['adaptive limit full', (am) => { am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: Date.now(), lastRefusalAt: Date.now(), decreaseSeq: 0, usedOk: 0 }; am.accounts[1].inFlight = 2; }, false],
-    ['adaptive limit with room', (am) => { am.accounts[1].adaptiveLimit = { value: 3, lastDecreaseAt: Date.now(), lastRefusalAt: Date.now(), decreaseSeq: 0, usedOk: 0 }; am.accounts[1].inFlight = 2; }, true],
+    ['adaptive limit full', (am) => { am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: Date.now(), lastRefusalAt: Date.now(), burstSeq: 0, usedOk: 0 }; am.accounts[1].inFlight = 2; }, false],
+    ['adaptive limit with room', (am) => { am.accounts[1].adaptiveLimit = { value: 3, lastDecreaseAt: Date.now(), lastRefusalAt: Date.now(), burstSeq: 0, usedOk: 0 }; am.accounts[1].inFlight = 2; }, true],
     ['adaptive limit full, refused 59 min ago', (am) => {
       const at = Date.now() - 59 * 60_000;
-      am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: at, lastRefusalAt: at, decreaseSeq: 0, usedOk: 0 };
+      am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: at, lastRefusalAt: at, burstSeq: 0, usedOk: 0 };
       am.accounts[1].inFlight = 2;
     }, false],
-    ['adaptive limit no longer a gate after an idle night', (am) => {
+    ['adaptive limit still binds after an idle night', (am) => {
       const at = Date.now() - 12 * HOUR;
-      am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: at, lastRefusalAt: at, decreaseSeq: 0, usedOk: 0 };
+      am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: at, lastRefusalAt: at, burstSeq: 0, usedOk: 0 };
       am.accounts[1].inFlight = 2;
-    }, true],
+    }, false],
   ];
   const runs = [
     ...cases.map(c => [...c, 'off']),

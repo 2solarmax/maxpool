@@ -41,7 +41,7 @@ import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings } from './routing-settings.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
-  latencyHold, trialDueAt, exportLimit, importLimit, limitGated,
+  latencyHold, trialDueAt, exportLimit, importLimit, limitGated, limitRecovering,
   ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES, LIMIT_DEFAULTS,
 } from './adaptive-limit.js';
 
@@ -4052,19 +4052,24 @@ export class AccountManager {
       }
     }
 
-    // ADAPTIVE LIMIT, TRIAL (owner 2026-12-20): nothing had room, so there is real demand
-    // and nowhere to put it. One account that sits exactly at its limit, is otherwise
-    // available, and is due a trial takes ONE request beyond it (the lowest score wins, as
-    // in the loop). Never a pinned request (a linked pool moves instead), never while
-    // another trial runs, never before its due time. The lease is booked in acquireAccount.
-    if (this._limitsAdaptive() && isInference(requestInfo) && !requestInfo._limitTrialUsed && !requestInfo.pinAccount && !requestInfo.pinnedAccountName) {
+    // After both normal passes found no eligible room, try one extra real request.
+    // A one-hop pin can recover on the serving worker but cannot expand its eligible
+    // set or start a speculative trial. A client pin cannot run a trial.
+    const pinned = requestInfo.pinAccount != null;
+    if (this._limitsAdaptive() && isInference(requestInfo) && !requestInfo._limitTrialUsed
+      && !requestInfo.pinnedAccountName && (!pinned || (requestInfo.pinHop === '1' && !requestInfo.codexReplayUsed))) {
       let trialBest = null;
       let trialScore = Infinity;
       let trialPriority = Infinity;
       for (const account of this.accounts) {
-        if (excludedIndexes.has(account.index) || !this._matchesRequest(account, profile, requestInfo)) continue;
-        const limit = this.accountLimit(account, now);
-        if (limit == null || (account.inFlight || 0) !== limit || !this._limitTrialOpen(account, now)) continue;
+        if (excludedIndexes.has(account.index) || account.remote || account.poolBenchedBy) continue;
+        // A pin recovers only on the row the linked pool named, never a set sibling.
+        if (pinned && account.name !== requestInfo.pinAccount) continue;
+        const b = this._limitBounds(account);
+        const limit = currentLimit(account.adaptiveLimit, b);
+        if ((account.inFlight || 0) !== limit || (pinned && !limitRecovering(account.adaptiveLimit, b))
+          || !this._matchesRequest(account, profile, requestInfo, { trial: true })
+          || !this._limitTrialOpen(account, now)) continue;
         // A trial is optional: never on a weekly-critical account.
         if (!this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: false, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo), now })) continue;
         const critUnlock = this._criticalUnlock(account, requestInfo, excludedIndexes, null, now);
@@ -4080,6 +4085,10 @@ export class AccountManager {
         this.nextIndex = (trialBest.index + 1) % this.accounts.length;
         this.currentIndex = trialBest.index;
         requestInfo._limitTrialPick = trialBest.name;
+        if (pinned) {
+          requestInfo.pinRefusedBusy = false;
+          requestInfo.pinRefusal = null;
+        }
         return trialBest;
       }
     }
@@ -4323,22 +4332,14 @@ export class AccountManager {
     return account.adaptiveLimit ??= newLimitState(Date.now());
   }
 
-  /** The account's adaptive limit now, or null when it has none (mode off, or a cloud row:
-   *  the cloud owns its rows' limits and exports them as pinBusyAt). Time alone moves
-   *  nothing learned: an untaught row is at its start value, a taught one at its learned
-   *  limit while that is a gate (a refusal in the last hour). Once the gate has lifted the
-   *  limit in force is never under the start value, so the pin depth, warm hold, per-person
-   *  room and soft target are back to what they were before the refusal. */
-  accountLimit(account, now = Date.now()) {
+  /** The serving worker owns the learned limit; mirrors read it as pinBusyAt. */
+  accountLimit(account, _now) {
     if (!account || account.remote || !this._limitsAdaptive()) return null;
-    const b = this._limitBounds(account);
-    const learned = currentLimit(account.adaptiveLimit, b);
-    return this._limitGated(account, now) ? learned : Math.max(learned, b.start);
+    return currentLimit(account.adaptiveLimit, this._limitBounds(account));
   }
 
-  /** A recent refusal or an outstanding failed trial makes the learned depth binding. */
   _limitGated(account, now = Date.now()) {
-    return limitGated(account?.adaptiveLimit, now);
+    return limitGated(account.adaptiveLimit, this._limitBounds(account), now);
   }
 
   // Legacy targets change pin depth, not the independent warm-hold and room knobs.
@@ -4369,11 +4370,12 @@ export class AccountManager {
     return scale === 1 ? Math.max(1, Math.ceil(base)) : Math.max(1, Math.ceil(base * scale));
   }
 
-  // Hold the learned depth during recovery or a refused trial’s backoff. Otherwise
-  // only an explicit ceiling constrains admission below the safety caps.
+  // The learned depth binds while recovering, in a refused trial's backoff, or for an
+  // hour after a refusal; otherwise only an explicit ceiling constrains admission below
+  // the safety caps.
   _capFull(account, now = Date.now()) {
     if (this._limitsAdaptive()) {
-      const limit = this.accountLimit(account, now);
+      const limit = this.accountLimit(account);
       if (limit == null) return false;
       if (this._limitGated(account, now)) return (account.inFlight || 0) >= limit;
       const b = this._limitBounds(account);
@@ -4405,26 +4407,29 @@ export class AccountManager {
     if (!this._limitSignalOf(account, options)) return false;
     const cfg = this._limitsConfig(now);
     const b = this._limitBounds(account);
-    const prior = account.adaptiveLimit;
-    const gated = limitGated(prior, now);
     const s = this._limitState(account);
-    const seq = options.lease?.seq;
+    const lease = options.lease;
+    const seq = lease?.seq;
     // No lease: the bench a counted refusal set marks its burst (the bench runs on real time).
     const benchNow = Date.now();
     const sameBurst = seq != null
-      ? seq <= s.decreaseSeq
+      ? seq <= s.burstSeq
       : Boolean(s.burstUntil && s.burstUntil > benchNow && account.status === 'throttled' && account.rateLimitedUntil > benchNow);
-    if (options.lease?.trial) s.lastTrialAt = options.lease.startedAt;
     const r = applyRefusal(s, b, {
-      inFlight: account.inFlight, factor: cfg.decreaseFactor, now, sameBurst, seq: this._leaseSeq, trial: Boolean(options.lease?.trial), gated,
+      inFlight: account.inFlight, factor: cfg.decreaseFactor, now, sameBurst, seq: this._leaseSeq, trialLease: lease,
     });
     const code = options.providerCode != null && /^\d{1,8}$/.test(String(options.providerCode)) ? ` code ${options.providerCode}` : '';
-    if (r.trialFailed) {
-      console.log(`[Maxpool] Account "${account.name}" limit ${r.from} (trial beyond it refused; next trial in ${Math.round((trialDueAt(s, account.name) - now) / 60_000)} min)`);
-    } else if (r.decreased) {
-      console.log(`[Maxpool] Account "${account.name}" limit ${r.from} → ${r.to} (refused at ${account.inFlight} in flight${code})`);
-    }
+    this._logLimitRefusal(account, b, r, now, account.inFlight, code);
     return true;
+  }
+
+  _logLimitRefusal(account, b, result, at, depth, detail) {
+    if (result.trialFailed) {
+      const due = trialDueAt(account.adaptiveLimit, b, account.name);
+      console.log(`[Maxpool] Account "${account.name}" limit ${result.from} (trial beyond it refused; next trial in ${Math.round((due - at) / 60_000)} min${detail})`);
+    } else if (result.decreased) {
+      console.log(`[Maxpool] Account "${account.name}" limit ${result.from} → ${result.to} (refused at ${depth} in flight${detail})`);
+    }
   }
 
   _isRealInference(lease, outcome) {
@@ -4471,10 +4476,10 @@ export class AccountManager {
     }
     const state = account.adaptiveLimit;
     if (observed.depth < 2 || !Number.isInteger(observed.seq) || observed.seq !== account.lastAdaptiveLeaseSeq
-      || lease.seq > observed.seq || lease.seq <= (state?.decreaseSeq ?? 0)) return;
+      || lease.seq > observed.seq || lease.seq <= (state?.burstSeq ?? 0)) return;
+    const trialLease = lease.trial ? { trial: lease.trial, startedAt: lease.startedAt, depthAtStart: lease.depthAtStart } : null;
     const observation = { incident, at: now, deadline: now + AMBIGUOUS_RATE_LIMIT_WINDOW_MS,
-      depth: observed.depth, seq: observed.seq, state, decreaseSeq: state?.decreaseSeq, siblingServed: false,
-      trialStartedAt: lease.trial ? lease.startedAt : null };
+      depth: observed.depth, seq: observed.seq, state, burstSeq: state?.burstSeq, siblingServed: false, trialLease };
     observation.timer = this._scheduleObservation(() => this._resolvePendingRefusal(account, observation), AMBIGUOUS_RATE_LIMIT_WINDOW_MS);
     observation.timer.unref?.();
     this._pendingRefusals.set(account, observation);
@@ -4484,21 +4489,20 @@ export class AccountManager {
     if (this._pendingRefusals.get(account) !== observation) return;
     this._pendingRefusals.delete(account);
     const now = Date.now();
-    const { incident, at, deadline, depth, seq, state, decreaseSeq, siblingServed, trialStartedAt } = observation;
+    const { incident, at, deadline, depth, seq, state, burstSeq, siblingServed, trialLease } = observation;
     if (now < deadline || !siblingServed || !this._limitsAdaptive() || !account.enabled || account.remote
       || !isClaudeAccount(account) || this.accounts[account.index] !== account || account.status === 'error'
-      || account.lastAdaptiveLeaseSeq !== seq || account.adaptiveLimit !== state || state?.decreaseSeq !== decreaseSeq
+      || account.lastAdaptiveLeaseSeq !== seq || account.adaptiveLimit !== state || state?.burstSeq !== burstSeq
       || incident.replies !== 1 || this._claudePressureAt >= at) return;
     const s = this._limitState(account);
-    if (trialStartedAt != null) s.lastTrialAt = trialStartedAt;
-    const r = applyRefusal(s, this._limitBounds(account), { inFlight: depth, factor: this._limitsConfig(now).decreaseFactor,
-      now: at, sameBurst: false, seq, trial: trialStartedAt != null, gated: limitGated(s, at) });
-    console.log(`[Maxpool] Account "${account.name}" limit ${r.from} → ${r.to} (refused at ${depth} in flight; isolated 429)`);
+    const b = this._limitBounds(account);
+    const r = applyRefusal(s, b, { inFlight: depth, factor: this._limitsConfig(now).decreaseFactor,
+      now: at, sameBurst: false, seq, trialLease });
+    this._logLimitRefusal(account, b, r, at, depth, '; isolated 429');
   }
 
-  /** A served request: one step of growth after `limit` requests that used the limit, once
-   *  15 clean minutes have passed (owner 2026-12-20: never on time alone). A trial that
-   *  completed promotes, unless the limit was cut again while it ran (then it is void).
+  /** Ordinary answers at the working depth can make a trial eligible sooner. Only a
+   *  completed extra lease promotes, and a newer burst invalidates it.
    *  Only a real model answer counts: the request's service trace says the inference
    *  completed (message_stop / a final message / response.completed). An error frame on a
    *  200 stream, a rerouted refusal, count_tokens, metadata (no trace) and a cancelled or
@@ -4506,9 +4510,8 @@ export class AccountManager {
   _limitNoteSuccess(account, lease, outcome = {}) {
     if (account.remote || !this._limitsAdaptive()) return;
     if (!account.adaptiveLimit || !this._isRealInference(lease, outcome)) return;
-    if (lease.trial) account.adaptiveLimit.lastTrialAt = lease.startedAt;
-    const grew = applySuccess(account.adaptiveLimit, this._limitBounds(account), lease, Date.now(), this._limitsConfig().latencyHoldRatio);
-    if (grew != null) console.log(`[Maxpool] Account "${account.name}" limit ${grew - 1} → ${grew} (${lease.trial ? 'trial served' : 'used in full'})`);
+    const grew = applySuccess(account.adaptiveLimit, this._limitBounds(account), lease, Date.now());
+    if (grew != null) console.log(`[Maxpool] Account "${account.name}" limit ${grew - 1} → ${grew} (trial served)`);
   }
 
   // At most one trial in flight per family across the pool. A reservation whose account
@@ -4524,11 +4527,11 @@ export class AccountManager {
 
   _limitTrialOpen(account, now = Date.now()) {
     const s = account.adaptiveLimit;
-    if (!s || account.remote || this._pendingRefusals.has(account) || !limitGated(s, now) || !this._limitTrialSlotFree(account)) return false;
+    if (!s || account.remote || this._pendingRefusals.has(account) || !this._limitTrialSlotFree(account)) return false;
     const b = this._limitBounds(account);
     const limit = currentLimit(s, b);
-    return limit < b.ceiling && limit >= Math.max(b.start, provenLimitOf(s, b))
-      && now >= trialDueAt(s, account.name) && !latencyHold(s, this._limitsConfig().latencyHoldRatio, now);
+    return limitGated(s, b, now) && limit < b.ceiling
+      && now >= trialDueAt(s, b, account.name) && !latencyHold(s, this._limitsConfig().latencyHoldRatio, now);
   }
 
   /** Book a trial lease on `account` (the request goes beyond the limit), reserving its
@@ -4539,7 +4542,7 @@ export class AccountManager {
     this._limitTrials.set(this._limitFamily(account), { account, lease });
     // Only a completed answer or a real concurrency refusal spends the opportunity.
     // An interrupted trial (including a restart) has no durable outcome.
-    lease.trial = { base: currentLimit(s, b), seq: s.decreaseSeq };
+    lease.trial = { base: currentLimit(s, b), seq: s.burstSeq };
     console.log(`[Maxpool] Account "${account.name}" limit ${lease.trial.base}: one trial request beyond it (real demand, no account with room)`);
   }
 
@@ -4562,7 +4565,7 @@ export class AccountManager {
       full: this._capFull(account, now, true),
       provenLimit: provenLimitOf(s, b), lastRefusalAt: s?.lastRefusalAt ?? null, lastDecreaseAt: s?.lastDecreaseAt ?? null,
       lastTrialAt: s?.lastTrialAt ?? null, trialFailures: s?.trialFailures ?? 0, trialInFlight: trialHeld?.account === account ? 1 : 0,
-      trialDueAt: !s || learned >= b.ceiling ? null : trialDueAt(s, account.name) };
+      trialDueAt: !s || learned >= b.ceiling ? null : trialDueAt(s, b, account.name) };
   }
 
   exportLimitState() {
@@ -4596,10 +4599,11 @@ export class AccountManager {
     const state = importLimit(entry, now);
     if (!state || row.remote || row.inFlight) return;
     this._cancelPendingRefusal(row);
-    // Boot and takeover read separate snapshots. Order cuts and provider refusals
-    // independently: a quota refusal can extend a bench without cutting the limit.
+    // Boot and takeover read separate snapshots. Order learned limit outcomes and
+    // provider benches independently: quota can extend a bench without teaching depth.
     const live = row.adaptiveLimit;
-    const newer = Boolean(live?.lastDecreaseAt != null && (state.lastDecreaseAt == null || live.lastDecreaseAt > state.lastDecreaseAt));
+    const limitChangeAt = s => Math.max(s?.lastDecreaseAt ?? -1, s?.lastTrialAt ?? -1, s?.lastTrialRefusedAt ?? -1);
+    const newer = limitChangeAt(live) > limitChangeAt(state);
     if (row.type !== 'provider') {
       if (!newer) row.adaptiveLimit = state;
       return;
@@ -4758,7 +4762,7 @@ export class AccountManager {
     if (Number.isFinite(limit)) a._remotePinLimit ??= limit;
   }
 
-  _matchesRequest(account, profile, requestInfo = {}) {
+  _matchesRequest(account, profile, requestInfo = {}, { trial = false } = {}) {
     if (this.admissionPaused) return false;
     // EXCLUSIVE ACCOUNT (per-person routing, SC 7): never serves anyone but its person,
     // even when that leaves the request to queue or fail. Off with the switch. A linked
@@ -4794,6 +4798,9 @@ export class AccountManager {
       // unavailable one (rate-limited, cooling, exhausted) matches here and is rejected
       // by the selection loop's _isAvailable, so the refusal reads 'unavailable' and the
       // edge moves at once instead of waiting out its budget on it.
+      // The final trial pass may cross only this depth check. It separately books
+      // the extra lease and checks every other availability gate.
+      if (trial) return true;
       const depthLimit = this.pinDepthLimit(account);
       if ((account.inFlight || 0) >= depthLimit
         && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo) })) {
