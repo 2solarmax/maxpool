@@ -80,7 +80,7 @@ jobs:
             'isTransientJoinError(err), tries < attempts + 1 else { break }' \
             'gives up after three temporary refusals'
           run_mutant no-stop-on-move "$H" \
-            'if self == latest || !latest.associated { return nil }' \
+            'if (self == latest && phoneName == latest.phoneName) || !latest.associated { return nil }' \
             'return nil' \
             'never retry over a network someone else joined'
           run_mutant long-refusal-bench "$H" \
@@ -258,6 +258,14 @@ jobs:
             'func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget && ownJoin }' \
             'func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget }' \
             'a late success after a refusal may be someone'"'"'s pick'
+          run_mutant fallback-claims-late-target "$H" \
+            'return JoinAnswer(direct, stop: direct == nil ? .alreadyOn : .joined)' \
+            'return JoinAnswer(direct, stop: .alreadyOn)' \
+            'a target observed before fallback preserves the direct refusal'
+          run_mutant replace-different-phone "$H" \
+            'if replacingPhone { return isPhone && phoneName != nil && phoneName == latest?.phoneName }' \
+            'if replacingPhone { return isPhone }' \
+            'a changed phone name during wake cancels replacement'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \

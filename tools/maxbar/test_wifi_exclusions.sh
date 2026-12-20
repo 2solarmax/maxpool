@@ -13,7 +13,7 @@ HANDOFF="${2:+$(abspath "$2")}"
 cd "$(dirname "$0")"
 EXCLUSIONS="${EXCLUSIONS:-WiFiExclusions.swift}"
 HANDOFF="${HANDOFF:-WiFiHandoff.swift}"
-OUT="$(mktemp -d)"
+OUT="$(mktemp -d "${TMPDIR:-/tmp}/maxbar-wifi.XXXXXXXX")"
 trap 'rm -rf "$OUT"' EXIT
 cp "$EXCLUSIONS" "$OUT/WiFiExclusions.swift"
 cp "$HANDOFF" "$OUT/WiFiHandoff.swift"

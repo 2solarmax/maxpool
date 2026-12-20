@@ -268,7 +268,18 @@ do {
     check(!vpn.mayDial(on: wifi, online: false), "cancel if VPN ends during scan or wake")
     check(!wifi.mayDial(on: wifi, online: true), "cancel after recovery")
     check(wifi.mayDial(on: wifi, online: false), "unchanged outage can proceed")
-    let tether = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    var tether = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    let unidentified = tether
+    applyLinkNames(&tether, associatedName: phone)
+    var switched = tether
+    applyLinkNames(&switched, associatedName: car)
+    check(tether == switched && !tether.mayDial(on: switched, online: true, replacingPhone: true),
+          "a changed phone name during wake cancels replacement even on an identical route")
+    check(!tether.mayDial(on: unidentified, online: true, replacingPhone: true) &&
+          !unidentified.mayDial(on: unidentified, online: true, replacingPhone: true),
+          "a lost or missing phone identity cannot authorize replacement")
+    check(tether.retryStop(on: switched) == .movedAway && !tether.mayDial(on: switched, online: false),
+          "a different phone on the same route stops retries and ordinary dials")
     check(tether.mayDial(on: tether, online: true, replacingPhone: true), "stable phone can be replaced")
     check(!tether.mayDial(on: vpn, online: true, replacingPhone: true), "phone replacement also checks the route after wake")
     var split = wifi
@@ -679,6 +690,14 @@ do {
     check(noInternetReturn(provenTarget: false, ssid: home) == ReturnToPhone(leftFor: nil),
           "judged on no link yet: the way back starts only from no link")
 
+    // Compose both gates with the real retry loop, including a refusal before fallback.
+    let observedGate = joinGate(cancelled: false, excluded: false, recovered: true, onTarget: true, linkStop: .movedAway)
+    let afterDirect = stoppedRun(observedGate.stoppedAnswer(after: tmpErr)!)
+    check(afterDirect.1 == .joined && afterDirect.0.error == tmpErr && afterDirect.0.tries == 1 && afterDirect.calls == 1,
+          "a target observed before fallback preserves the direct refusal and is not an owned join")
+    check(JoinGate.go.stoppedAnswer(after: tmpErr) == nil && JoinGate.stop(.recovered).stoppedAnswer(after: tmpErr) == JoinAnswer(tmpErr, stop: .recovered),
+          "only a permitted fallback is sent and recovery keeps the last response")
+
     // Already on the target after a sent try: a late success, with the refusal kept.
     var lateAnswers = [JoinAnswer(tmpErr), JoinAnswer(nil, stop: .alreadyOn)].makeIterator()
     let (lateOutcome, lateStop) = joinRetryingTransient(attempt: { lateAnswers.next()! }, pause: {}, stillWanted: { nil })
@@ -696,7 +715,7 @@ do {
     check(!returnFromTrialNetwork(provenTarget: false, ownJoin: true), "an unproven link never owns the way back")
 
     // Already on the target before anything was sent: not Maxbar's join, no try counted.
-    let alreadyOn = stoppedRun(JoinAnswer(nil, stop: .alreadyOn))
+    let alreadyOn = stoppedRun(observedGate.stoppedAnswer(after: nil)!)
     check(alreadyOn.1 == .alreadyOn && alreadyOn.0.tries == 0 && alreadyOn.0.error == nil, "a join that finds the Mac already on the network sends and counts nothing")
 
     // The outage bench is skipped only for a confirmed look-alike.

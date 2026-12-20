@@ -282,11 +282,7 @@ func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
 func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String,
               gate: () -> JoinGate = { .go }) -> JoinAnswer {
     var direct: String?
-    switch gate() {
-    case .stop(let stop): return JoinAnswer(nil, stop: stop)   // nothing sent: the last route sent stays in the log
-    case .alreadyJoined: return JoinAnswer(nil, stop: .alreadyOn)   // nothing sent: not Maxbar's join
-    case .go: break
-    }
+    if let stopped = gate().stoppedAnswer(after: nil) { return stopped }
     if let network, network.ssid == ssid, let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) {
         do {
             try iface.associate(to: network, password: nil)
@@ -300,12 +296,9 @@ func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String,
     }
     // The direct try took a moment: read the user's choice again before the by-name route.
     // A stop here keeps the direct refusal: macOS already answered that try.
-    if direct != nil {
-        switch gate() {
-        case .stop(let stop): route = "direct, then stopped"; return JoinAnswer(direct, stop: stop)
-        case .alreadyJoined: route = "direct, then already on it"; return JoinAnswer(nil)
-        case .go: break
-        }
+    if let direct, let stopped = gate().stoppedAnswer(after: direct) {
+        route = "direct"
+        return stopped
     }
     route = direct == nil ? "by name" : "direct, then by name"
     let (code, out) = run("/usr/sbin/networksetup", ["-setairportnetwork", kWiFiDevice, ssid], timeout: 40)
@@ -629,7 +622,7 @@ func returnLinkHolds(_ way: ReturnToPhone, latest: WiFiPath?) -> Bool {
 }
 
 func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil,
-                 replacingPhone: Bool = false, returnFor: ReturnToPhone? = nil, replacingFor: String? = nil) -> DialResult {
+                 replacingPhone: Bool = false, returnFor: ReturnToPhone? = nil) -> DialResult {
     let (_, power) = run("/usr/sbin/networksetup", ["-getairportpower", kWiFiDevice])
     guard !Task.isCancelled else { return .cancelled }
     if power.contains("Off") {
@@ -657,7 +650,6 @@ func dialHotspot(ssid: String, restoreRadio: Bool, outagePath: WiFiPath? = nil,
             let latest = wifiPath()   // one read: the route and the way back are judged on the same link
             guard outagePath.mayDial(on: latest, online: online, replacingPhone: replacingPhone),
                   returnFor.map({ returnLinkHolds($0, latest: latest) }) ?? true,
-                  replacingFor.map({ t in latest.map { trialOwnPhone($0, target: t, hotspot: ssid) } ?? false }) ?? true,
                   !Task.isCancelled else { return .cancelled }
         }
         let (code, text) = run("/usr/sbin/networksetup", args, timeout: 40)
@@ -1182,13 +1174,14 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         trialWiFi = nil
     }
 
-    /// Bench a Wi-Fi that failed, doubling per repeat of the same kind and capped (a car
+    /// Bench a Wi-Fi that failed, backing off per kind up to the cap (a car
     /// Wi-Fi with no uplink stays in range for hours); see WiFiBenches and benchSeconds.
     /// A pass resets it.
     private func bench(_ ssid: String, now: Date, why: String = "has no internet", kind: WiFiBenchKind = .failed) {
         let secs = benches.bench(ssid, kind: kind, now: now)
         if lidWasClosed { benchedWhileLidClosed.insert(ssid) }
-        log("\(ssid) \(why) — not trying it again for \(benchDurationText(secs))\(lidWasClosed ? " (or until the lid opens)" : "")")
+        let until = ISO8601DateFormatter().string(from: now.addingTimeInterval(secs))
+        log("\(ssid) \(why) — \(benchDurationText(secs)) cooldown until \(until)\(lidWasClosed ? " (or until the lid opens)" : "")")
     }
 
     /// Join the best remembered Wi-Fi in range, trying each candidate in order.
@@ -1198,7 +1191,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                               path: WiFiPath) async -> Bool {
         let authorized = canReadWiFiNames
         let survey = await offMain { surveyKnownWiFi(authorized: authorized) }
-        let recovered = benchCurrent ? await offMain { internetReachable() } : false
+        let recovered = fromPhone ? false : await offMain { internetReachable() }
         let latest = await offMain { wifiPath() }
         guard autoJoin, !manualJoining, !handJoined, latest == path, !recovered else {
             log("Wi-Fi search cancelled (\(reason)): path changed=\(latest != path), recovered=\(recovered), automatic=\(autoJoin && !manualJoining && !handJoined)")
@@ -1243,31 +1236,32 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             // user's exclusion is re-read after that scan, before anything is sent to macOS.
             // A network macOS already refused gets one try per look, not three.
             let attempts = joinTries(priorRefusals: benches.repeats(ssid, kind: .refused))
-            let outageSearch = benchCurrent   // the current link lost internet: stop if it comes back
+            let outageSearch = !fromPhone   // only leaving an online phone is intentional
             let join = Task.detached(priority: .utility) { () -> (join: (JoinOutcome, JoinStop?), route: String)? in
                 guard !Task.isCancelled else { return nil }
                 var route = "none"   // the path the last try took, for the log
+                func liveGate() -> JoinGate {
+                    // Probe first: never spend a path snapshot taken before a blocking probe.
+                    let recovered = outageSearch && internetReachable()
+                    let latest = wifiPath()
+                    let onTarget = onSavedNetwork(ssid)
+                    let excluded = WiFiExclusionStore().contains(ssid)
+                    return joinGate(cancelled: Task.isCancelled, excluded: excluded, recovered: recovered,
+                                    onTarget: onTarget, linkStop: path.retryStop(on: latest))
+                }
                 var result = joinRetryingTransient(
                     attempts: attempts,
                     attempt: {
                         // The rescan takes a moment, so the user's choice is read AFTER it, and
                         // again before the by-name route: right before anything goes to macOS.
                         let network = rescanWiFi(named: ssid)
-                        return joinWiFi(network: network, name: ssid, route: &route, gate: {
-                            // The slow link reads first; the user's choice is read last, right before sending.
-                            let linkStop = path.retryStop(on: wifiPath())
-                            let onTarget = onSavedNetwork(ssid)
-                            let recovered = outageSearch && linkStop == nil && internetReachable()
-                            return joinGate(cancelled: Task.isCancelled, excluded: WiFiExclusionStore().contains(ssid),
-                                            recovered: recovered, onTarget: onTarget, linkStop: linkStop)
-                        })
+                        return joinWiFi(network: network, name: ssid, route: &route, gate: liveGate)
                     },
                     pause: { Thread.sleep(forTimeInterval: kJoinRetryPauseSeconds) },
                     stillWanted: {
                         if Task.isCancelled { return .notWanted }
-                        if WiFiExclusionStore().contains(ssid) { return .notWanted }   // excluded meanwhile
-                        if outageSearch, internetReachable() { return .recovered }   // never leave a link that works again
-                        if onSavedNetwork(ssid) { return .joined }   // it went through late
+                        if WiFiExclusionStore().contains(ssid) { return .notWanted }
+                        if onSavedNetwork(ssid) { return .joined }
                         return path.retryStop(on: wifiPath())
                     })
                 // A switch can finish after the last try answered: look once more before
@@ -1349,9 +1343,6 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) stopped after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(why)\(result.error.map { " (\(joinAnswerForLog($0).prefix(400)))" } ?? "")")
                 bench(ssid, now: result.transient ? lookStarted : Date(), why: result.transient ? "was refused for now" : "didn't join",
                       kind: result.transient ? .refused : .failed)
-                // A failed join can knock the Mac off the phone. When we came from the
-                // phone and the Mac is not on some other network now, make sure it gets
-                // back. On another network by someone's choice: leave that alone.
                 // From no link only (any associated link drops it), so a route change on the phone
                 // that then loses the link still gets the Mac back.
                 if fromPhone { returningToPhone = ReturnToPhone(leftFor: nil) }
@@ -1397,27 +1388,21 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     /// is getting off a stranger's iPhone, which has internet by definition.
     /// `returnFor`: the way back Maxbar owes after leaving the phone. The link is proven again on
     /// the same path read right before the dial and before each try (returnLinkHolds).
-    /// `replacingFor`: replacing a phone link a trial of that saved Wi-Fi ended on; the link must
-    /// still be the trial's own phone (trialOwnPhone) on the same read, before the dial and each try.
-    private func dialPhone(onlyIfOffline: Bool = true, path: WiFiPath, returnFor: ReturnToPhone? = nil,
-                           replacingFor: String? = nil) async {
+    private func dialPhone(onlyIfOffline: Bool = true, path: WiFiPath, returnFor: ReturnToPhone? = nil) async {
         let ssid = hotspot
         guard autoJoin, !manualJoining, !ssid.isEmpty else { return }
         let recovered = onlyIfOffline ? await offMain { internetReachable() } : false
         let latest = await offMain { wifiPath() }
-        let hotspotName = ssid
         let returnHolds = await offMain { returnFor.map { returnLinkHolds($0, latest: latest) } ?? true }
-            && replacingFor.map { t in latest.map { trialOwnPhone($0, target: t, hotspot: hotspotName) } ?? false } ?? true
-        guard autoJoin, !manualJoining, ssid == hotspot, latest == path, !recovered,
-              !path.protectedByTunnel, returnHolds else {
+        guard autoJoin, !manualJoining, ssid == hotspot, returnHolds,
+              path.mayDial(on: latest, online: recovered, replacingPhone: !onlyIfOffline) else {
             log("Automatic phone join cancelled: path, connectivity or selection changed")
             outage = OutageGate()
             return
         }
         let restoreRadio = awake
         let task = Task.detached(priority: .utility) {
-            dialHotspot(ssid: ssid, restoreRadio: restoreRadio, outagePath: path, replacingPhone: !onlyIfOffline, returnFor: returnFor,
-                        replacingFor: replacingFor)
+            dialHotspot(ssid: ssid, restoreRadio: restoreRadio, outagePath: path, replacingPhone: !onlyIfOffline, returnFor: returnFor)
         }
         automaticDial = task
         let outcome = await task.value
@@ -1576,14 +1561,11 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     trialWiFi = nil
                     if trial.fromPhone && !path.associated { returningToPhone = ReturnToPhone(leftFor: nil) }   // never over a network someone picked
                 case .fellToPhone:
-                    // A phone gateway right after joining a Wi-Fi: either macOS fell back to
-                    // your hotspot, or that "Wi-Fi" was someone else's iPhone (every iPhone hotspot
-                    // uses the same 172.20.10.x gateway, so the two can't be told apart). Either way:
-                    // bench it (backoff stops repeats) and dial your hotspot explicitly — a harmless
-                    // rejoin if we're already on it, and off a stranger's phone if not.
+                    // A late observation may be a manual selection. Only a confirmed trial can
+                    // replace a phone, and mayDial requires the same readable name after wake.
                     bench(trial.ssid, now: now, why: "led to a phone hotspot")
                     trialWiFi = nil
-                    if autoJoin { await dialPhone(onlyIfOffline: false, path: path, replacingFor: trial.ssid) }
+                    if autoJoin, trial.ownJoin { await dialPhone(onlyIfOffline: false, path: path) }
                     renderMenu()
                     return
                 case .noInternet:
@@ -1599,7 +1581,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                         renderMenu()
                         return
                     }
-                    dialNow = true
+                    dialNow = trial.ownJoin
                 }
             }
         }

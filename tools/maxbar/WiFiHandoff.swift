@@ -57,7 +57,10 @@ struct WiFiPath: Equatable, Sendable {
     var protectedByTunnel: Bool { associated && (viaTunnel || vpnServiceActive) }
 
     func mayDial(on latest: WiFiPath?, online: Bool, replacingPhone: Bool = false) -> Bool {
-        (!online || (replacingPhone && isPhone)) && !protectedByTunnel && self == latest
+        guard !protectedByTunnel, self == latest else { return false }
+        // Polls tolerate a missing phone name, but replacing an online phone needs positive identity.
+        if replacingPhone { return isPhone && phoneName != nil && phoneName == latest?.phoneName }
+        return !online && phoneName == latest?.phoneName
     }
 
     /// `summary`: `ipconfig getsummary <wifi>`. `route`: `route -n get <address>`.
@@ -263,6 +266,15 @@ enum JoinGate: Equatable, Sendable {
     case stop(JoinStop)   // send nothing more, for this reason: cancelled or excluded meanwhile
                           // (.notWanted), or the link changed or could not be read
     case alreadyJoined    // the Mac is on the target already (verified): send nothing
+
+    /// nil permits submission. Observing the target after a refusal does not establish who joined it.
+    func stoppedAnswer(after direct: String?) -> JoinAnswer? {
+        switch self {
+        case .go: return nil
+        case .stop(let reason): return JoinAnswer(direct, stop: reason)
+        case .alreadyJoined: return JoinAnswer(direct, stop: direct == nil ? .alreadyOn : .joined)
+        }
+    }
 }
 
 /// Read the user's live choice right before each join route (after a rescan, and before
@@ -271,8 +283,8 @@ enum JoinGate: Equatable, Sendable {
 /// link changes before the by-name route, and only an exclusion is logged as one.
 func joinGate(cancelled: Bool, excluded: Bool, recovered: Bool = false, onTarget: Bool, linkStop: JoinStop?) -> JoinGate {
     if cancelled || excluded { return .stop(.notWanted) }
-    if recovered { return .stop(.recovered) }
     if onTarget { return .alreadyJoined }
+    if recovered { return .stop(.recovered) }
     if let linkStop { return .stop(linkStop) }
     return .go
 }
@@ -401,7 +413,7 @@ func timedOutJoin(_ text: String) -> Bool {
 }
 
 /// One join, tried again after a pause when macOS refused it for a transient reason.
-/// `error` nil = joined; `tries` counts calls to `attempt`.
+/// `tries` counts submitted tries. A stop can carry a prior refusal or no answer at all.
 struct JoinOutcome: Equatable, Sendable {
     let error: String?
     let tries: Int
@@ -454,7 +466,7 @@ extension WiFiPath {
     /// never read as "moved".
     func retryStop(on latest: WiFiPath?) -> JoinStop? {
         guard let latest else { return .linkUnreadable }
-        if self == latest || !latest.associated { return nil }
+        if (self == latest && phoneName == latest.phoneName) || !latest.associated { return nil }
         return .movedAway
     }
 }
