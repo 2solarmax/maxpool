@@ -524,7 +524,8 @@ do {
     func link(fromTimeout: Bool, onPhone: Bool = false, associated: Bool = true, name: String?, saved: Bool = true) -> TrialLink {
         trialLink(fromTimeout: fromTimeout, onPhone: onPhone, associated: associated, currentName: name, target: home, onSavedNetwork: saved)
     }
-    check(link(fromTimeout: false, name: nil) == .target && trialReached(link: .target), "after a join that went through, off the phone counts as reached even with the name unreadable")
+    check(link(fromTimeout: false, name: nil) == .otherLink && !trialReached(link: .otherLink),
+          "after a join that went through, an associated link whose name cannot be read is not proven to be the target")
     check(link(fromTimeout: false, associated: false, name: nil) == .target && decide(link: .target, online: false, elapsed: 1, fromTimeout: false) == .watching,
           "after a join that went through, no link yet is not a fall back to the phone: the trial waits, as before")
     check(link(fromTimeout: false, name: car) == .otherLink, "after a join that went through, a different readable network is not the target")

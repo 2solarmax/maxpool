@@ -283,7 +283,7 @@ func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String,
               gate: () -> JoinGate = { .go }) -> JoinAnswer {
     var direct: String?
     switch gate() {
-    case .stop(let stop): route = "not sent"; return JoinAnswer(nil, stop: stop)
+    case .stop(let stop): return JoinAnswer(nil, stop: stop)   // nothing sent: the last route sent stays in the log
     case .alreadyJoined: route = "already on it"; return JoinAnswer(nil)
     case .go: break
     }

@@ -562,10 +562,10 @@ enum TrialLink: Equatable, Sendable {
 
 /// Classify the link for a Wi-Fi under trial.
 /// - On a phone hotspot: `.phone`.
-/// - After a join that went through: off the phone counts as the target, with or without
-///   a link, as before this change (the name can be unreadable, and Maxbar just asked for
-///   that network); only a readable name that is NOT the target, or the target's name
-///   without its saved security, is another network.
+/// - After a join that went through: no link yet counts as the target (the switch may still
+///   be settling, as before this change). An associated link counts only when it is proven
+///   to be the target by name and saved security; an unreadable name, another name, or the
+///   target's name without its saved security is another network.
 /// - After a join that timed out: only the target itself counts, proven by its name and
 ///   saved security (`onSavedNetwork`). No link is `.none`; anything else, an unreadable
 ///   name included, is another link.
@@ -573,7 +573,8 @@ func trialLink(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: 
                onSavedNetwork: Bool) -> TrialLink {
     if onPhone { return .phone }
     if !fromTimeout {
-        guard associated, let currentName else { return .target }
+        guard associated else { return .target }
+        guard let currentName else { return .otherLink }
         return currentName == target && onSavedNetwork ? .target : .otherLink
     }
     if !associated { return .none }

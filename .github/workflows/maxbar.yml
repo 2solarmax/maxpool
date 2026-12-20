@@ -205,6 +205,11 @@ jobs:
             '!associated || onLeftFor' \
             'true' \
             'the phone is not re-dialed over a network someone picked after a failed join'
+          # An associated link whose name cannot be read must never pass, or fail, as the target.
+          run_mutant unnamed-link-trusted "$H" \
+            'guard let currentName else { return .otherLink }' \
+            'guard let currentName else { return .target }' \
+            'an associated link whose name cannot be read is not proven to be the target'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \
