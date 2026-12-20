@@ -313,7 +313,13 @@ test('HTTP: only a complete model answer spends a due trial or grows a recovery 
   am.loadConfigProviders([{ name: 'glm-a', provider: 'zai', token: 'fixture-a', upstream }]);
   const proxy = await listen(t, createProxyServer(am, { upstream, proxy: { apiKey: 'fixture' }, queue: { enabled: false } }));
   const state = () => am.limitStatus(am.accounts[0]);
-  const teach = limit => am.restoreLimitState({ 'glm-a': { limit, provenLimit: 6, lastRefusalAt: Date.now() - 41 * 60_000 } });
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const teach = limit => {
+    const at = Date.now() - 41 * 60_000;
+    am.restoreLimitState({ 'glm-a': { limit, provenLimit: 6, lastRefusalAt: at, lastDecreaseAt: at } });
+    assert.equal(state().value, limit, 'the fixture restored the intended depth');
+  };
   const send = async kind => {
     response = kind;
     const res = await post(`${proxy}/v1/messages`, { ...message, stream: kind.startsWith('stream') });
@@ -340,13 +346,17 @@ test('HTTP: only a complete model answer spends a due trial or grows a recovery 
   await send('stream-answer');
   assert.deepEqual([state().learned, state().provenLimit], [7, 7]);
   for (const l of held) am.releaseAccount(l, { neutral: true });
+  clock += 45 * 60_000; // the new reduction must postdate the previous successful trial
   teach(1);
+  const baseline = am.acquireAccount({ profile: 'all' });
+  assert.ok(baseline, 'fill the reduced working depth so real HTTP requests can trial');
   for (const kind of invalid) {
     await send(kind);
     assert.equal(state().learned, 1, `${kind} is not a successful recovery`);
   }
   await send('answer');
   assert.equal(state().learned, 2);
+  am.releaseAccount(baseline, { neutral: true });
 });
 
 for (const route of ['native', 'translated']) {

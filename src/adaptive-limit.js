@@ -1,9 +1,7 @@
-// Local admission counts requests, not their scoring weights. Start is the initial
-// recovery target; only a successful extra lease can establish a higher one.
-// A refusal moves the working limit, never the high-water mark. No timer sends work.
-// A counted refusal gates admission for an hour. If an extra trial is refused, keep
-// the learned limit enforced until a successful trial, admitting only one extra lease
-// when the backoff is due. Otherwise only the hard cap and any configured ceiling apply.
+// Local admission counts requests, not scoring weights. Start is a recovery target,
+// not evidence that the depth still works after a cut. Only a completed extra lease
+// raises the working limit. Below the target or in trial backoff, elapsed time can
+// make a trial eligible, but cannot lift the gate or send work.
 import { createHash } from 'node:crypto';
 
 export const LIMIT_MODES = Object.freeze(['adaptive', 'off']);
@@ -99,7 +97,7 @@ export function trialJitterMs(name) {
 
 export function newLimitState(now) {
   return { value: null, provenLimit: null, firstUseAt: now, lastDecreaseAt: null, lastRefusalAt: null,
-    lastTrialAt: null, trialFailures: 0, decreaseSeq: 0, usedOk: 0 };
+    lastTrialAt: null, lastTrialRefusedAt: null, trialFailures: 0, burstSeq: 0, usedOk: 0 };
 }
 
 /** Clamp a learned value into the bounds in force (a changed start or ceiling applies at once). */
@@ -118,40 +116,57 @@ export function provenLimitOf(state, b) {
   return Math.max(inBounds(state?.provenLimit, b, b.start), b.start);
 }
 
-/** Gate on a recent counted refusal or an outstanding refused-trial backoff. */
-export function limitGated(state, now) {
-  return (state?.trialFailures > 0)
+export function limitRecovering(state, b) {
+  return state?.trialFailures > 0 || currentLimit(state, b) < provenLimitOf(state, b);
+}
+
+/** A lower learned depth stays binding until a real extra request succeeds. */
+export function limitGated(state, b, now) {
+  return limitRecovering(state, b)
     || (state?.lastRefusalAt != null && now - state.lastRefusalAt < LIMIT_DEFAULTS.gateMs);
 }
 
-// Only the regular interval is jittered. A refused trial waits exactly 60/120/240
-// minutes from the refusal; adding jitter there would exceed the four-hour cap.
-export function trialDueAt(state, name) {
-  const { trialEveryMs, trialBackoffMs } = LIMIT_DEFAULTS;
+// A refused trial waits exactly 60/120/240 minutes from its refusal. Below the recovery
+// target, a round of successes at the working depth brings the first trial forward to the
+// clean boundary; without one it waits the regular jittered interval. Elapsed time only
+// makes a trial eligible: it never lifts the gate or sends work.
+export function trialDueAt(state, b, name) {
+  const { recoverCleanMs, trialEveryMs, trialBackoffMs } = LIMIT_DEFAULTS;
   const base = Math.max(state.firstUseAt, state.lastRefusalAt ?? 0, state.lastTrialAt ?? 0);
-  return base + (state.trialFailures ? trialBackoffMs[Math.min(state.trialFailures, 3) - 1]
-    : trialEveryMs + trialJitterMs(name));
+  if (state.trialFailures) {
+    const retry = (state.lastTrialRefusedAt ?? base) + trialBackoffMs[Math.min(state.trialFailures, 3) - 1];
+    return Math.max(retry, (state.lastRefusalAt ?? 0) + recoverCleanMs);
+  }
+  if (currentLimit(state, b) < provenLimitOf(state, b) && state.usedOk >= currentLimit(state, b)) return base + recoverCleanMs;
+  return base + trialEveryMs + trialJitterMs(name);
 }
 
-// Even ungated, a burst proves nothing about the pending requests. Never let a
-// refusal increase the working depth or establish a higher recovery target.
-export function applyRefusal(state, b, { inFlight, factor, now, sameBurst, seq, trial, gated }) {
-  // `from` as reported: the limit that was in force (ungated: at least the start value).
-  const from = gated ? currentLimit(state, b) : Math.max(currentLimit(state, b), b.start);
+// A refusal of the extra lease fails the trial and leaves the limit where it is; a
+// baseline lease can only teach about the baseline. The first counted refusal of a
+// burst retires every other lease of that burst from learning.
+export function applyRefusal(state, b, { inFlight, factor, now, sameBurst, seq, trialLease }) {
+  const from = currentLimit(state, b);
+  if (sameBurst) return { from, to: from, decreased: false, trialFailed: false };
+  const trial = matchesTrial(state, from, trialLease);
   state.lastRefusalAt = now;
   state.usedOk = 0;
+  state.burstSeq = seq;
   if (trial) {
+    state.lastTrialAt = trialLease.startedAt;
+    state.lastTrialRefusedAt = now;
     state.trialFailures++;
     return { from, to: from, decreased: false, trialFailed: true };
   }
-  if (sameBurst) return { from, to: from, decreased: false, trialFailed: false };
-  const others = Math.max(0, (Number(inFlight) || 0) - 1);
-  const to = Math.max(b.floor, Math.floor(Math.min(from, others) * factor));
-  state.provenLimit = provenLimitOf(state, b);
-  state.value = to;
   state.lastDecreaseAt = now;
-  state.decreaseSeq = seq;
+  const others = Math.max(0, (Number(inFlight) || 0) - 1);
+  state.provenLimit = provenLimitOf(state, b);
+  state.value = Math.max(b.floor, Math.floor(Math.min(from, others) * factor));
   return { from, to: currentLimit(state, b), decreased: true, trialFailed: false };
+}
+
+function matchesTrial(state, limit, lease) {
+  return lease?.trial?.base === limit && lease.trial.seq === state.burstSeq
+    && lease.depthAtStart === limit + 1;
 }
 
 // Estimate uncached bytes from the fraction of input not read from cache.
@@ -186,32 +201,33 @@ export function latencyHold(state, ratio, now) {
   return state.busy.reduce((sum, x) => sum + x.cost, 0) / 10 > ratio * p10;
 }
 
-export function applySuccess(state, b, lease, now, ratio) {
+export function applySuccess(state, b, lease, now) {
   const limit = currentLimit(state, b);
-  if (!(lease.seq > state.decreaseSeq)) return null;
-  if (lease.trial) {
-    if (lease.trial.base !== limit || limit >= b.ceiling || lease.trial.seq !== state.decreaseSeq) return null;
-    state.provenLimit = limit + 1;
-    state.trialFailures = 0;
-  } else {
+  if (!(lease.seq > state.burstSeq)) return null;
+  if (!lease.trial) {
     recordLatency(state, lease, limit, now);
-    if (limit >= provenLimitOf(state, b) || lease.depthAtStart < limit - 1
-      || (state.lastRefusalAt != null && now - state.lastRefusalAt < LIMIT_DEFAULTS.recoverCleanMs)
-      || latencyHold(state, ratio, now)) return null;
-    if (++state.usedOk < limit) return null;
+    if (limit < provenLimitOf(state, b) && lease.depthAtStart === limit) {
+      state.usedOk = Math.min(limit, state.usedOk + 1);
+    }
+    return null;
   }
+  if (limit >= b.ceiling || !matchesTrial(state, limit, lease)) return null;
+  state.lastTrialAt = lease.startedAt;
+  state.lastTrialRefusedAt = null;
+  state.trialFailures = 0;
   state.usedOk = 0;
   state.busy = [];
   state.value = limit + 1;
+  state.provenLimit = Math.max(provenLimitOf(state, b), state.value);
   return state.value;
 }
 
 // Persist absolute anchors and the unfinished round. Never replay elapsed time,
 // transient lease IDs, latency samples, or a trial with an unknown outcome.
 export function exportLimit(state, b) {
-  const { firstUseAt, lastDecreaseAt, lastRefusalAt, lastTrialAt, trialFailures, usedOk } = state;
+  const { firstUseAt, lastDecreaseAt, lastRefusalAt, lastTrialAt, lastTrialRefusedAt, trialFailures, usedOk } = state;
   return { limit: currentLimit(state, b), provenLimit: provenLimitOf(state, b), firstUseAt,
-    lastDecreaseAt, lastRefusalAt, lastTrialAt, trialFailures, usedOk };
+    lastDecreaseAt, lastRefusalAt, lastTrialAt, lastTrialRefusedAt, trialFailures, usedOk };
 }
 
 export function importLimit(saved, now) {
@@ -223,5 +239,6 @@ export function importLimit(saved, now) {
   const value = posInt(saved.limit);
   return { ...newLimitState(firstUseAt), value, provenLimit: posInt(saved.provenLimit),
     lastDecreaseAt: ts(saved.lastDecreaseAt), lastRefusalAt, lastTrialAt,
-    trialFailures: posInt(saved.trialFailures) || 0, usedOk: Math.min(value - 1, posInt(saved.usedOk) || 0) };
+    lastTrialRefusedAt: ts(saved.lastTrialRefusedAt),
+    trialFailures: posInt(saved.trialFailures) || 0, usedOk: Math.min(value, posInt(saved.usedOk) || 0) };
 }
