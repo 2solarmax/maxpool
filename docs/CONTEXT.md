@@ -24,17 +24,25 @@ A worker restores its capacity ledger after every account source has loaded,
 so weeks saved before identity stamps stay with the provider that measured them.
 A name held by an account whose identity is not known yet, or by a configured
 provider that did not load, keeps its history waiting; it is bound when a holder
-of the same provider kind learns its identity. Another kind of account under that
-name never takes it. A replacement of the same kind cannot be told apart from a
-key rotation.
+of the same provider kind learns its identity. The kind expected for a name is
+saved with the ledger, so another kind of account under that name never takes it,
+before or after a restart. A replacement of the same kind cannot be told apart
+from a key rotation.
+One week that the laptop and the cloud both used is one quota shared by them.
+When either half is not proven to be the account's, the report withholds the pair:
+showing one half would read the tank at half its size and double the cost per
+token, with no marker on the row. Routing still reads its own ledger for that week.
 A linked window ends at its quota reset even when it started late. The first
 reading after a small refill is kept on the cycle, because sample thinning can
 drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud
 week that spans a refill on either side is marked as a refill when merged, so the
 router no longer divides summed tokens by a post-refill quota (it read 2.2× the
 tank); that merged week has no estimate in either view. A local refill week is still
-measured from its readings after the refill. A 2-9 point dip that is not a refill (a late
-reading) also withholds a merged week; re-measure if merged weeks go blank often. At 80 columns the price column outlives the summary
+measured from its readings after the refill. A fall of two points is always read as a
+refill, because a stray late reading and a small refill look the same in tokens and
+quota. That can withhold or slightly understate a window whose dip was not a refill
+(one late reading blanked a fully observed week); it never pairs two tanks. The rate of
+such dips is unmeasured. At 80 columns the price column outlives the summary
 columns, every legend line fits, and the legend names each marker, the first-week
 date and the 5h projection in both views.
 

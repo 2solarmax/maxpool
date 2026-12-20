@@ -17,7 +17,7 @@ function observed(c, win, closed) {
   const refillAt = Number.isFinite(c.refillAt) ? c.refillAt : r?.t;
   const exported = Number.isFinite(refillAt)
     ? [...(r && Number.isFinite(r.t) ? [r] : []), ...(c.samples || []).filter(s => s.t > refillAt)]
-    : c.samples;
+    : (c.samples || []);
   const { samples, refill: dropped } = afterRefill(exported);
   const first = samples[0], last = samples.at(-1);
   const total = closed ? c.tokens : c.tokensSoFar;

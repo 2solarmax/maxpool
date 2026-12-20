@@ -12,7 +12,7 @@ import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity
 import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
-import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
+import { CapacityLedger, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
 // A1: the ONE shared grant-scope answer (display, routing, claim and lift all read it).
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
@@ -6956,7 +6956,7 @@ export class AccountManager {
     const group = this.capacityGroupOf(a);
     // Only an identity-matched local member supplies local history for a report.
     // Placement retains its legacy alias lookup during this reporting change.
-    let local = [];
+    let local = [], localHeld = [];
     const names = new Set();
     for (const x of group.filter(y => !report || !y.remote)) {
       const name = x.remote?.remoteName || x.name;
@@ -6964,13 +6964,25 @@ export class AccountManager {
       if (names.has(name)) continue;
       names.add(name);
       const own = c => !report || this.capacityOwnedBy(x, c, name);
-      local = mergeCycles(local, this.capacity.closedCycles(name, window).filter(own));
+      const cycles = this.capacity.closedCycles(name, window);
+      local = mergeCycles(local, cycles.filter(own));
+      if (report) localHeld.push(...cycles.filter(c => !own(c)));
     }
-    let remote = [];
+    let remote = [], remoteHeld = [];
     for (const x of group) {
       if (!x.remote || !Array.isArray(x.remoteCycles?.[window])) continue;
       // A linked report counts only windows its own pool proved belong to the account.
       remote = mergeCycles(remote, x.remoteCycles[window].filter(c => !report || c.owned === true));
+      if (report) remoteHeld.push(...x.remoteCycles[window].filter(c => c.owned !== true));
+    }
+    // A week both pools used is one quota shared by them. If either half is not proven
+    // to be this account's, the other half is only part of what filled that quota, so
+    // the pair is withheld rather than shown as a whole week at half its size.
+    if (report) {
+      const overlaps = (c, held) => held.some(w => (w.axis ?? 'io') === (c.axis ?? 'io')
+        && Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS);
+      local = local.filter(c => !overlaps(c, remoteHeld));
+      remote = remote.filter(c => !overlaps(c, localHeld));
     }
     return mergeCycles(local, remote);
   }
@@ -6994,28 +7006,29 @@ export class AccountManager {
    *  binding cannot take it; the same kind under the same name cannot be told apart. */
   _bindCapacityIdentity({ pending = null } = {}) {
     const holder = name => this.accounts.find(x => !x.remote && x.name === name);
-    const identityFor = name => {
+    // A record created from now on belongs to the account holding its name.
+    this.capacity.identityFor = name => {
       const a = holder(name);
       return a ? this._capacityAccountIdentities(a)[0] ?? null : null;
     };
-    this.capacity.identityFor = identityFor;
-    // Each record remembers the kind of account that may claim its waiting history.
-    this._capacityExpectedKind = new Map();
     for (const name of this.capacity.accounts()) {
       const a = holder(name);
-      const kind = a ? cacheProvider(a) : (pending?.get(name) ?? null);
-      if (kind) this._capacityExpectedKind.set(name, kind);
-      // A record whose name nobody holds or expects stays unattributed for good, so a
-      // later account with that name cannot inherit its windows. A name held by an
-      // account whose identity is not known yet (a key that did not resolve at boot, a
-      // login without its account id), or configured but not loaded, waits for that identity.
-      this.capacity.bindIdentity(name, identityFor(name) || (kind ? null : 'unattributed'));
+      // The kind is recorded once per name, on the ledger, and survives a restart.
+      const kind = this.capacity.kindExpectedFor(name) ?? (a ? cacheProvider(a) : (pending?.get(name) ?? null));
+      if (kind) this.capacity.expectKind(name, kind);
+      // Only a holder of that kind may bind the name now. A record whose name nobody
+      // holds or expects stays unattributed for good, so a later account with that name
+      // cannot inherit its windows. A name held by an account whose identity is not
+      // known yet, by another kind of account, or only expected from the config, waits.
+      const fits = a && cacheProvider(a) === this.capacity.kindExpectedFor(name);
+      const identity = fits ? this._capacityAccountIdentities(a)[0] : null;
+      this.capacity.bindIdentity(name, identity || (kind ? null : 'unattributed'));
     }
   }
 
   _bindWaitingCapacityName(name) {
     const a = this.accounts.find(x => !x.remote && x.name === name);
-    const id = a && cacheProvider(a) === this._capacityExpectedKind?.get(name) ? this._capacityAccountIdentities(a)[0] : null;
+    const id = a && cacheProvider(a) === this.capacity.kindExpectedFor(name) ? this._capacityAccountIdentities(a)[0] : null;
     if (id) this.capacity.bindIdentity(name, id);
   }
 

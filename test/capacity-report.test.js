@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
 import { AccountManager, expectedCapacityProviders } from '../src/account-manager.js';
 import { CapacityLedger, afterRefill, mergeCycles, tankStatsFromCycles } from '../src/capacity-ledger.js';
+import { capacityReport } from '../src/capacity-report.js';
 import { TUI } from '../src/tui.js';
 import { reportStats } from '../src/capacity-report.js';
 
@@ -473,10 +474,94 @@ test('history waits for an identity that was not known at boot', () => {
   assert.match(page(otherKind).find(l => l.includes('glm ')), /unproven/);
   assert.equal(otherKind.capacity.exportCycles('glm', 'wk', 12, c => otherKind.capacityOwnedBy(otherKind.accounts[0], c))[0].owned, false,
     'and the waiting history is not exported as its own');
-  otherKind.removeAccount(0);
-  otherKind.upsertRuntimeAccount({ name: 'glm', type: 'provider', provider: 'zai', authToken: 'fixture-key', upstream: 'https://z.ai', profiles: ['all'] });
-  assert.match(page(otherKind).find(l => l.includes('glm ')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the expected kind still claims it afterwards');
+  // The expectation survives a restart: a later boot finds the Kimi account holding the
+  // name, restored from its saved entry the way the worker restores providers.
+  const restarted = new AccountManager([], 0.9);
+  restarted.restoreRuntimeProviders([{ name: 'glm', type: 'provider', provider: 'kimi', authToken: 'fixture-kimi', upstream: 'https://kimi', profiles: ['all'] }]);
+  restarted.restoreCapacityState(otherKind.capacity.serialize());
+  assert.equal(restarted.capacity.identityOf('glm'), null, 'a restart does not bind the week to the other kind');
+  assert.match(page(restarted).find(l => l.includes('glm ')), /unproven/);
+  assert.equal(restarted.capacity.exportCycles('glm', 'wk', 12, c => restarted.capacityOwnedBy(restarted.accounts[0], c))[0].owned, false);
+  restarted.removeAccount(0);
+  restarted.upsertRuntimeAccount({ name: 'glm', type: 'provider', provider: 'zai', authToken: 'fixture-key', upstream: 'https://z.ai', profiles: ['all'] });
+  assert.match(page(restarted).find(l => l.includes('glm ')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the expected kind still claims it afterwards');
   // A non-array config value is ignored, as every other reader ignores it.
   const pendingMap = expectedCapacityProviders({}, null, [{ name: 'glm', provider: 'zai' }, null, { name: 'x' }]);
   assert.deepEqual([...pendingMap], [['glm', 'glm']]);
+});
+
+// One account used from both the laptop and the cloud in the same weeks. Each pool used
+// 4B of a week that reached 100%, so the whole tank is 8B.
+function sharedWeeks(cloudCycles) {
+  const am = new AccountManager([{ name: 'local', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
+  for (let k = 3; k >= 1; k--) {
+    const end = now - (k - 1) * week;
+    am.accrueCapacity(0, { input: 4e9 }, end - week);
+    am.capacity.closeCycle('local', 'wk', end, { resetAt: end, finalUtilization: 1 });
+  }
+  am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
+    cycles: { wk: cloudCycles }, open: {} }] } });
+  const [row] = am.capacityRows([0, 1]);
+  return { report: capacityReport(am, row, 'wk'), placement: am.capacityTank(row.index, 'wk').avg };
+}
+const cloudWeek = k => {
+  const end = now - (3 - k) * week;
+  return { axis: 'all', startedAt: end - week, endedAt: end, resetAt: end, complete: true, tokens: 4e9, finalUtilization: 1, disabledDuring: false };
+};
+
+test('a shared week whose other half is not proven is withheld, never shown at half size', () => {
+  const whole = sharedWeeks([1, 2, 3].map(k => ({ ...cloudWeek(k), owned: true })));
+  assert.equal(whole.report.stats.last, 8e9);
+  assert.equal(whole.report.stats.n, 3);
+  assert.equal(whole.report.stats.mergedCount, 3);
+  // An older cloud sends no flag; a week open at the upgrade sends false.
+  for (const owned of [undefined, false]) {
+    const part = sharedWeeks([{ ...cloudWeek(3), owned }, { ...cloudWeek(2), owned: true }, { ...cloudWeek(1), owned: true }]);
+    assert.equal(part.report.stats.n, 2, `owned ${owned}: only whole weeks count`);
+    assert.equal(part.report.stats.last, 8e9, `owned ${owned}: the laptop's 4B is never read as the whole tank`);
+    assert.equal(part.placement, 8e9, 'routing still reads the whole week from its own ledger');
+  }
+  // The other direction: the cloud's half is proven and the laptop's is not. This week was
+  // saved before owner stamps under a name that no identified account held at the upgrade.
+  const old = new CapacityLedger();
+  old.accrue('legacy', { input: 4e9 }, now - week, ['wk']);
+  old.closeCycle('legacy', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  const mirrorOnly = new AccountManager([], 0.9);
+  mirrorOnly.restoreCapacityState(old.serialize());
+  mirrorOnly.addAccount({ name: 'legacy', type: 'oauth', provider: 'codex', accountUuid: 'u1' });
+  assert.equal(mirrorOnly.capacityOwnedBy(mirrorOnly.accounts[0], mirrorOnly.capacity.closedCycles('legacy', 'wk')[0]), false,
+    'precondition: the laptop half is not this account\'s proven history');
+  mirrorOnly.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
+    cycles: { wk: [{ ...cloudWeek(3), owned: true }] }, open: {} }] } });
+  const [row] = mirrorOnly.capacityRows([0, 1]);
+  assert.equal(capacityReport(mirrorOnly, row, 'wk').stats, null, 'the cloud half alone is not a whole week either');
+});
+
+test('a refill reading is never second-guessed, and a week without readings does not crash', () => {
+  const samples = readings => readings.map(([u, tokens], i) => ({ t: now - week + (i + 1) * 3600e3, tokens, util: u }));
+  const last = list => list.at(-1);
+  const closedWeek = list => ({ axis: 'all', startedAt: now - week, endedAt: now, resetAt: now, complete: true,
+    tokens: last(list).tokens, finalUtilization: last(list).util, samples: list });
+  const near = (a, b) => Math.abs(a - b) <= b * 0.05;
+  // A reading two points under the last one is read as a refill. A stray late reading
+  // looks the same as a small refill in tokens and quota, so the safe reading wins: the
+  // window is withheld, never paired across a refill and overstated.
+  assert.equal(reportEstimate(closedWeek(samples([[0, 0], [0.9, 9e9], [0.88, 9.1e9]])), 'wk'), null, 'withheld');
+  // A small refill followed by readings that climb past the pre-refill level is still a refill.
+  assert.equal(reportEstimate(closedWeek(samples([[0, 0], [0.9, 9e9], [0.05, 9e9], [0.3, 11.5e9]])), 'wk'), 1e10);
+  assert.ok(near(reportEstimate(closedWeek(samples([[0, 0], [0.5, 5e9], [0.48, 5e9], [0.52, 5.2e9], [0.1, 5.4e9], [0.4, 8.4e9]])), 'wk'), 1e10), 'the latest refill wins');
+  // An older export can carry a whole window with no readings at all.
+  assert.equal(reportEstimate({ axis: 'all', startedAt: now - week, endedAt: now, resetAt: now, complete: true,
+    tokens: 4e9, finalUtilization: 1, windowStartedAt: now - week }, 'wk'), 4e9, 'the closing quota still measures it');
+  // The writer keeps the first reading after a small refill, as before.
+  const am = new AccountManager([{ name: 'late', type: 'oauth', accountUuid: 'late' }], 0.9);
+  am.accrueCapacity(0, { input: 1 }, now - week);
+  am.capacity.openCycle('late', 'wk').windowStartedAt = now - week;
+  [[0, 0], [0.4, 4e9], [0.35, 4.05e9], [0.38, 4.35e9], [0.5, 5.55e9]].forEach(([u, tokens], i) => {
+    am.capacity.openCycle('late', 'wk').tokensSoFar = tokens;
+    am.capacity.noteUtilizationObserved(now - week + (i + 1) * 60e3, [{ name: 'late', window: 'wk', utilization: u }]);
+  });
+  assert.equal(am.capacity.exportOpenCycle('late', 'wk').refillReading.util, 0.35);
 });

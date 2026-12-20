@@ -47,6 +47,12 @@ export const SCHEMA_VERSION = 5;
 const READABLE_SCHEMAS = new Set([3, 4, 5]);
 export const AXIS_ALL = 'all';
 
+// A fall of this many points between neighbouring readings is treated as a refill; one
+// point is vendor rounding. A stray late reading can fall this far too. Treating it as a
+// refill only withholds or slightly understates a window, while treating a real refill as
+// a stray reading would pair two tanks and overstate capacity, so the reading is never
+// second-guessed. Used by the report and by the writer that keeps a refill reading.
+export const REFILL_DROP = 0.02;
 // Samples kept per cycle. Beyond the cap the series is thinned to evenly spaced points.
 const MAX_SAMPLES_PER_CYCLE = 64;
 // A slope is only taken across a utilization move at least this wide (vendors report
@@ -97,7 +103,7 @@ function demote(c) {
 
 
 // Concurrent-cycle tolerance for merging two pools' histories of the SAME account window.
-const MERGE_TOLERANCE_MS = 10 * 60_000;
+export const MERGE_TOLERANCE_MS = 10 * 60_000;
 
 /** Model family tag for the recorded (not yet used) per-model accrual breakdown. */
 export function capacityModelFamily(model) {
@@ -121,7 +127,7 @@ export function median(arr) {
  *  drop itself, so the writer also keeps the first reading after it (`refillReading`). */
 export function afterRefill(samples) {
   const all = Array.isArray(samples) ? samples : [];
-  const drop = all.findLastIndex((s, i) => i > 0 && s?.util <= all[i - 1]?.util - 0.02 + 1e-9);
+  const drop = all.findLastIndex((s, i) => i > 0 && s?.util <= all[i - 1]?.util - REFILL_DROP + 1e-9);
   return drop > 0 ? { samples: all.slice(drop), refill: true } : { samples: all, refill: false };
 }
 
@@ -267,7 +273,7 @@ export function tankStatsFromCycles(cycles, window, { readFloor = null, ignoreCe
   };
 }
 
-const cycleKey = (c) => c.resetAt ?? c.endedAt;
+export const cycleKey = (c) => c.resetAt ?? c.endedAt;
 
 /** Union two pools' closed-cycle histories for ONE account. A window both pools saw
  *  (resetAt within ±10 min) is ONE vendor window that each pool measured from its OWN
@@ -386,6 +392,7 @@ export class CapacityLedger {
       for (const [name, rec] of Object.entries(payload.accounts || {})) {
         const a = { ses: { open: null, closed: [] }, wk: { open: null, closed: [] }, days: {} };
         if (typeof rec.identity === 'string') a.identity = rec.identity;
+        if (typeof rec.expectedKind === 'string') a.expectedKind = rec.expectedKind;
         for (const w of ['ses', 'wk']) {
           if (rec[w]?.open) a[w].open = JSON.parse(JSON.stringify(rec[w].open));
           // Tokens restored without an owner may belong to an earlier account with this name.
@@ -440,6 +447,7 @@ export class CapacityLedger {
         days: Object.fromEntries(Object.entries(rec.days).map(([d, v]) => [d, { ...v }])),
         ...(rec.cacheHistory ? { cacheHistory: structuredClone(rec.cacheHistory) } : {}),
         ...(rec.identity ? { identity: rec.identity } : {}),
+        ...(rec.expectedKind ? { expectedKind: rec.expectedKind } : {}),
       };
     }
     const ownerCache = Object.fromEntries([...this._ownerCache].map(([key, history]) => [key, structuredClone(history)]));
@@ -454,6 +462,16 @@ export class CapacityLedger {
   }
 
   identityOf(name) { return this._accounts.get(name)?.identity ?? null; }
+
+  /** The kind of account that may claim a name's waiting history. Set once, when the
+   *  name is first seen waiting; it travels with the saved ledger, so the rule holds
+   *  after a restart even if a different kind of account then holds the name. */
+  expectKind(name, kind) {
+    const rec = this._accounts.get(name);
+    if (rec && typeof kind === 'string' && !rec.expectedKind) rec.expectedKind = kind;
+  }
+
+  kindExpectedFor(name) { return this._accounts.get(name)?.expectedKind ?? null; }
 
   _rec(name) {
     let r = this._accounts.get(name);
@@ -780,7 +798,7 @@ export class CapacityLedger {
       const lastS = open.samples[open.samples.length - 1];
       // Reports only: a smaller refill (two points or more) stays in the samples, where
       // thinning can drop it. Keep its first reading so a report never pairs two tanks.
-      if (lastS && lastS.util - m.utilization >= 0.02 - 1e-9) {
+      if (lastS && lastS.util - m.utilization >= REFILL_DROP - 1e-9) {
         open.refillReading = { t: at, tokens: open.tokensSoFar, util: m.utilization };
       }
       if (!lastS || lastS.util !== m.utilization) {
