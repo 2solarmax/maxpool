@@ -351,10 +351,10 @@ export async function acknowledgeCapacityDrains(ledger, ids, statePath = getStat
  * Every other value stays as the disk has it, so a save never undoes a change made
  * elsewhere (a hand edit, another terminal) to a setting this action did not touch.
  */
-export function applySettingsChange(diskConfig, { scheduler, providers, top, ui } = {}) {
+export function applySettingsChange(diskConfig, { scheduler, providers, top, ui, perPerson } = {}) {
   // Every current terminal field is a scalar. An undefined value would silently
   // remove the saved key when serialized, so reject it before mutating anything.
-  for (const fields of [scheduler, top, ui, ...Object.values(providers || {})]) {
+  for (const fields of [scheduler, top, ui, perPerson, ...Object.values(providers || {})]) {
     if (fields && Object.values(fields).includes(undefined)) throw new TypeError('Missing setting value');
   }
   if (scheduler || providers) {
@@ -366,6 +366,13 @@ export function applySettingsChange(diskConfig, { scheduler, providers, top, ui 
   }
   for (const [key, value] of Object.entries(top || {})) diskConfig[key] = value;
   if (ui) diskConfig.ui = { ...diskConfig.ui, ...ui };
+  // routing.perPerson fields the terminal names (the sharing policy, the switch), merged
+  // into the block as it is: every other per-person setting stays as written.
+  if (perPerson) {
+    const routing = diskConfig.routing && typeof diskConfig.routing === 'object' && !Array.isArray(diskConfig.routing) ? diskConfig.routing : {};
+    const block = routing.perPerson && typeof routing.perPerson === 'object' && !Array.isArray(routing.perPerson) ? routing.perPerson : {};
+    diskConfig.routing = { ...routing, perPerson: { ...block, ...perPerson } };
+  }
   return diskConfig;
 }
 

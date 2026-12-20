@@ -16,6 +16,12 @@
 
 ---
 
+## 2026-12-20 — selectable account sharing (development branch)
+
+The account sharing policy controls how automatic rows are allocated between callers.
+A terminal assignment is independent of the selected policy. Keep the existing routing
+behavior until a policy or assignment is explicitly selected. See README for the controls.
+
 ## 2026-12-18 — unreadable images in a replayed transcript
 
 A transcript scrubber can rewrite part of the BASE64 of a screenshot stored in a tool result, so the
