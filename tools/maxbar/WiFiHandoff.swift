@@ -694,6 +694,14 @@ func noInternetReturn(provenTarget: Bool, ssid: String) -> ReturnToPhone {
     ReturnToPhone(leftFor: provenTarget ? ssid : nil)
 }
 
+/// Whether a join whose last try failed is a late success because the Mac is on the target
+/// now. Not after a timeout: the association may still be Maxbar's own and finishing, so it
+/// keeps its own trial (which records when it first sees the target, and owns the way back).
+func lateSuccessAfterFailure(error: String?, onTarget: Bool) -> Bool {
+    guard let error, !timedOutJoin(error) else { return false }
+    return onTarget
+}
+
 /// Whether the Mac may dial from the network a trial ended on: the Mac proven on it, and the
 /// join Maxbar's own (it answered success, or timed out). A late success after a refusal may
 /// be someone's pick of that network, so it never owns the way back from it.

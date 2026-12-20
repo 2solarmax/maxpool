@@ -698,6 +698,12 @@ do {
     check(JoinGate.go.stoppedAnswer(after: tmpErr) == nil && JoinGate.stop(.recovered).stoppedAnswer(after: tmpErr) == JoinAnswer(tmpErr, stop: .recovered),
           "only a permitted fallback is sent and recovery keeps the last response")
 
+    // The last look after a failed try: a refusal on the target is a late success; a timeout keeps its own trial.
+    check(lateSuccessAfterFailure(error: tmpErr, onTarget: true) && !lateSuccessAfterFailure(error: tmpErr, onTarget: false),
+          "a refusal followed by the Mac on the target is a late success")
+    check(!lateSuccessAfterFailure(error: cwTimeout, onTarget: true) && !lateSuccessAfterFailure(error: nil, onTarget: true),
+          "a timed-out join seen on the target keeps its own trial and the way back")
+
     // Already on the target after a sent try: a late success, with the refusal kept.
     var lateAnswers = [JoinAnswer(tmpErr), JoinAnswer(nil, stop: .alreadyOn)].makeIterator()
     let (lateOutcome, lateStop) = joinRetryingTransient(attempt: { lateAnswers.next()! }, pause: {}, stillWanted: { nil })

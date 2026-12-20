@@ -1266,7 +1266,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     })
                 // A switch can finish after the last try answered: look once more before
                 // judging the join failed.
-                if result.stop == nil, result.outcome.error != nil, onSavedNetwork(ssid) {
+                if result.stop == nil, lateSuccessAfterFailure(error: result.outcome.error, onTarget: onSavedNetwork(ssid)) {
                     result.stop = .joined
                 }
                 return (result, route)
