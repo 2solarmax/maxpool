@@ -123,6 +123,21 @@ test('a new refusal overwrites the limit', () => {
   settle(am, held);
 });
 
+test('refusals that land while the row is benched keep the first limit: one burst is one cut', () => {
+  const am = manager([glm('g1')]);
+  const a = am.accounts[0];
+  const held = refuse(am, 5);   // six running: the first refusal teaches 5
+  assert.equal(a.providerCap, 5);
+  // The rest of the burst is refused while the row is still benched, one at a time: each
+  // refusal is read before its lease is released, so in-flight goes 5, 4, 3, 2, 1.
+  for (const l of held) {
+    am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+    am.releaseAccount(l, { status: 429, error: 'rate_limited' });
+    assert.equal(a.providerCap, 5, `still 5 with ${a.inFlight} running`);
+  }
+  assert.equal(a.inFlight, 0, 'fixture: the whole burst is refused');
+});
+
 test('a limit with no refusal for an hour is forgotten', () => {
   const am = manager([glm('g1')]);
   const [running] = refuse(am, 1);
