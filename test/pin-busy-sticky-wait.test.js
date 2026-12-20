@@ -25,12 +25,25 @@ test('a warm conversation waits out a busy refusal on its cloud account instead 
   });
   const { am, port, cleanup } = await bootLink(remote);
   try {
+    // Two real queue holds among 18 requests. Charging the busy retry as a third
+    // would cross the short band once both turns finish. No real queue sleeps.
+    let now = Date.now() - 2000;
+    am.routingService.now = () => now;
+    for (let i = 0; i < 16; i++) am.routingService.begin().finish('completed');
+    for (let i = 0; i < 2; i++) {
+      const trace = am.routingService.begin();
+      trace.wait(); now += 1000; trace.finish('completed');
+    }
+    am.routingService.now = Date.now;
     const body = bigBody(260_000, true);
     const r1 = await post(port, body);
     assert.equal(r1.status, 200);
     const r2 = await post(port, body);
     assert.equal(r2.status, 200, r2.text.slice(0, 200));
     assert.deepEqual(remote.hits, [warm, warm, warm], `turn 2 retried the same cloud account: ${remote.hits.join(', ')}`);
+    const recent = am.routingService.recent();
+    assert.equal(recent.state, 'ok', 'the busy retry is not a third capacity wait');
+    assert.deepEqual([recent.requests, recent.queuedRequests, recent.stickyWaited], [20, 3, 1]);
     const row = am.accounts.find(a => a.name === `${warm} ☁`);
     assert.ok(!(row.cooldownUntil > Date.now()), 'busy is not a cooldown');
     assert.equal(row.consecutiveFailures, 0, 'no failure streak');

@@ -417,6 +417,44 @@ function headroomSpan(r) {
   return span < 60_000 ? '<1m' : Math.round(span / 60_000) + 'm';
 }
 
+function waitDuration(ms) {
+  return Number.isFinite(ms) && ms > 0 ? ` (≤${ms < 1000 ? ms + 'ms' : Math.ceil(ms / 1000) + 's'})` : '';
+}
+
+// Older workers and stored hours have totals but no reasons. Don't guess why they waited.
+function waitBreakdown(r, pending = false) {
+  const free = pending ? r.capacityPending : r.capacityWaited;
+  const own = pending ? r.stickyPending : r.stickyWaited;
+  const total = pending ? r.pending : r.queuedRequests;
+  if (![free, own, total].every(Number.isSafeInteger) || free < 0 || own < 0 || free + own > total) return [];
+  const parts = [];
+  const add = (n, reason, ms) => {
+    if (!n) return;
+    parts.push(`${n} ${pending ? 'waiting' : 'waited'} ${reason}${waitDuration(ms)}`);
+  };
+  add(free, (pending ? r.networkPending : r.networkWaited) ? 'in queue' : 'for a free account',
+    pending ? r.capacityOldestMs : r.capacityLongestMs);
+  add(own, 'for their own account', pending ? r.stickyOldestMs : r.stickyLongestMs);
+  return parts;
+}
+
+function finishedWaitOptions(r, time) {
+  const total = `${r.queuedRequests} of ${r.requests} waited`;
+  const reasons = waitBreakdown(r);
+  const queueReason = r.networkWaited ? 'in queue' : 'for a free account';
+  if (reasons.length === 2) {
+    return [[total, ...reasons], reasons,
+      [`${r.capacityWaited} waited ${queueReason} · ${r.stickyWaited} for their own`],
+      [`${r.queuedRequests} waited: ${r.capacityWaited} ${r.networkWaited ? 'queued' : 'free'} · ${r.stickyWaited} own`], [total]];
+  }
+  if (reasons.length && r.capacityWaited + r.stickyWaited === r.queuedRequests) {
+    const reason = r.stickyWaited ? 'for their own account' : queueReason;
+    return [[`${total} ${reason}${waitDuration(r.longestWaitMs)}`], reasons,
+      [`${total} ${reason}`], [`${r.queuedRequests} waited ${reason}`], [total]];
+  }
+  return r.queuedRequests ? [[total, `longest ≤${time(r.longestWaitMs)}`], [total]] : [[total]];
+}
+
 /** Fit a line to exactly w columns: truncate if too long, pad if too short. */
 /** Truncate only when too wide (no padding) — for header lines. */
 function truncLine(s, w) {
@@ -1885,26 +1923,45 @@ export class TUI {
     const aged = age > 60_000 ? ` ${dim(Math.round(age / 60_000) + 'm old')}` : '';
     const time = n => !Number.isFinite(n) ? '—' : n < 1000 ? n + 'ms' : n < 60_000 ? (n / 1000).toFixed(n < 10_000 ? 1 : 0) + 's' : Math.round(n / 60_000) + 'm';
     const label = `${dim('[' + headroomSpan(r) + ']')}`;
+    const oldest = waitDuration(r.oldestWaitMs);
+    let pending = r.pending ? `${r.pending} waiting, oldest ${time(r.oldestWaitMs)}` : '';
+    // A hold placed for a network recovery is not a wait for an account.
+    if (r.pending && r.networkPending) pending = `${r.pending} waiting in queue${oldest}`;
+    if (r.stickyPending && r.stickyPending + r.capacityPending === r.pending) {
+      const held = waitBreakdown(r, true);
+      if (held.length === 1) pending = held[0];
+      if (held.length === 2) pending = `${r.pending} waiting: ${r.capacityPending} ${r.networkPending ? 'in queue' : 'free'}${waitDuration(r.capacityOldestMs)} · ${r.stickyPending} own`;
+    }
     if (r.state === 'quiet') {
       // Quiet still says what is held right now (a hold is direct evidence at any volume), carries
       // the span, and says how many workers reported no headline.
       const bits = [];
-      if (r.pending) bits.push(`${r.pending} waiting, oldest ${time(r.oldestWaitMs)}`);
+      if (pending) bits.push(pending);
       if (missing > 0) bits.push(`${missing} not reporting`);
       const inner = bits.length ? ' · ' + bits.join(' · ') : '';
       const on = worst === report[0] ? '' : ` ${dim('on ' + worst.name)}`;
-      return truncLine(` ${dim('Headroom')}  ${dim('— (little traffic' + inner + ')')}  ${label}${on}`, W);
+      const line = ` ${dim('Headroom')}  ${dim('— (little traffic' + inner + ')')}  ${label}${on}`;
+      // A low-volume window still names why its finished requests waited.
+      const extra = !pending && r.queuedRequests ? finishedWaitOptions(r, time).find(o => vw(line + '  ' + o.join(' · ')) <= W) : null;
+      return truncLine(extra ? line + '  ' + extra.join(' · ') : line, W);
     }
-    const parts = [(r.pending ? `${r.pending} waiting, oldest ${time(r.oldestWaitMs)}` : ''),
-      `${r.queuedRequests || 0} of ${r.requests || 0} waited`,
-      (r.queuedRequests ? `longest ≤${time(r.longestWaitMs)}` : ''),
-      (r.capacityDenied ? `${r.capacityDenied} refused` : '')].filter(Boolean);
     const text = { ok: green('Keeping up'), tight: yellow('Getting tight'), short: red('Short of accounts') }[r.state];
     const head = { ok: green('Headroom'), tight: yellow('Headroom'), short: red('Headroom') }[r.state];
-    const build = () => ` ${head}  ${text}  ${label}${aged}  ${parts.join(' · ')}${where}`;
-    // Keep the state and what is waiting; shed the least urgent figures when the terminal is narrow.
-    while (parts.length > 1 && vw(build()) > W) parts.pop();
-    return truncLine(build(), W);
+    const prefix = ` ${head}  ${text}  ${label}${aged}  `;
+    const refused = r.capacityDenied ? `${r.capacityDenied} refused` : '';
+    const build = (...more) => prefix + [pending, refused, ...more].filter(Boolean).join(' · ') + where;
+    // The state and what is waiting stay; the finished-wait figures take the widest form that fits.
+    for (const option of finishedWaitOptions(r, time)) if (vw(build(...option)) <= W) return build(...option);
+    if (!pending && !refused) return truncLine(build(`${r.queuedRequests} of ${r.requests} waited`), W);
+    if (vw(build()) <= W) return build();
+    // Reserve room for refusals and the worker's name before shortening the hold phrase.
+    const tail = (refused ? ` · ${refused}` : '') + where;
+    const budget = W - vw(prefix + tail);
+    if (!pending || budget < 1) return truncLine(prefix + refused + where, W);
+    const waiting = `${r.pending} waiting`;
+    const reason = r.stickyPending === r.pending ? ' for own' : r.networkPending ? ' in queue' : '';
+    const shorter = [`${waiting}${reason}${oldest}`, `${waiting}${oldest}`, waiting];
+    return prefix + (shorter.find(p => vw(p) <= budget) ?? truncLine(waiting, budget)) + tail;
   }
 
   /** The Claude row with the lowest cache share in the window (enough volume only). */
@@ -4795,8 +4852,10 @@ export class TUI {
           + (r.state === 'quiet' ? ' · ' + number(r.requests) + ' of ' + CAPACITY_BANDS.minRequests + ' requests needed' : '')));
         lines.push(' Waited ' + number(r.queuedRequests) + ' of ' + number(r.requests) + ' requests (' + share(r.queuedRequests, r.requests)
           + ')   Longest wait ' + le(r.longestWaitMs, r.requests) + '   p95 ' + le(r.waitP95Ms, r.requests));
+        for (const reason of waitBreakdown(r)) lines.push('   ' + reason);
         lines.push(' Waiting now ' + number(r.pending) + (r.pending ? '   Oldest ' + time(r.oldestWaitMs) : '')
           + '   Refused ' + number(r.capacityDenied) + '   Refused after waiting ' + number(r.refusedAfterWait));
+        for (const reason of waitBreakdown(r, true)) lines.push('   ' + reason);
         lines.push(dim(' Requests, not sessions. Wait = held by the router, not model speed.'));
         lines.push('');
       }
@@ -4808,6 +4867,7 @@ export class TUI {
       lines.push(' Queue wait  p90 ≤' + time(m.waitP90Ms) + '   p95 ≤' + time(m.waitP95Ms)
         + '   Queued ' + number(m.queuedRequests));
       if (m.queuedRequests > 0) lines.push(' Among queued requests  p95 ≤' + time(m.queuedWaitP95Ms));
+      for (const reason of waitBreakdown(m)) lines.push('   ' + reason);
       lines.push(' Serving ' + number(m.serving) + '   Peak requests ' + number(m.peakServing)
         + '   Peak identified sessions ' + number(m.peakSessions));
       lines.push(' Capacity denials ' + number(m.capacityDenied) + '   Input served from cache ' + share(m.cachedInputTokens, m.inputTokens));
@@ -4855,6 +4915,9 @@ export class TUI {
       if (report.recent) {
         const B = CAPACITY_BANDS, pct = n => Math.round(n * 100) + '%';
         lines.push('', bold(' How headroom is judged'));
+        // Only a report built with reason accounting can promise this; an older worker's
+        // headline still counts every wait, so it keeps the wording that matches it.
+        if (r.waitReasons) lines.push(dim(' Waiting only for a chat’s own account does not count against headroom'));
         lines.push(dim(' Tight: ' + pct(B.tightWaitedShare) + ' or more of requests waited over ' + time(B.notableWaitMs) + ', any refusal, a request held '
           + time(B.tightOldestMs) + ' or more, or the slowest 5% of waited requests over ' + time(B.tightQueuedP95Ms) + '.'));
         lines.push(dim(' Short: ' + pct(B.shortWaitedShare) + ' or more waited over ' + time(B.notableWaitMs) + ', ' + pct(B.shortDeniedShare) + ' or more refused, or a request held '
