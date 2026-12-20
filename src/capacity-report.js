@@ -121,21 +121,24 @@ const currencyMark = currency => currency === 'USD' ? '$' : currency === 'EUR' ?
 
 export function capacityBilling(config, am, row) {
   const a = am.accounts[row.index];
-  // Terms can be recorded for the row itself (a linked row reads only this machine's
-  // registry for that link) or for any local member of the identity, in table order. The
-  // first member with a current term stands for the account, else the first with any.
-  // A linked pool's own plan is never read.
-  const members = [a, ...row.group.map(i => am.accounts[i])].filter((x, i, all) => x && (x === a || !x.remote) && all.indexOf(x) === i);
+  // The viewing machine's current registry entry for this link takes precedence.
+  // Otherwise reconcile all local aliases. Never choose between conflicting prices
+  // by row order, or collapse multiple subscriptions on a single account.
   const today = new Date().toISOString().slice(0, 10);
-  // A member whose terms include a current one wins over one holding only ended terms.
-  const found = members.map(x => ({ x, terms: subscriptionTermsFor(config, x) })).filter(m => m.terms.length);
-  const pick = found.find(m => m.terms.some(t => !t.endsOn || t.endsOn >= today)) || found[0];
-  const terms = pick?.terms || [];
-  const local = pick?.x || a;
-  const active = terms.filter(t => !t.endsOn || t.endsOn >= today);
-  if (active.length > 1) return { plan: 'Multiple plans' };
-  if (terms.length && !active.length) return { plan: 'Ended' };
-  if (active.length) {
+  const lookup = x => {
+    const terms = subscriptionTermsFor(config, x);
+    return { x, terms, active: terms.filter(t => !t.endsOn || t.endsOn >= today) };
+  };
+  const linked = a.remote ? lookup(a) : null;
+  const sources = linked?.active.length ? [linked] : row.group.map(i => am.accounts[i]).filter(x => !x.remote).map(lookup);
+  const current = sources.filter(m => m.active.length);
+  const signatures = new Set(current.map(({ active: [t] }) => JSON.stringify([
+    t.price, t.currency, t.cadence, t.billingMonths, t.endsOn, t.nextRenewal, isRenewalQuote(t),
+  ])));
+  if (current.some(m => m.active.length > 1) || signatures.size > 1) return { plan: 'Multiple plans' };
+  if (current.length) {
+    const { x, active } = current[0];
+    const local = x.remote ? null : x;
     const { price, cadence, currency, billingMonths } = active[0];
     const period = periods[cadence] || (billingMonths > 0 && [billingMonths, `${billingMonths}mo`]);
     if (!period || !currency || price == null) return { plan: (cadence || 'Plan') + ' ?' };
@@ -146,6 +149,7 @@ export function capacityBilling(config, am, row) {
     return { plan: `${tier}${renewal}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, renewal: !!renewal,
       foreign: currency !== 'USD' };
   }
+  if (linked?.terms.length || sources.some(m => m.terms.length)) return { plan: 'Ended' };
   // Legacy local settings are monthly estimates, not evidence of a linked invoice.
   if (a.remote || !isClaudeOAuthAccount(a) || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
   const monthly = am.monthlyPriceFor(row.priceAccount);

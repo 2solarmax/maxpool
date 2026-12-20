@@ -7011,12 +7011,8 @@ export class AccountManager {
       if (!x.remote) {
         if (seen.has(x.name)) continue;
         seen.add(x.name);
-        const keys = new Set(this._capacityIdentityKeys(x));
-        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW, c => {
-          if (this.capacityOwnedBy(x, c)) return 'mine';
-          const owners = typeof c.owner === 'string' ? [c.owner, ...(c.otherOwners || [])] : [];
-          return owners.length && owners.every(k => typeof k === 'string' && !keys.has(k)) ? 'foreign' : 'unknown';
-        }, this.capacity.openCycle(x.name, window));
+        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW,
+          this._reportOwner(x, x.name), this.capacity.openCycle(x.name, window));
         continue;
       }
       add(x, x.remoteCycles?.[window], Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]),
@@ -7028,16 +7024,8 @@ export class AccountManager {
       const old = x.remote.remoteName;
       if (!old || localNames.has(old) || seen.has(old) || this.accounts.some(y => !y.remote && y.name === old)) continue;
       seen.add(old);
-      const { mine, maybe } = this._mirrorOwnerKeys(x);
-      const bound = this.capacity.identityOf(old);
-      // 'unattributed' and a login form shared by two of this user's organizations name no
-      // owner; any other key names another account.
-      const whose = k => mine.has(k) ? 'mine' : maybe.has(k) || k === 'unattributed' ? 'unknown' : 'foreign';
-      add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW, c => {
-        const owners = (c.owner === undefined ? [bound] : [c.owner, ...(c.otherOwners || [])]).filter(k => typeof k === 'string');
-        const kinds = new Set(owners.map(whose));
-        return kinds.size === 1 && !kinds.has('unknown') ? [...kinds][0] : 'unknown';
-      }, this.capacity.openCycle(old, window));
+      add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW,
+        this._reportOwner(x, old), this.capacity.openCycle(old, window));
     }
     // The same window, or any span the two share beyond the merge tolerance.
     const overlaps = (w, c) => Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS
@@ -7056,30 +7044,56 @@ export class AccountManager {
     return { history: mergeCycles(local, remote), withheld, unproven: held.some(h => h.unproven) };
   }
 
-  /** The owner keys a laptop account of this mirror's identity would have stamped, in
-   *  the same forms as _localCacheKeys and _capacityAccountIdentities, computed without
-   *  recording anything. A login without an organization matches only while the user has
-   *  at most one organization here, so two subscriptions never share its history; with
-   *  more, that form is `maybe`: it may be this subscription's or another's. */
-  _mirrorOwnerKeys(x) {
+  /** Compare stamps to this row, never to the list of unrelated accounts currently loaded.
+   *  Missing, opaque or mixed stamps cannot prove a contribution belongs elsewhere. */
+  _reportOwner(x, name) {
     const provider = cacheProvider(x);
-    const keys = new Set(), maybe = new Set();
-    if (x.type === 'oauth' && x.remoteUuid) {
-      const uuid = x.remoteUuid, org = x.remoteOrganizationUuid || null;
-      const orgs = new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === uuid)
-        .map(a => a.remoteOrganizationUuid || a.organizationUuid).filter(Boolean));
-      if (org) keys.add(JSON.stringify([provider, `uuid:${uuid}:${org}`]));
-      const loose = orgs.size <= 1 ? keys : maybe;
-      loose.add(JSON.stringify([provider, `uuid:${uuid}`]));
-      loose.add(JSON.stringify([provider, 'unknown-organization:' + uuid]));
-      // A native Codex login is keyed by its user and workspace; the mirror carries both.
-      const native = org && nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
-      if (native) keys.add(JSON.stringify([provider, native]));
-    } else {
-      const id = this.capacityIdentity(x);
-      if (id) keys.add(JSON.stringify([provider, id]));
+    const id = this.capacityIdentity(x);
+    const uuid = x.remote ? x.remoteUuid : x.accountUuid;
+    const org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid;
+    const known = new Set();
+    if (id) {
+      if (x.type === 'oauth' && uuid) {
+        const orgs = this._capacityOrgs(provider, uuid);
+        if (org) {
+          known.add(id);
+          const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
+          if (native) known.add(native);
+        }
+        if (orgs.size <= 1) known.add(`uuid:${uuid}`);
+      } else known.add(id);
     }
-    return { mine: keys, maybe };
+    const classify = stamp => {
+      if (!id || typeof stamp !== 'string') return 'unknown';
+      let pair;
+      try { pair = JSON.parse(stamp); } catch { return 'unknown'; }
+      if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => typeof v === 'string' && v)) return 'unknown';
+      const [family, key] = pair;
+      if (family !== provider) return 'foreign';
+      if (known.has(key)) return 'mine';
+      // A user mismatch or two explicitly different organizations are disjoint.
+      // An old link without an organization cannot disprove a qualified stamp.
+      if (uuid && key.startsWith('uuid:')) {
+        const parts = key.split(':');
+        if (parts.length > 3 || !parts[1]) return 'unknown';
+        if (parts[1] !== uuid || (org && parts[2] && parts[2] !== org)) return 'foreign';
+      }
+      return 'unknown';
+    };
+    return c => {
+      // Only the local binding may establish ownership of an unstamped local window.
+      if (!x.remote && this.capacityOwnedBy(x, c, name)) return 'mine';
+      const primary = c.owner === undefined ? this.capacity.identityOf(name) : c.owner;
+      const owners = [primary, ...(c.otherOwners || [])].map(classify);
+      if (owners.every(who => who === 'foreign')) return 'foreign';
+      if (x.remote && owners.every(who => who === 'mine')) return 'mine';
+      return 'unknown';
+    };
+  }
+
+  _capacityOrgs(provider, uuid) {
+    return new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === uuid)
+      .map(a => a.remoteOrganizationUuid || a.organizationUuid).filter(Boolean));
   }
 
   /** Whether every identity that added tokens to a window is this row's. A window from
@@ -7140,8 +7154,7 @@ export class AccountManager {
       return [JSON.stringify([provider, id])];
     }
     const bare = JSON.stringify([provider, `uuid:${account.accountUuid}`]);
-    const orgs = new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === account.accountUuid)
-      .map(a => a.remoteOrganizationUuid || a.organizationUuid).filter(Boolean));
+    const orgs = this._capacityOrgs(provider, account.accountUuid);
     const own = account.organizationUuid ? [JSON.stringify([provider, `uuid:${account.accountUuid}:${account.organizationUuid}`])] : [];
     return orgs.size <= 1 ? [...own, bare] : own;
   }

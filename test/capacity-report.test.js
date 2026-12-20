@@ -305,6 +305,14 @@ test('private cadence and currency determine cost, including first-week accounts
     assert.equal(rows.length, 1, 'one row for the identity');
     assert.match(page(aliases, {}, 180).find(l => l.includes('one ')), /\$300\/qtr/, `order ${order}: no default price`);
   }
+  for (const names of [['one', 'two'], ['two', 'one']]) {
+    const aliases = new AccountManager(names.map(name => ({ name, type: 'oauth', accountUuid: 'same',
+      plan: { priceUsd: name === 'one' ? 300 : 600, billingMonths: 3 } })), 0.9);
+    const line = () => page(aliases).find(l => l.includes('Anthropic'));
+    assert.match(line(), /Multiple plans.*--\s*$/, 'conflicting active prices do not depend on order');
+    aliases.accounts.find(x => x.name === 'two').plan.priceUsd = 300;
+    assert.match(line(), /\$300\/qtr/, 'two aliases of the same term agree');
+  }
   // An alias holding only an ended term does not hide another alias's current one.
   const terms = join(mkdtempSync(join(tmpdir(), 'capacity-alias-')), 'terms.json');
   t.after(() => rmSync(dirname(terms), { recursive: true, force: true }));
@@ -432,7 +440,7 @@ test('a small refill survives sample thinning in the report and the link export'
   assert.equal(tankStatsFromCycles(plainMerge, 'wk').avg, Math.round(2 * 6.9e9 / 0.63), 'summed tokens ÷ closing quota');
 });
 
-test('the page keeps its price at 80 columns and explains every marker in full', () => {
+test('the page keeps its price at 80 columns and explains every marker in full', t => {
   const am = mirror([{ ...cycle }], null, [{ type: 'provider', name: 'short', provider: 'zai', authToken: 'fixture', profiles: ['all'] }]);
   am.accounts[0].quota.weeklyAbsent = true;
   for (let i = 1; i <= 2; i++) {
@@ -464,7 +472,7 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   const legend = page(am, {}, 80, 'ses').join('\n');
   assert.match(legend, /Account \? = identity unknown/);
   assert.match(legend, /Plan -- = no terms on record/);
-  assert.match(legend, /Monthly \? = that term lacks its price or currency/);
+  assert.match(legend, /Plan or period with \? = missing price, currency or billing period/);
   assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
   assert.match(legend, /† = some history withheld/);
   assert.match(legend, /Unproven = laptop or cloud owner unknown/);
@@ -473,12 +481,19 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /N×5h counts windows/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
   assert.match(legend, /5h only: weekly = 5h × 33\.6 in weekly columns and cost/, 'the 5h view explains the projected cost too');
-  assert.match(legend, /\$\/1M = Cost ÷ weekly Med-3 in millions × 30\.44\/7, each row in its own currency/, 'the legend names the header the table shows');
+  assert.ok(legend.includes('$/1M = Cost ÷ (weekly Med-3 in millions × 30.44/7)'));
   assert.match(legend, /Cost = plan price per month/);
   assert.match(legend, /Withheld = a shared window lacks another pool's part/);
   assert.match(legend, /Ended = term over\. Multiple plans = 2\+ active/);
   assert.match(legend, /@% \/5h = share of the current 5-hour window/);
   for (const line of page(am, {}, 80).slice(4)) assert.ok(line.length <= 80, `legend fits 80 columns: ${line}`);
+  // The non-USD price header is three cells wider: its legend line must still fit.
+  const euro = registry(t, [{ cycle: 'annual', currency: 'EUR', price: 1200 }]);
+  const foreign = page(am, euro, 80);
+  assert.match(foreign.find(l => l.includes('Account') && l.includes('Current')), /Cost\/1M/);
+  assert.ok(foreign.some(l => l.includes('Cost/1M = Cost ÷ (weekly Med-3 in millions × 30.44/7)')));
+  assert.ok(foreign.some(l => l.includes('quarter ÷ 3, year ÷ 12') && l.endsWith('in the plan currency')));
+  for (const line of foreign.slice(4)) assert.ok(line.length <= 80, `legend fits 80 columns in EUR: ${line}`);
   // Two 100M sessions: the weekly projection is the median × 33.6.
   assert.match(page(am, {}, 120).find(l => l.includes('short ')), /3\.4B Proj\s/);
   assert.doesNotMatch(page(am, {}, 120).find(l => l.includes('short ')), /Proj @/, 'a projection carries no live percentage');
@@ -642,6 +657,11 @@ test('a full linked export bounds every source without trimming placement or a s
   assert.equal(capacityReport(two, row, 'wk').stats.n, 12, 'an older linked contribution is withheld too');
 });
 
+const capacityOwned = (am, i) => {
+  const c = am.capacity.closedCycles(am.accounts[i].name, 'wk')[0];
+  return am.capacityOwnedBy(am.accounts[i], c);
+};
+
 test('a contributor the report cannot pair withholds the window: an open snapshot, an older axis, a moved ledger', () => {
   const thisWeek = cloudWeek(3);   // ends now, at the same reset as the laptop's week below
   const link = (am, cycles, open = {}) => {
@@ -717,13 +737,54 @@ test('a contributor the report cannot pair withholds the window: an open snapsho
   namesake.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
   namesake.removeAccount(0);
   assert.deepEqual(read(link(namesake, [{ ...thisWeek, owned: true }])), [1, false, false, 1, 4e9, 0]);
-  // A local account of another identity holding that name now is its own ledger, never read here.
-  const holder = link(new AccountManager([{ name: 'shared', type: 'oauth', accountUuid: 'anthropic-account' }], 0.9), []);
+  // Only the current holder guard separates this ambiguous ledger from the mirror.
+  const holder = link(new AccountManager([{ name: 'shared', type: 'oauth', accountUuid: 'other-user' }], 0.9), []);
   holder.accrueCapacity(0, { input: 4e9 }, now - week);
   holder.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  const heldState = holder.capacity.serialize();
+  heldState.accounts.shared.wk.closed[0].owner = null;
+  holder.restoreCapacityState(heldState);
   link(holder, [{ ...thisWeek, owned: true }]);
   const pool = capacityReport(holder, holder.capacityRows([0, 1]).find(r => r.group.includes(1)), 'wk');
   assert.deepEqual([pool.withheld, pool.unproven, pool.stats?.last], [false, false, 4e9]);
+  // An owner that cannot be resolved is unknown, never another account's: the week is withheld,
+  // not shown from one half.
+  const orgLedger = new AccountManager([{ name: 'shared', type: 'oauth', provider: 'codex', accountUuid: 'u1', organizationUuid: 'org-1' }], 0.9);
+  orgLedger.accrueCapacity(0, { input: 3e8 }, now - week);
+  orgLedger.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  const orgStamp = orgLedger.capacity.closedCycles('shared', 'wk')[0].owner;
+  assert.equal(JSON.parse(orgStamp)[1], 'uuid:u1:org-1', 'precondition: stamped with its organization');
+  orgLedger.removeAccount(0);
+  // The pool reports the same login without an organization: it cannot vouch for that stamp,
+  // and cannot disprove it either.
+  const orgless = link(orgLedger, [{ ...thisWeek, owned: true }]);
+  assert.deepEqual(read(orgless), [1, true, true, null, null, null]);
+  // A window stamped before the organization was known, once the user has two here.
+  const lateOrg = new AccountManager([{ name: 'same', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
+  lateOrg.accrueCapacity(0, { input: 3e8 }, now - week);
+  lateOrg.capacity.closeCycle('same', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  assert.equal(JSON.parse(lateOrg.capacity.closedCycles('same', 'wk')[0].owner)[1], 'uuid:u1', 'precondition: the bare form');
+  lateOrg.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [
+    { type: 'oauth', provider: 'codex', name: 'a', accountUuid: 'u1', organizationUuid: 'org-a', enabled: true, quota: {}, cycles: { wk: [] }, open: {} },
+    { type: 'oauth', provider: 'codex', name: 'b', accountUuid: 'u1', organizationUuid: 'org-b', enabled: true, quota: {},
+      cycles: { wk: [{ ...thisWeek, tokens: 7e8, owned: true }] }, open: {} }] } });
+  lateOrg.accounts[0].organizationUuid = 'org-b';
+  const learned = lateOrg.capacityRows(lateOrg.accounts.map(x => x.index)).find(r => r.group.includes(0));
+  assert.equal(capacityOwned(lateOrg, 0), false, 'precondition: the bare stamp no longer proves this window');
+  assert.equal(capacityReport(lateOrg, learned, 'wk').withheld, true, 'so the week is withheld, not shown from one half');
+  assert.equal(capacityReport(lateOrg, learned, 'wk').stats?.last ?? null, null);
+  assert.equal(Math.round(lateOrg.capacityTank(learned.index, 'wk').last / 1e6), 1000, 'placement still sees both halves');
+  // An api-key account moved to the pool: the pool sends no identity for it at all.
+  const keyLedger = new AccountManager([{ name: 'shared', type: 'apikey', apiKey: 'fixture-key', provider: 'anthropic' }], 0.9);
+  keyLedger.accrueCapacity(0, { input: 3e8 }, now - week);
+  keyLedger.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  keyLedger.removeAccount(0);
+  assert.equal(keyLedger.capacity.closedCycles('shared', 'wk')[0].tokens, 3e8, 'the laptop history survived removal');
+  keyLedger.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{ type: 'apikey', provider: 'anthropic',
+    name: 'shared', enabled: true, quota: {}, cycles: { wk: [{ ...thisWeek, owned: true }] }, open: {} }] } });
+  assert.equal(keyLedger.capacityIdentity(keyLedger.accounts[0]), null, 'precondition: nothing to match on');
+  const fromKey = capacityReport(keyLedger, keyLedger.capacityRows([0])[0], 'wk');
+  assert.deepEqual([fromKey.withheld, fromKey.unproven, fromKey.stats?.last ?? null], [true, true, null]);
   // A moved ledger's week still open when the row went is use the pool's closed week cannot pair.
   const left = new AccountManager([{ name: 'shared', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
   left.accrueCapacity(0, { input: 2e9 }, now - week + 3600e3);
