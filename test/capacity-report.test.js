@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
 import { AccountManager, expectedCapacityProviders } from '../src/account-manager.js';
-import { CapacityLedger, afterRefill, mergeCycles } from '../src/capacity-ledger.js';
+import { CapacityLedger, afterRefill, mergeCycles, tankStatsFromCycles } from '../src/capacity-ledger.js';
 import { TUI } from '../src/tui.js';
 import { reportStats } from '../src/capacity-report.js';
 
@@ -393,6 +393,15 @@ test('a small refill survives sample thinning in the report and the link export'
   assert.equal(merged.refillReading.util, 0.26);
   assert.equal(merged.samples, undefined);
   assert.equal(reportEstimate(merged, 'wk'), null, 'a merged window with a refill has no refill-safe estimate');
+  // Placement reads the same merged week. Dividing the summed tokens by the closing
+  // quota would read 13.8B ÷ 0.63 = 21.9B for a 10B tank, so it is withheld there too.
+  assert.equal(merged.spansRefill, true);
+  assert.equal(tankStatsFromCycles([merged], 'wk'), null);
+  const plainMerge = mergeCycles([{ ...am.capacity.closedCycles('thin', 'wk')[0], refillReading: undefined }],
+    [{ ...exported, refillAt: undefined, refillReading: undefined }]);
+  assert.equal(plainMerge[0].spansRefill, false, 'a merged window without a refill is still estimated');
+  assert.equal(plainMerge[0].refillReading, undefined);
+  assert.equal(tankStatsFromCycles(plainMerge, 'wk').avg, Math.round(2 * 6.9e9 / 0.63), 'summed tokens ÷ closing quota');
 });
 
 test('the page keeps its price at 80 columns and explains every marker in full', () => {

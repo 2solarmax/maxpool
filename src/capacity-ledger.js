@@ -277,7 +277,9 @@ const cycleKey = (c) => c.resetAt ?? c.endedAt;
  *  Sample alignment across pools is impractical (different clocks, polling cadence,
  *  each series counts only its own pool's tokens), so a merged cycle drops its samples
  *  and is estimated as summed tokens / max util at close (needs util >= 0.5, as for any
- *  close-time reading). Disjoint cycles pass through untouched, samples included. */
+ *  close-time reading). A refill on either side makes that division wrong, so it marks
+ *  the merged cycle like any other refill: such a week has no estimate. Disjoint cycles
+ *  pass through untouched, samples included. */
 export function mergeCycles(localCycles, remoteCycles) {
   const local = (localCycles || []).map(c => ({ ...c }));
   const used = new Set();
@@ -303,10 +305,10 @@ export function mergeCycles(localCycles, remoteCycles) {
       tokens: (l.tokens || 0) + (r.tokens || 0),
       complete: Boolean(l.complete || r.complete),
       disabledDuring: Boolean(l.disabledDuring || r.disabledDuring),
-      spansRefill: Boolean(l.spansRefill || r.spansRefill),
+      spansRefill: Boolean(l.spansRefill || r.spansRefill || l.refillReading || r.refillReading),
       resetAt: l.resetAt ?? r.resetAt,
       merged: true, sources: 2, axis: l.axis ?? r.axis,
-      // The later refill ends the usable readings; it is report-only, like the samples.
+      // The later of two refills ends the usable readings on both sides.
       ...(l.refillReading || r.refillReading ? { refillReading: [l.refillReading, r.refillReading].filter(Boolean)
         .sort((x, y) => x.t - y.t).at(-1) } : {}),
       ...(utils.length ? { finalUtilization: Math.max(...utils) } : {}),
