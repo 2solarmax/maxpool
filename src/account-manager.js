@@ -581,8 +581,8 @@ const PROVIDER_429_MIN_BENCH_SEC = 60;
 const PROVIDER_429_MAX_BENCH_SEC = 15 * 60;
 const PROVIDER_429_STREAK_FORGET_MS = 60 * 60 * 1000;
 // A provider 429 beside N running requests teaches the row a concurrency limit of N
-// (never below 1). It holds the row back until that many requests succeed in one
-// round (then it grows by one), and is forgotten an hour after the last refusal.
+// (never below 1), so a reopened row is not hit by every waiter at once. It is forgotten
+// an hour after the last refusal, which lets the row prove a deeper limit again.
 const PROVIDER_CAP_FORGET_MS = 60 * 60 * 1000;
 
 function clampRetryAfterSeconds(value) {
@@ -1898,25 +1898,6 @@ export class AccountManager {
       account.requestFaultEscalated = false;
       account.softCooldownUntil = null;
       account.providerRateLimitStreak = 0;
-      // Ease back in: a request that succeeded under the learned limit counts once
-      // towards a full round. When `providerCap` of them have succeeded, the limit grows
-      // by one; past the pin limit it is dropped and the row is unrestricted again.
-      if (account.providerCap && lease.startedAt >= (account.providerCapAt || 0)) {
-        account.providerCapOk = (account.providerCapOk || 0) + 1;
-        if (account.providerCapOk >= account.providerCap) {
-          account.providerCapOk = 0;
-          // Hysteresis: never step up into the depth the provider already refused. The
-          // ceiling is forgotten with the cap, which re-enables probing.
-          const ceil = account.providerCapCeil;
-          if (ceil == null || account.providerCap + 1 < ceil) {
-            account.providerCap += 1;
-            if (account.providerCap > this._pinBusyLimit(account)) {
-              account.providerCap = null;
-              account.providerCapCeil = null;
-            }
-          }
-        }
-      }
       account.lastStatus = outcome.status || account.lastStatus;
       account.lastResponseMs = Date.now() - lease.startedAt;
       if (account.provisionalUpstreamFingerprint) {
@@ -2360,14 +2341,11 @@ export class AccountManager {
     return Boolean(key && this.conversationLastAccount.get(key) === account.name);
   }
 
-  /** Drop a learned provider concurrency limit (and its refused-depth ceiling) once an
-   *  hour has passed with no new refusal. */
+  /** Drop a learned provider concurrency limit once an hour has passed with no new refusal. */
   _forgetStaleProviderCap(account, now = Date.now()) {
     if (account.providerCap && now - (account.providerCapAt || 0) > PROVIDER_CAP_FORGET_MS) {
       account.providerCap = null;
-      account.providerCapCeil = null;
       account.providerCapAt = null;
-      account.providerCapOk = 0;
     }
   }
 
@@ -7415,14 +7393,16 @@ export class AccountManager {
       // request while `inFlight` others were running, so that depth is the row's real
       // concurrency limit for now. Without it every waiter lands on the row the instant its
       // bench expires, all but one are refused, and the row is benched again.
-      if (sessionDeadline == null && benchSeconds < 30 * 60) {
+      // z.ai only: the refusals this measures were z.ai's, and Kimi's limits were never seen to need it.
+      if (zai && sessionDeadline == null && benchSeconds < 30 * 60) {
         // inFlight still counts the refused request itself (its lease is released after
         // this call), so the row carried one fewer when the provider said no.
-        account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
-        // The depth that was refused (the refused lease included): the step-up stops short of it.
-        account.providerCapCeil = Math.max(1, account.inFlight || 0);
+        // A refusal that lands while the row is already benched is the same burst: it keeps the
+        // lower limit rather than following the in-flight count back up.
+        account.providerCap = (account.providerCap && account.status === 'throttled' && account.rateLimitedUntil > now)
+          ? Math.min(account.providerCap, Math.max(1, (account.inFlight || 0) - 1))
+          : Math.max(1, (account.inFlight || 0) - 1);
         account.providerCapAt = now;
-        account.providerCapOk = 0;
       }
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
         benchSeconds = Math.max(retryAfter, Math.ceil((account.rateLimitedUntil - now) / 1000));

@@ -13,21 +13,15 @@ import { createProxyServer } from '../src/server.js';
 
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = s => { s.closeAllConnections?.(); return new Promise(r => s.close(r)); };
-const oauth = (name) => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 });
 
 const BODY = JSON.stringify({ model: 'test', messages: [{ role: 'user', content: 'x'.repeat(600) }] });
 
+// A provider's short refusal (the z.ai shape: a numeric code, no quota wall). The
+// Anthropic-shaped fixture this replaced declared the account weekly-capped for days, so
+// the pool rightly refused instead of holding.
 const rateLimited = res => {
-  const now = Math.floor(Date.now() / 1000);
-  res.writeHead(429, {
-    'content-type': 'application/json',
-    'anthropic-ratelimit-unified-status': 'rejected',
-    'anthropic-ratelimit-unified-5h-utilization': '1.0',
-    'anthropic-ratelimit-unified-5h-reset': String(now + 3 * 3600),
-    'anthropic-ratelimit-unified-7d-utilization': '0.3',
-    'anthropic-ratelimit-unified-7d-reset': String(now + 4 * 86400),
-  });
-  res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'rejected' } }));
+  res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '5' });
+  res.end(JSON.stringify({ error: { type: 'rate_limit_error', code: '1302', message: 'Concurrency limit reached' } }));
 };
 
 // `answer(res, am)` refuses the first send and frees the account shortly after.
@@ -42,7 +36,10 @@ async function run(answer) {
     res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }));
   });
   const upstreamPort = await listen(upstream);
-  am = new AccountManager([oauth('a1')], 0.9);
+  // A provider row: the refusal below is a provider refusal, and a provider row is what
+  // the queue's large-body path serves.
+  am = new AccountManager([{ name: 'g1', type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://glm' }], 0.9,
+    { routingMode: 'balance', crossProviderFallbackPolicy: 'when-exhausted' });
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'tc-test' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
@@ -63,7 +60,7 @@ async function run(answer) {
 const freeAfter = (am, ms, edit) => setTimeout(() => edit(am.accounts[0]), ms);
 
 test('a body too large to replay is still held after a 429, and is served when the account frees', async () => {
-  const r = await run((res, am) => { rateLimited(res); freeAfter(am, 150, a => { a.status = 'active'; a.rateLimitedUntil = Date.now() - 1; }); });
+  const r = await run((res, am) => { rateLimited(res); freeAfter(am, 150, a => { assert.equal(a.status, 'throttled', 'fixture: the refusal benched the row'); a.rateLimitedUntil = Date.now() - 1; }); });
   assert.equal(r.status, 200, `held, not answered at once: ${r.text.slice(0, 160)}`);
   assert.equal(r.seen.length, 2, `sent again after the hold (sends: ${r.seen.length})`);
   assert.ok(r.elapsed >= 100, `it waited for the account (${r.elapsed}ms)`);

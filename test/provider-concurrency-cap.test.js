@@ -7,9 +7,9 @@
 //
 // The fix: a provider 429 teaches the row how many requests it carried at that moment
 // (at least one). The row then takes at most that many at a time, so a recovered row
-// is eased back in instead of stampeded. The limit grows back as requests succeed, but
-// never into the depth the provider already refused; an hour without a refusal forgets
-// it. The bench itself (owner 2026-10-21, provider-429-backoff) is unchanged.
+// is eased back in instead of stampeded. The limit never grows on success or on parallel
+// 429s; an hour without a refusal forgets it. The bench itself (owner 2026-10-21,
+// provider-429-backoff) is unchanged.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,14 +29,16 @@ const ok = (am, lease) => am.releaseAccount(lease, { success: true, status: 200 
 // z.ai refused a request while `others` of our requests were already running on the row.
 // Returns the leases that stay held; asserts its own preconditions.
 function refuse(am, others, options = {}) {
+  // With several rows, pin every request to the first so the lease lands there.
+  const req = () => (am.accounts.length > 1 ? ri({ pinAccount: am.accounts[0].name }) : ri());
   const held = [];
   for (let i = 0; i < others; i++) {
-    const l = am.acquireAccount(ri());
+    const l = am.acquireAccount(req());
     assert.equal(l?.account?.name, am.accounts[0].name, `fixture: helper request ${i + 1} must get a lease on the row`);
     held.push(l);
   }
   assert.equal(am.accounts[0].inFlight, others, 'fixture: inFlight counts the held leases');
-  const refused = am.acquireAccount(ri());
+  const refused = am.acquireAccount(req());
   assert.equal(refused?.account?.name, am.accounts[0].name, 'fixture: the refused request must get a lease');
   // The request path benches before it releases the refused lease: inFlight includes it.
   am.markRateLimited(0, 5, { status: 429, recordFailure: false, ...options });
@@ -46,12 +48,10 @@ function refuse(am, others, options = {}) {
   return held;
 }
 
-// Let the helper's running requests finish without counting towards the ease-in round
-// (a success in the same millisecond as the refusal would otherwise be counted).
+// Let the helper's running requests finish.
 function settle(am, held) {
   for (const l of held) ok(am, l);
   assert.equal(am.accounts[0].inFlight, 0, 'fixture: nothing is running any more');
-  am.accounts[0].providerCapOk = 0;
 }
 
 // Lease the row up to its limit and release them all successfully: one full round.
@@ -96,11 +96,10 @@ test('the learned limit is the number of requests running at the refusal, not lo
   assert.equal(am.acquireAccount(ri()), null, 'back at three');
 });
 
-test('the refused depth is a ceiling: after a refusal at depth 3 the limit stays 2 across full rounds of successes', () => {
+test('after a refusal at depth 3 the limit stays 2 across full rounds of successes', () => {
   const am = manager([glm('g1')]);
   const a = am.accounts[0];
   settle(am, refuse(am, 2));
-  assert.equal(a.providerCapCeil, 3, 'the ceiling is the depth that was refused');
   readmit(a);
   roundOk(am, 2);
   assert.equal(a.providerCap, 2, 'one full round does not step into the refused depth');
@@ -108,26 +107,11 @@ test('the refused depth is a ceiling: after a refusal at depth 3 the limit stays
   assert.equal(a.providerCap, 2, 'nor a second');
 });
 
-test('a deeper ceiling still lets full rounds step the limit up, and it stops one short of the ceiling', () => {
-  const am = manager([glm('g1')]);
-  const a = am.accounts[0];
-  settle(am, refuse(am, 2));
-  a.providerCapCeil = 5;      // a refusal at depth 5 is on record (set directly: the learned ceiling is cap + 1)
-  readmit(a);
-  roundOk(am, 2);
-  assert.equal(a.providerCap, 3, 'two successes: one step up');
-  roundOk(am, 3);
-  assert.equal(a.providerCap, 4, 'a full round at 3: one more step');
-  roundOk(am, 4);
-  assert.equal(a.providerCap, 4, 'a step to 5 would re-probe the refused depth: it stays');
-});
-
-test('a new refusal overwrites both the limit and the ceiling', () => {
+test('a new refusal overwrites the limit', () => {
   const am = manager([glm('g1')]);
   const a = am.accounts[0];
   settle(am, refuse(am, 3));
   assert.equal(a.providerCap, 3);
-  assert.equal(a.providerCapCeil, 4);
   readmit(a);
   const held = [am.acquireAccount(ri()), am.acquireAccount(ri())];
   assert.ok(held.every(Boolean), 'fixture: two leases under the limit');
@@ -136,11 +120,10 @@ test('a new refusal overwrites both the limit and the ceiling', () => {
   am.markRateLimited(0, 5, { status: 429, recordFailure: false });
   am.releaseAccount(refused, { status: 429, error: 'rate_limited' });
   assert.equal(a.providerCap, 2, 'the limit follows the new refusal down');
-  assert.equal(a.providerCapCeil, 3, 'and so does the ceiling');
   settle(am, held);
 });
 
-test('a limit with no refusal for an hour is forgotten together with its ceiling', () => {
+test('a limit with no refusal for an hour is forgotten', () => {
   const am = manager([glm('g1')]);
   const [running] = refuse(am, 1);
   readmit(am.accounts[0]);
@@ -148,26 +131,8 @@ test('a limit with no refusal for an hour is forgotten together with its ceiling
   const again = am.acquireAccount(ri());
   assert.ok(again, 'an hour-old limit no longer holds the row back');
   assert.equal(am.accounts[0].providerCap ?? null, null, 'the limit is cleared');
-  assert.equal(am.accounts[0].providerCapCeil ?? null, null, 'and so is the ceiling');
   ok(am, running);
   ok(am, again);
-});
-
-test('successes raise the limit again below a deep ceiling, and it disappears past the pin limit', () => {
-  const am = manager([glm('g1')]);
-  const a = am.accounts[0];
-  settle(am, refuse(am, 0));
-  a.providerCapCeil = 1000;   // no refusal anywhere near: only the pin limit ends the climb
-  readmit(a);
-  const limit = am._pinBusyLimit(a);
-  let seen = 1;
-  for (let round = 0; round < 40 && a.providerCap != null; round++) {
-    const before = a.providerCap;
-    roundOk(am, before);
-    if (a.providerCap != null) { assert.ok(a.providerCap >= seen, `limit never shrinks on success (${before} → ${a.providerCap})`); seen = a.providerCap; }
-  }
-  assert.equal(a.providerCap ?? null, null, `the limit is dropped once it passes ${limit}`);
-  assert.equal(a.providerCapCeil ?? null, null, 'the ceiling goes with it');
 });
 
 test('a row at its limit tells the queue to wait a moment, never that the pool is gone', () => {
@@ -243,6 +208,29 @@ test('Claude accounts and GLM rows that never refused are untouched', () => {
   assert.ok(leases.every(l => l?.account.name === 'g1'), 'no limit on a row that never refused');
   am.markRateLimited(1, 5, { status: 429, recordFailure: false });
   assert.equal(am.accounts[1].providerCap ?? null, null, 'a Claude 429 teaches no GLM limit');
+});
+
+test('only a short provider 429 teaches a limit: a short 403, 1308/1310, a long quota 429 and a short Kimi 429 set none', () => {
+  const kimi = { name: 'k1', type: 'provider', provider: 'kimi', apiKey: 'k', upstream: 'http://kimi', profiles: ['all'] };
+  const am = manager([glm('g1'), kimi]);
+  const lease = am.acquireAccount(ri({ pinAccount: 'g1' }));
+  assert.equal(lease?.account?.name, 'g1', 'fixture: a request is running on the GLM row');
+  const g = am.accounts[0];
+  am.markRateLimited(0, 5, { status: 403, recordFailure: false });
+  assert.equal(g.providerCap ?? null, null, 'a short 403 sets no cap');
+  const deadline = Date.now() + 3600_000;
+  for (const providerCode of ['1308', '1310']) {
+    am.markRateLimited(0, 3600, { status: 429, providerCode, zaiSessionDeadline: deadline, recordFailure: false });
+    assert.equal(g.providerCap ?? null, null, `code ${providerCode} sets no cap`);
+  }
+  am.markRateLimited(0, 2 * 3600, { status: 429, recordFailure: false });
+  assert.equal(g.providerCap ?? null, null, 'a long quota 429 sets no cap');
+  ok(am, lease);
+  const kl = am.acquireAccount(ri({ pinAccount: 'k1' }));
+  assert.equal(kl?.account?.name, 'k1', 'fixture: a request is running on the Kimi row');
+  am.markRateLimited(1, 5, { status: 429, recordFailure: false });
+  assert.equal(am.accounts[1].providerCap ?? null, null, 'a short Kimi 429 sets no cap');
+  ok(am, kl);
 });
 
 test('the status shows the learned limit, and hands it to a linked pool as the pin limit', () => {

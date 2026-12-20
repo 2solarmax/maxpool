@@ -957,31 +957,45 @@ test('streaming response is not committed until first upstream chunk is availabl
   }
 });
 
-test('429 does not retry buffered bodies larger than configured retry limit', async () => {
+test('a body over the retry limit is held after a 429 (never re-sent at once) and served when the account frees', async () => {
   const seen = [];
   const upstream = http.createServer((req, res) => {
     seen.push(req.headers.authorization);
-    res.writeHead(429, { 'retry-after': '60', 'content-type': 'application/json' });
-    res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+    if (seen.length === 1) {
+      res.writeHead(429, { 'retry-after': '60', 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, usage: { input_tokens: 1, output_tokens: 1 } }));
   });
   const upstreamPort = await listen(upstream);
-  const am = new AccountManager(accounts(), 0.90);
+  const am = new AccountManager([accounts()[0]], 0.90);
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'tc-test' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
-    retry: { maxRetryBufferBytes: 10 },
+    retry: { maxRetryBufferBytes: 10 },               // the body is too large to replay
+    queue: { enabled: true, pollMs: 20, nonStreamMaxWaitMs: 4000 },
   });
   const proxyPort = await listen(proxy);
+  // The refusal benches the account for 60 s; it frees shortly after the hold begins.
+  const free = setTimeout(() => {
+    const a = am.accounts[0];
+    a.status = 'active';
+    a.rateLimitedUntil = Date.now() - 1;
+  }, 150);
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [{ content: 'this body is intentionally over ten bytes' }] }),
+      signal: AbortSignal.timeout(8000),
     });
-    assert.equal(res.status, 429);
-    assert.deepEqual(seen, ['Bearer t1']);
+    assert.equal(res.status, 200, 'held, not answered with a 429 while the account was about to free');
+    assert.deepEqual(seen, ['Bearer t1', 'Bearer t1'], 'sent once per attempt, on the same account: never replayed to another at once');
   } finally {
+    clearTimeout(free);
     await close(proxy);
     await close(upstream);
   }
