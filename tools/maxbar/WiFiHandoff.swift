@@ -233,22 +233,29 @@ func benchMayReset(onlineOverWiFi: Bool, name: String?, isSavedNetwork: Bool, un
 /// What to do right before a join route is sent to macOS.
 enum JoinGate: Equatable, Sendable {
     case go
-    case cancel           // cancelled, excluded meanwhile, or the Mac is on a link someone else chose
+    case stop(JoinStop)   // send nothing more, for this reason: cancelled or excluded meanwhile
+                          // (.notWanted), or the link changed or could not be read
     case alreadyJoined    // the Mac is on the target already (verified): send nothing
 }
 
 /// Read the user's live choice right before each join route (after a rescan, and before
-/// the by-name fallback): a join is never sent over a newer choice.
+/// the by-name fallback): a join is never sent over a newer choice. The reason travels
+/// with the stop, so a refusal the direct route already got is still benched when the
+/// link changes before the by-name route, and only an exclusion is logged as one.
 func joinGate(cancelled: Bool, excluded: Bool, onTarget: Bool, linkStop: JoinStop?) -> JoinGate {
-    if cancelled || excluded { return .cancel }
+    if cancelled || excluded { return .stop(.notWanted) }
     if onTarget { return .alreadyJoined }
-    if let linkStop, linkStop != .joined { return .cancel }
+    if let linkStop { return .stop(linkStop) }
     return .go
 }
 
-/// The marker a cancelled attempt returns (the user's choice changed after the rescan).
-/// It is not a join error: it is never retried and never benched.
-let kJoinCancelled = "\u{0}cancelled"
+/// What one join try answered: the join error (nil when it went through or nothing was
+/// sent) and, when the gate stopped it, why. A stop is never retried.
+struct JoinAnswer: Equatable, Sendable {
+    var error: String?
+    var stop: JoinStop?
+    init(_ error: String?, stop: JoinStop? = nil) { self.error = error; self.stop = stop }
+}
 
 /// The saved list, never a broadcast name, determines what can be joined.
 func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = nil) -> [String] {
@@ -265,15 +272,15 @@ let kPollSeconds = 15.0                 // watchdog timer
 let kHotspotLookbackChecks = 4          // on the phone: look for remembered Wi-Fi every ~60s
 let kWiFiCooldownSeconds = 600.0        // a Wi-Fi with no internet sits out 10 min, doubling
 let kWiFiCooldownMaxSeconds = 7200.0    // per repeat failure, capped at 2 h (car Wi-Fi etc.)
-/// How long a saved network sits out after macOS refused to join it for now: at most
-/// one look gap, so the next look finds it eligible again (the common case is one
-/// transient refusal). The looks fall kHotspotLookbackChecks polls apart. Pinned by a
-/// check against those two constants.
+/// How long a saved network sits out after macOS refused to join it for now: one poll
+/// less than a look gap, dated from the start of the look that was refused, so the next
+/// look finds it eligible again (the common case is one transient refusal). The looks
+/// fall kHotspotLookbackChecks polls apart. Pinned at 45 s by a check.
 let kWiFiRefusedCooldownSeconds = Double(kHotspotLookbackChecks - 1) * kPollSeconds
-/// Repeat refusals back off four times as fast as other failures: a refused try can
-/// knock the Mac off the phone, so a network macOS keeps refusing must not be tried at
-/// every look (45 s doubling gave 8 tries in the first hour; this gives 6, against 5
-/// before saved-network retries existed). Pinned with the tries-per-hour check.
+/// Repeat refusals back off by four (45 s, 3, 12 and 48 min, capped at 2 h): a refused try
+/// can knock the Mac off the phone, so a network macOS keeps refusing must not be tried at
+/// every look. That gives 6 tries in the first hour (3 on the first look), where a factor
+/// of two would give 9. Pinned by the tries-per-hour check.
 let kWiFiRefusedBackoffFactor = 4.0
 let kJoinRetryPauseSeconds = 4.0        // between tries of one join (phone or saved Wi-Fi)
 
@@ -381,14 +388,15 @@ enum JoinStop: Equatable, Sendable {
 /// while more tries remain, `stillWanted` is asked before and after the pause: any
 /// answer but nil stops the join, so a newer choice (a manual join, another network)
 /// is never overridden and never waits out a pause first.
-func joinRetryingTransient(attempts: Int = 3, attempt: () -> String?, pause: () -> Void,
+func joinRetryingTransient(attempts: Int = 3, attempt: () -> JoinAnswer, pause: () -> Void,
                            stillWanted: () -> JoinStop?) -> (outcome: JoinOutcome, stop: JoinStop?) {
     var error: String?
     var tries = 0
     while tries < attempts {
         tries += 1
-        error = attempt()
-        if error == kJoinCancelled { return (JoinOutcome(error: kJoinCancelled, tries: tries), .notWanted) }
+        let answer = attempt()
+        error = answer.error
+        if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }
         guard let err = error, isTransientJoinError(err), tries < attempts else { break }
         if let stop = stillWanted() { return (JoinOutcome(error: err, tries: tries), stop) }
         pause()
@@ -410,9 +418,9 @@ extension WiFiPath {
 }
 
 /// How long a saved network sits out after it failed. Refused for now (transient
-/// join error): at most one look gap, so the next look tries again. Joined without
-/// internet, or refused for any other reason: 10 min. Either doubles per repeat,
-/// capped at 2 h.
+/// join error): 45 s, so the next look tries again, then four times longer per repeat.
+/// Joined without internet, or refused for any other reason: 10 min, doubling per
+/// repeat. Both are capped at 2 h.
 func benchSeconds(failures: Int, transientJoin: Bool) -> TimeInterval {
     let base = transientJoin ? kWiFiRefusedCooldownSeconds : kWiFiCooldownSeconds
     let factor = transientJoin ? kWiFiRefusedBackoffFactor : 2
@@ -500,31 +508,36 @@ enum TrialVerdict: Equatable, Sendable {
     case refused        // a timed-out join never reached the Wi-Fi: it was refused for now
     case fellToPhone    // after a join that went through, a phone answers instead of the Wi-Fi
     case noInternet     // the Wi-Fi was reached and the trial ran out with no internet
-    case inconclusive   // the trial cannot be judged (deadline passed, or another network answers): no bench, no dial
+    case leftTarget     // the join went through, then the Mac sat on another network with no internet: it did not hold
+    case inconclusive   // another network answers: not a verdict on the target, no bench, no dial
 }
 
 /// Decide about a Wi-Fi under trial: joined by Maxbar, or a join that timed out and may
 /// still complete. `link` is where the Mac is now (trialLink); `elapsed` counts from the
-/// start of the internet trial, `sinceBegan` from when the trial began.
-/// - Another network answering is never a verdict on the target: inconclusive.
-/// - A timed-out join gets the whole trial before any verdict but a pass: until then the
-///   association may still be finishing. Not on the target by then is a refusal wherever
-///   the Mac is (still on the phone, or with no link): short pause. The network was never
-///   joined, so it is not "no internet". A trial still undecided at its deadline is
-///   inconclusive; a conclusive observation at or past the deadline still counts.
-/// - A join that went through and ends on a phone means the Wi-Fi led back to the phone.
-func trialDecision(link: TrialLink, online: Bool, elapsed: TimeInterval, sinceBegan: TimeInterval,
-                   trialSeconds: TimeInterval, fromTimeout: Bool) -> TrialVerdict {
-    if link == .otherLink { return fromTimeout && elapsed >= trialSeconds ? .refused : (fromTimeout ? .watching : .inconclusive) }
-    if online && trialReached(link: link) { return .passed }
-    let verdict: TrialVerdict
-    if fromTimeout && elapsed < trialSeconds { verdict = .watching }
-    else if !trialReached(link: link) { verdict = fromTimeout ? .refused : .fellToPhone }
-    else { verdict = elapsed >= trialSeconds ? .noInternet : .watching }
-    if verdict == .watching && fromTimeout && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds) {
-        return .inconclusive
+/// start of the internet trial. `reached`: a timed-out join has been seen on the target.
+/// A join that went through (or a timed-out one that reached the target) is judged as a
+/// join; a timed-out one that never reached it gets the whole trial before any verdict
+/// but a pass (the association may still be finishing), then is a refusal wherever the
+/// Mac is: it was never joined, so it is not "no internet".
+/// - On the target: internet passes; none for the whole trial fails it.
+/// - On a phone after a join: the Wi-Fi led back to the phone.
+/// - On another network: one that answers is not a verdict on the target; one with no
+///   internet for the whole trial means the target did not hold (benched, nothing dialed).
+func trialDecision(link: TrialLink, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
+                   fromTimeout: Bool, reached: Bool) -> TrialVerdict {
+    let ranOut = elapsed >= trialSeconds
+    let wentThrough = !fromTimeout || reached
+    switch link {
+    case .target:
+        return online ? .passed : (ranOut ? .noInternet : .watching)
+    case .phone:
+        return wentThrough ? .fellToPhone : (ranOut ? .refused : .watching)
+    case .none:
+        return ranOut ? (wentThrough ? .noInternet : .refused) : .watching
+    case .otherLink:
+        if online && wentThrough { return .inconclusive }
+        return ranOut ? (wentThrough ? .leftTarget : .refused) : .watching
     }
-    return verdict
 }
 
 /// Where the Mac is while a Wi-Fi join is under trial.
@@ -579,6 +592,21 @@ func timeoutTrialDeadline(trialSeconds: TimeInterval) -> TimeInterval { 2 * tria
 /// and nothing is dialed.
 func timeoutTrialMayStayPending(elapsed: TimeInterval, trialSeconds: TimeInterval) -> Bool {
     elapsed < timeoutTrialDeadline(trialSeconds: trialSeconds)
+}
+
+/// Whether a poll that could not judge a timed-out trial retires it. Only one that never
+/// reached the target: once the Mac has been on it, the trial's clock no longer moves
+/// (trialClockMayRestart), so the first poll that can judge gives its verdict, and a
+/// target with no internet is benched rather than dropped.
+func timedOutTrialRetires(reached: Bool, sinceBegan: TimeInterval, trialSeconds: TimeInterval) -> Bool {
+    !reached && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds)
+}
+
+/// Whether "back to the phone" may still dial, after Maxbar left the phone for `leftFor`
+/// and that did not work. Only with no link, or on that very network: any other network
+/// is someone's choice (or macOS's), and the ordinary outage rules decide there.
+func returnToPhoneMayDial(associated: Bool, current: String?, leftFor: String) -> Bool {
+    !associated || current == leftFor
 }
 
 /// Tries per look at one saved network: three while macOS has not refused it yet, one

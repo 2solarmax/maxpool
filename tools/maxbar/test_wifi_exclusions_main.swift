@@ -369,7 +369,7 @@ do {
     func run(_ results: [String?], answers: [JoinStop?] = []) -> (JoinOutcome, JoinStop?, pauses: Int, calls: Int, asked: [Int]) {
         var queue = results, pauses = 0, calls = 0, asked: [Int] = [], next = answers.makeIterator()
         let (outcome, stop) = joinRetryingTransient(
-            attempt: { calls += 1; return queue.removeFirst() },
+            attempt: { calls += 1; return JoinAnswer(queue.removeFirst()) },
             pause: { pauses += 1 },
             stillWanted: { asked.append(pauses); return next.next() ?? nil })
         return (outcome, stop, pauses, calls, asked)
@@ -420,8 +420,9 @@ do {
     // "cooling down" and the real wait doubles. Pinned against the real constants.
     // One look gap: the minimum a pause needs so the look after the refusal finds the
     // network eligible again (the common case is one transient refusal).
+    // The derivation from the poll constants is the intent; the literals are the pin.
     let lookGap = Double(kHotspotLookbackChecks) * kPollSeconds
-    check(kWiFiRefusedCooldownSeconds == lookGap - kPollSeconds && kWiFiRefusedCooldownSeconds < lookGap,
+    check(kWiFiRefusedCooldownSeconds == 45 && lookGap == 60,
           "a refused join's pause ends before the next look")
     check(kPollSeconds == 15 && kHotspotLookbackChecks == 4, "the poll and look-back cadence the pause is sized for")
     check(benchSeconds(failures: 1, transientJoin: true) == kWiFiRefusedCooldownSeconds, "a refused join sits out the short pause")
@@ -481,17 +482,18 @@ do {
     // An expired bench is forgotten; its count stays, so the next failure still backs off.
     benches.expire(now: now.addingTimeInterval(3600))
     check(benches.until.isEmpty && benches.repeats(car, kind: .refused) == 3 && benches.pause(car, kind: .refused).seconds == kWiFiRefusedCooldownSeconds * 64, "an expired bench is forgotten but its count stands")
-    // Tries per hour for a network macOS keeps refusing: 3 on the first look, then one per second look.
+    // Tries per hour for a network macOS keeps refusing: 3 on the first look, then one per
+    // eligible look (the bench is dated from the start of the refused look).
     // Clock and looks from the base time, independent of the bench object's own dates.
     var refusedBenches = WiFiBenches(); var tries = 0.0; var nextLook = t0
     while nextLook < t0 + 3600 {
         if refusedBenches.benched(home, now: nextLook) == nil {
-            tries += refusedBenches.repeats(home, kind: .refused) == 0 ? 3 : 1
+            tries += Double(joinTries(priorRefusals: refusedBenches.repeats(home, kind: .refused)))
             _ = refusedBenches.bench(home, kind: .refused, now: nextLook)
         }
         nextLook = nextLook.addingTimeInterval(lookGap)
     }
-    check(tries == 6, "a network macOS keeps refusing gets 6 tries in the first hour (5 before retries existed), not 8")
+    check(tries == 6, "a network macOS keeps refusing gets 6 tries in the first hour, not 9")
 
     // A bench that has run out no longer blocks the network, even before the sweep removes it.
     var live = WiFiBenches()
@@ -502,8 +504,8 @@ do {
 
     // The trial decision for a Wi-Fi Maxbar just joined, and for a join that timed out.
     let trial = 45.0
-    func decide(link: TrialLink, online: Bool, elapsed: Double, sinceBegan: Double? = nil, fromTimeout: Bool) -> TrialVerdict {
-        trialDecision(link: link, online: online, elapsed: elapsed, sinceBegan: sinceBegan ?? elapsed, trialSeconds: trial, fromTimeout: fromTimeout)
+    func decide(link: TrialLink, online: Bool, elapsed: Double, fromTimeout: Bool, reached: Bool = false) -> TrialVerdict {
+        trialDecision(link: link, online: online, elapsed: elapsed, trialSeconds: trial, fromTimeout: fromTimeout, reached: reached)
     }
     check(decide(link: .target, online: true, elapsed: 1, fromTimeout: false) == .passed, "internet over the Wi-Fi passes the trial at once")
     check(decide(link: .phone, online: true, elapsed: 1, fromTimeout: false) == .fellToPhone, "a phone link right after a join means the Wi-Fi led back to the phone")
@@ -537,12 +539,25 @@ do {
     check(decide(link: .otherLink, online: true, elapsed: trial, fromTimeout: true) == .refused, "a timed-out join that ends on another network is a refusal")
     check(decide(link: .phone, online: false, elapsed: trial, fromTimeout: true) == .refused, "on the phone with no internet after a timed-out join: still a refusal, no re-dial")
 
-    // At the deadline a conclusive observation still counts; only an undecided trial is dropped.
-    check(decide(link: .target, online: false, elapsed: trial, sinceBegan: 90, fromTimeout: true) == .noInternet,
-          "a timed-out join on the target with no internet for its whole trial is judged at the deadline, not dropped")
-    check(decide(link: .target, online: false, elapsed: 10, sinceBegan: 90, fromTimeout: true) == .inconclusive,
-          "a timed-out join still undecided at its deadline is dropped without a verdict")
-    check(decide(link: .target, online: true, elapsed: 1, sinceBegan: 200, fromTimeout: true) == .passed, "internet on the target passes even past the deadline")
+    // A join that went through, then another network with no internet: the target did not hold.
+    check(decide(link: .otherLink, online: false, elapsed: trial - 1, fromTimeout: false) == .watching,
+          "after a join that went through, another network with no internet yet is watched, not dropped")
+    check(decide(link: .otherLink, online: false, elapsed: trial, fromTimeout: false) == .leftTarget,
+          "a join that went through, then another network with no internet: the target did not hold")
+    check(decide(link: .otherLink, online: false, elapsed: trial, fromTimeout: true, reached: true) == .leftTarget,
+          "a timed-out join that reached the target and then left it is judged as a join, not a refusal")
+    check(decide(link: .phone, online: true, elapsed: 1, fromTimeout: true, reached: true) == .fellToPhone,
+          "a timed-out join that reached the target and then fell to the phone is a fall back to the phone")
+    check(decide(link: .none, online: false, elapsed: trial, fromTimeout: true, reached: true) == .noInternet,
+          "a timed-out join that reached the target and lost the link with no internet failed its trial")
+    check(decide(link: .none, online: false, elapsed: trial - 1, fromTimeout: true, reached: true) == .watching,
+          "a reached target with no link yet is still watched")
+
+    // A poll that cannot judge retires only a timed-out trial that never reached the target.
+    check(timedOutTrialRetires(reached: false, sinceBegan: 90, trialSeconds: trial), "an unreached timed-out trial is retired at its deadline")
+    check(!timedOutTrialRetires(reached: false, sinceBegan: 89, trialSeconds: trial), "an unreached timed-out trial waits until its deadline")
+    check(!timedOutTrialRetires(reached: true, sinceBegan: 600, trialSeconds: trial),
+          "a timed-out join that reached the target is judged, not retired, past the deadline")
 
     // A timed-out trial does not stay pending for ever on polls that could not judge it.
     check(timeoutTrialDeadline(trialSeconds: trial) == 90, "a timed-out trial's deadline is twice its trial")
@@ -606,21 +621,34 @@ do {
 
     // Right before each join route: the user's live choice decides.
     check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: nil) == .go, "nothing changed: the join goes ahead")
-    check(joinGate(cancelled: true, excluded: false, onTarget: false, linkStop: nil) == .cancel, "a cancelled join sends nothing")
-    check(joinGate(cancelled: false, excluded: true, onTarget: false, linkStop: nil) == .cancel, "a network excluded meanwhile is not joined")
-    check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: .movedAway) == .cancel, "no join is sent over a network someone else picked")
-    check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: .linkUnreadable) == .cancel, "no join is sent while the link cannot be read")
+    check(joinGate(cancelled: true, excluded: false, onTarget: false, linkStop: nil) == .stop(.notWanted), "a cancelled join sends nothing")
+    check(joinGate(cancelled: false, excluded: true, onTarget: false, linkStop: nil) == .stop(.notWanted), "a network excluded meanwhile is not joined")
+    check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: .movedAway) == .stop(.movedAway),
+          "no join is sent over a network someone else picked, and the stop says the link changed")
+    check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: .linkUnreadable) == .stop(.linkUnreadable),
+          "no join is sent while the link cannot be read, and the stop says so")
     check(joinGate(cancelled: false, excluded: false, onTarget: true, linkStop: .movedAway) == .alreadyJoined, "already on the target: nothing more is sent")
 
-    // An attempt cancelled by the user's choice is not a join error: it stops at once, with no retry.
-    var cancelledCalls = 0, cancelledPauses = 0
-    let (cancelledOutcome, cancelledStop) = joinRetryingTransient(
-        attempt: { cancelledCalls += 1; return kJoinCancelled },
-        pause: { cancelledPauses += 1 },
-        stillWanted: { nil })
-    check(cancelledStop == .notWanted && cancelledOutcome.error == kJoinCancelled && cancelledCalls == 1 && cancelledPauses == 0,
+    // A stopped attempt is not retried, and it keeps the refusal macOS already gave.
+    func stoppedRun(_ answer: JoinAnswer) -> (JoinOutcome, JoinStop?, calls: Int, pauses: Int) {
+        var calls = 0, pauses = 0
+        let (outcome, stop) = joinRetryingTransient(attempt: { calls += 1; return answer }, pause: { pauses += 1 }, stillWanted: { nil })
+        return (outcome, stop, calls, pauses)
+    }
+    let cancelled = stoppedRun(JoinAnswer(nil, stop: .notWanted))
+    check(cancelled.1 == .notWanted && cancelled.0.error == nil && cancelled.calls == 1 && cancelled.pauses == 0,
           "a join cancelled after its rescan stops at once and is never retried")
-    check(!isTransientJoinError(kJoinCancelled) && !timedOutJoin(kJoinCancelled), "a cancelled join is neither a refusal nor a timeout")
+    let movedAfterDirect = stoppedRun(JoinAnswer(tmpErr, stop: .movedAway))
+    check(movedAfterDirect.1 == .movedAway && movedAfterDirect.0.error == tmpErr && movedAfterDirect.0.transient
+          && movedAfterDirect.calls == 1 && movedAfterDirect.pauses == 0,
+          "a link change after a refused direct try keeps the refusal, so the network is benched")
+
+    // Back to the phone only from no link or the very Wi-Fi Maxbar left it for.
+    check(returnToPhoneMayDial(associated: false, current: nil, leftFor: home), "with no link after leaving the phone, go back to it")
+    check(returnToPhoneMayDial(associated: true, current: home, leftFor: home), "on the Wi-Fi we left the phone for, with no internet, go back")
+    check(!returnToPhoneMayDial(associated: true, current: car, leftFor: home),
+          "the phone is not re-dialed over a network someone picked after a failed join")
+    check(!returnToPhoneMayDial(associated: true, current: nil, leftFor: home), "an unreadable network name is not taken as ours")
 }
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
