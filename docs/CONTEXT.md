@@ -37,9 +37,12 @@ term. Compare only populated billing fields, and price only from one complete
 term. The primary mirror is not a billing preference. Reading capacity or
 exporting ownership writes nothing.
 
-An upstream login that learns its workspace between polls is still one account:
-the viewer adopts the mirror made from the earlier poll instead of adding a
-second one whose stale snapshot would outvote the verified copy until restart.
+An upstream login that learns its workspace between polls is still one account.
+The viewer still mirrors both snapshots (mirrors feed routing, which this leaves
+alone), but a report reads only the enabled copy of a link slot and skips the
+disabled one it superseded, whose stale snapshot would otherwise outvote the
+verified copy until restart. A link that is down disables every mirror at once,
+so none counts as superseded then.
 The row's live reading comes from whichever member can prove its window, not
 the one the display order put first; a member with unproven use of the same
 window still withholds the estimate. One member's plan is read from every

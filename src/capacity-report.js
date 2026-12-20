@@ -67,35 +67,45 @@ export function reportStats(history, win) {
 }
 
 function reading(am, row, win) {
-  // The live reading comes from a member that can prove its window, whatever the
-  // display order put first. A percentage is each pool's own view of one shared quota,
-  // so the first proven member's reading stands for the row.
-  const a = row.group.map(i => am.accounts[i]).find(x => liveSource(am, x, win)) || am.accounts[row.index];
+  const now = Date.now();
+  const primary = am.accounts[row.index];
+  const members = [primary, ...row.group.map(i => am.accounts[i])
+    .filter(x => x !== primary && !am.supersededMirror(x))];
+  const openOf = x => x.remote ? x.remoteOpen?.[win] : am.capacity.openCycle(x.name, win);
+  // A link can keep its last snapshot past a reset. Its window must still be running,
+  // and a quota reading past its own reset describes the previous window.
+  const expired = x => {
+    const o = openOf(x);
+    const start = o?.windowStartedAt ?? o?.startedAt;
+    return Boolean(x.remote && o) && !(Number.isFinite(start) && start + duration[win] > now);
+  };
+  const resetAt = x => {
+    const q = x.quota || {};
+    const at = win === 'wk' ? (q.unified7dReset ?? q.providerWkReset) : (q.unified5hReset ?? q.providerSesReset);
+    return x.remote && Number.isFinite(at) && at <= now;
+  };
+  // Older linked pools omit these flags, so their live window cannot be shown eligible.
+  const vouched = x => !x.remote || (() => {
+    const o = openOf(x);
+    return typeof o?.disabledDuring === 'boolean' && typeof o.peakReset === 'boolean' && o.owned === true;
+  })();
+  const mayRead = x => am.reportIdentityKnown(x) && !expired(x) && !resetAt(x);
+  const running = x => mayRead(x) && x.enabled !== false && vouched(x) ? openOf(x) : null;
+  // The live estimate comes from the first member with a window it can vouch for,
+  // whatever the display order put first.
+  const source = members.find(x => running(x)) || primary;
+  const a = source;
   const { history, withheld, unproven } = am.capacityReportHistory(a, win);
   const stats = reportStats(history, win);
-  const open = a.remote ? a.remoteOpen?.[win] : am.capacity.openCycle(a.name, win);
-  let used = am._windowUtilization(a, win);
-  // Older linked pools omit these flags, so their live window cannot be shown eligible.
-  // A link can keep its last snapshot past a reset. Its window must still be running.
-  const now = Date.now();
-  const openStart = open?.windowStartedAt ?? open?.startedAt;
-  const expired = a.remote && open && !(Number.isFinite(openStart) && openStart + duration[win] > now);
-  // A quota reading past its own reset describes the previous window.
-  const q = a.quota || {};
-  const resetAt = win === 'wk' ? (q.unified7dReset ?? q.providerWkReset) : (q.unified5hReset ?? q.providerSesReset);
-  // A pool's own window start can be later than the reset, so the reset, when known,
-  // ends the linked window as well as its percentage.
-  const pastReset = a.remote && Number.isFinite(resetAt) && resetAt <= now;
-  const proven = am.reportIdentityKnown(a);
-  const eligible = open && proven && a.enabled !== false && !expired && !pastReset
-    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true));
-  // Percentages count every pool's use of an account, while each window counts
-  // only its own pool's tokens. Without proof the uses are separate, withhold Current.
-  if (!proven || expired || pastReset) used = null;
+  const open = openOf(a);
+  // Percentages count every pool's use of an account, while each window counts only its
+  // own pool's tokens. Without proof the uses are separate, so the estimate is withheld.
+  // One pool's percentage is a view of the same shared quota, so another member's serves.
+  const readables = members.filter(mayRead);
+  const used = readables.length ? am._windowUtilization(readables.includes(primary) ? primary : readables[0], win) : null;
   const since = Number.isFinite(open?.windowStartedAt) ? Math.min(open.windowStartedAt, open.startedAt)
     : (open?.startedAt ?? now) - duration[win];
-  const sharedUse = row.group.some(i => {
-    const x = am.accounts[i];
+  const sharedUse = members.some(x => {
     if (x === a) return false;
     if (x.remote) {
       const o = x.remoteOpen?.[win], start = o?.windowStartedAt ?? o?.startedAt;
@@ -105,7 +115,7 @@ function reading(am, row, win) {
     return o?.tokensSoFar > 0 && o.lastAccrualAt >= since;
   });
   const owned = a.remote || (open && am.capacityOwnedBy(a, open));
-  const current = eligible && owned && !sharedUse ? observed(open, win, false) : null;
+  const current = open && running(a) && owned && !sharedUse ? observed(open, win, false) : null;
   return { current, used, stats, open, history, unproven, withheld };
 }
 
@@ -118,20 +128,6 @@ export function capacityReport(am, row, win) {
   const scale = only5h && win === 'wk' ? sessionsPerWeek : 1;
   const weeklyTokens = (weekly.stats?.recent ?? weekly.current) * (only5h ? sessionsPerWeek : 1);
   return { ...data, scale, only5h, weeklyTokens, livePrice: !weekly.stats && positive(weeklyTokens) };
-}
-
-// Whether a member can carry the row's live window: enabled, proven, not expired and
-// past its reset, and (for a mirror) exported by a peer that vouches for it.
-function liveSource(am, x, win) {
-  const now = Date.now();
-  const open = x.remote ? x.remoteOpen?.[win] : am.capacity.openCycle(x.name, win);
-  const start = open?.windowStartedAt ?? open?.startedAt;
-  if (!open || x.enabled === false || !am.reportIdentityKnown(x)) return false;
-  if (x.remote && !(Number.isFinite(start) && start + duration[win] > now)) return false;
-  const q = x.quota || {};
-  const resetAt = win === 'wk' ? (q.unified7dReset ?? q.providerWkReset) : (q.unified5hReset ?? q.providerSesReset);
-  if (x.remote && Number.isFinite(resetAt) && resetAt <= now) return false;
-  return !x.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true);
 }
 
 const periods = { monthly: [1, 'mo'], quarterly: [3, 'qtr'], annual: [12, 'yr'] };

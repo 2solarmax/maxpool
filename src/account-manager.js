@@ -7581,6 +7581,7 @@ export class AccountManager {
       }
     };
     for (const x of group) {
+      if (this.supersededMirror(x)) continue;
       if (!x.remote) {
         if (seen.has(x.name)) continue;
         seen.add(x.name);
@@ -7669,6 +7670,15 @@ export class AccountManager {
       if (owners.every(who => who === 'foreign')) return 'foreign';
       return owners.every(who => who === 'mine') ? 'mine' : 'unknown';
     };
+  }
+
+  /** A mirror the link no longer reports because the same slot now arrives under another
+   *  identity (an upstream login that learned its workspace). Its last snapshot is that
+   *  account's, superseded by the enabled copy; a report reads only the copy. A link that
+   *  is down disables every mirror at once, so none counts as superseded then. */
+  supersededMirror(x) {
+    return Boolean(x?.remote && x.enabled === false && this.accounts.some(y => y !== x && y.remote && y.enabled !== false
+      && y.remote.linkName === x.remote.linkName && y.remote.remoteName === x.remote.remoteName && y.provider === x.provider));
   }
 
   // Neither local nor linked metadata can identify a workspace by elimination.
@@ -9078,17 +9088,6 @@ export class AccountManager {
       const candidates = this.accounts.filter(x => x.remote?.linkName === link.name &&
         x.remote.remoteName === ra.name && x.provider === provider);
       let a = candidates.find(x => this.capacityIdentity(x) === identity);
-      // An upstream login can learn its workspace between polls. The row mirrored from
-      // the earlier poll is that same account, so adopt it rather than add a second one:
-      // its stale snapshot would otherwise outvote the verified copy until a restart.
-      if (!a && identity?.startsWith('uuid:')) {
-        const user = identity.split(':')[1];
-        a = candidates.find(x => {
-          const prior = this.capacityIdentity(x);
-          return prior?.startsWith(`uuid:${user}`) && [2, 3].includes(prior.split(':').length)
-            && [2, 3].includes(identity.split(':').length);
-        });
-      }
       const previousCodexQuota = identity && provider === 'codex' ? a?.quota : null;
       if (!a && identity) a = candidates.find(x => !this.capacityIdentity(x));
 
