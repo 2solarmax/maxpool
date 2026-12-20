@@ -237,6 +237,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-20 · #16 — Separate own-account waits from capacity waits
+
+Headroom still reports every router wait, but a request waiting only for its own account is not evidence of a shortage. Use queue waits for the waited share, slowest 5%, live hold age and minimum lasting waits for the refusal share. A request held for both reasons counts once as a queue wait. Any refusal still makes headroom at least tight. Network recovery holds are described as queue waits, not waits for free accounts. Only workers that advertise reason accounting show the own-account explanation. Routing is unchanged.
+
 ### 2026-12-20 · #15 — Adaptive admission for Claude, Codex, GLM and Kimi
 
 Measure simultaneous requests on the serving worker. One burst of account-level throttling lowers the working limit once. Quota resets, provider cooldowns and hard ceilings still apply. For Claude, wait 30 seconds before learning from a short 429 with both quota windows healthy. Require another Claude account to complete an answer and discard the observation on conflicting evidence. The request itself does not wait for classification. A 529 never teaches an individual limit.
