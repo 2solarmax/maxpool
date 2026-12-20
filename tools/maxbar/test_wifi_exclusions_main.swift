@@ -643,6 +643,29 @@ do {
           && movedAfterDirect.calls == 1 && movedAfterDirect.pauses == 0,
           "a link change after a refused direct try keeps the refusal, so the network is benched")
 
+    // A phone-subnet link is the trial's only when it is the configured hotspot, the target, or unnamed.
+    check(trialPhoneLink(onPhone: true, currentName: phone, target: home, hotspot: phone), "the configured hotspot is a phone link")
+    check(trialPhoneLink(onPhone: true, currentName: home, target: home, hotspot: phone), "a target that is someone's iPhone is a phone link")
+    check(trialPhoneLink(onPhone: true, currentName: nil, target: home, hotspot: phone), "an unnamed phone link is a phone link, as before")
+    check(!trialPhoneLink(onPhone: true, currentName: car, target: home, hotspot: phone),
+          "another phone picked by hand is another link, never a reason to dial the configured phone")
+    check(!trialPhoneLink(onPhone: false, currentName: phone, target: home, hotspot: phone), "off the phone subnet is not a phone link")
+
+    // The outage bench is skipped only for a confirmed look-alike.
+    check(outageBenchApplies(saved: .secured, linkSecurity: .wpa2Personal), "the saved network itself is benched at an outage")
+    check(!outageBenchApplies(saved: .secured, linkSecurity: .open), "a confirmed open look-alike does not bench the saved network")
+    check(outageBenchApplies(saved: nil, linkSecurity: .wpa2Personal) && outageBenchApplies(saved: .unknown, linkSecurity: .open)
+          && outageBenchApplies(saved: .secured, linkSecurity: .unknown),
+          "an offline network whose security cannot be compared is benched, so it is not retried at once after the move to the phone")
+
+    // Each candidate name once per look, in priority order.
+    check(uniqueInOrder([home, car, home, car]) == [home, car], "a name listed twice is tried once per look")
+
+    // A by-name answer alone is never split at a separator-like text inside a network name.
+    check(isTransientJoinError("Could not find network a | by name: b."),
+          "a not-found answer whose network name looks like the route separator is still a refusal")
+    check(joinAnswerForLog("Error: -3900  refused" + kByNameAnswer + "x") == "Error: -3900  refused | by name: x", "the log shows the separator without its NUL")
+
     // Back to the phone only from no link or the very Wi-Fi Maxbar left it for.
     check(returnToPhoneMayDial(associated: false, onLeftFor: false), "with no link after leaving the phone, go back to it")
     check(returnToPhoneMayDial(associated: true, onLeftFor: true), "on the proven Wi-Fi we left the phone for, with no internet, go back")

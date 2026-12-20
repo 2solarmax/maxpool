@@ -210,6 +210,22 @@ jobs:
             'guard let currentName else { return .otherLink }' \
             'guard let currentName else { return .target }' \
             'an associated link whose name cannot be read is not proven to be the target'
+          run_mutant other-phone-dials "$H" \
+            'onPhone && (currentName == nil || currentName == target || currentName == hotspot)' \
+            'onPhone' \
+            'another phone picked by hand is another link'
+          run_mutant uncertain-outage-not-benched "$H" \
+            'guard let saved, saved != .unknown, linkSecurity != .unknown else { return true }' \
+            'guard let saved, saved != .unknown, linkSecurity != .unknown else { return false }' \
+            'an offline network whose security cannot be compared is benched'
+          run_mutant duplicate-candidate-tried-twice "$H" \
+            'return names.filter { seen.insert($0).inserted }' \
+            'return names' \
+            'a name listed twice is tried once per look'
+          run_mutant separator-in-a-name "$H" \
+            'let kByNameAnswer = "\u{0} | by name: "' \
+            'let kByNameAnswer = " | by name: "' \
+            'a not-found answer whose network name looks like the route separator is still a refusal'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \

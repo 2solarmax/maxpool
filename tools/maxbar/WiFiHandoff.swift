@@ -311,7 +311,12 @@ enum CWJoinError: Int {
 
 /// The separator between the two answers when the direct route failed and the same
 /// try went on by name (joinWiFi in Maxbar.swift).
-let kByNameAnswer = " | by name: "
+/// Joins the direct answer to the by-name answer. It holds a NUL, which no command output
+/// (and so no network name networksetup prints) can contain, so a name never looks like it.
+let kByNameAnswer = "\u{0} | by name: "
+
+/// A join answer as the log shows it (the separator without its NUL).
+func joinAnswerForLog(_ text: String) -> String { text.replacingOccurrences(of: "\u{0}", with: "") }
 
 /// The answer that decides what happens next: the last route's. When the direct route
 /// failed and the try went on by name, that answer is the verdict; the direct one is
@@ -619,6 +624,30 @@ func timedOutTrialRetires(reached: Bool, sinceBegan: TimeInterval, trialSeconds:
 /// included, may be someone's choice, and the ordinary outage rules decide there.
 func returnToPhoneMayDial(associated: Bool, onLeftFor: Bool) -> Bool {
     !associated || onLeftFor
+}
+
+/// Whether a phone-subnet link during a trial is a phone this trial owns: the configured
+/// hotspot, the target itself (a saved "Wi-Fi" that is someone's iPhone), or a phone whose
+/// name cannot be read. Another phone with a readable name was picked by someone: it is
+/// another link, never a reason to dial the configured phone.
+func trialPhoneLink(onPhone: Bool, currentName: String?, target: String, hotspot: String) -> Bool {
+    onPhone && (currentName == nil || currentName == target || currentName == hotspot)
+}
+
+/// Whether the outage bench applies to the network the Mac is on. It is skipped only for a
+/// confirmed look-alike: the saved security and the link's security are both known and do
+/// not match. Anything uncertain is benched, as before, so an offline network is not
+/// retried at once after the move to the phone.
+func outageBenchApplies(saved: SavedWiFiAuth?, linkSecurity: WiFiSecurityKind) -> Bool {
+    guard let saved, saved != .unknown, linkSecurity != .unknown else { return true }
+    return currentLinkMatchesSaved(saved, linkSecurity: linkWiFiAuth(linkSecurity))
+}
+
+/// Candidate names in priority order, each once: a name listed twice would otherwise be
+/// tried again in the same look, past its own bench and the per-look bound.
+func uniqueInOrder(_ names: [String]) -> [String] {
+    var seen = Set<String>()
+    return names.filter { seen.insert($0).inserted }
 }
 
 /// Tries per look at one saved network: three while macOS has not refused it yet, one
