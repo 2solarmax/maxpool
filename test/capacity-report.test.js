@@ -1077,18 +1077,20 @@ test('one viewer reads a verified copy of a slot it first mirrored without a wor
   const two = new AccountManager([], 0.9);
   for (const link of ['west', 'east']) two.syncRemoteMirrors({ name: link, lastOkAt: now, status: snapshot('first') });
   assert.ok(two.accounts.filter(a => a.remote).every(a => !two.supersededMirror(a)));
-  // Two different slots on one link, one of them no longer reported: the other is not its supersession.
+  // A second login on the same link stops being reported. The remaining login is not its
+  // supersession: that needs the same slot name and the same login.
   const slots = new AccountManager([], 0.9);
-  slots.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot(null, [{ ...user('s', null), enabled: true, quota: {}, cycles: { wk: [] }, open: {} }]) });
+  const other = { ...user('other', 'first', 'other'), enabled: true, quota: {}, cycles: { wk: [] }, open: {} };
+  slots.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('first', [other]) });
   slots.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('first') });
   assert.deepEqual(slots.accounts.filter(a => a.remote).map(a => [a.remote.remoteName, a.enabled, slots.supersededMirror(a)]).sort(),
-    [['s', true, false], ['t', false, false]], 'a slot that left the link keeps its own last snapshot');
+    [['other', false, false], ['s', true, false]], 'a login that left the link keeps its own last snapshot');
 });
 
 test('a slot name reused for another login does not supersede the first account\'s mirror', () => {
   const user = (name, uuid, organizationUuid) => ({ type: 'oauth', provider: 'codex', name, accountUuid: uuid, organizationUuid });
   const read = am => am.capacityRows(am.accounts.map(a => a.index)).map(r => { const x = capacityReport(am, r, 'wk');
-    return [r.group.map(i => am.accounts[i].remoteUuid).join('+'), x.stats?.last ?? null, x.withheld]; });
+    return [r.group.map(i => am.accounts[i].accountUuid || am.accounts[i].remoteUuid).join('+'), x.stats?.last ?? null, x.withheld]; });
   const snapshot = (uuid, organizationUuid) => ({ accounts: [{ ...user('s', uuid, organizationUuid), enabled: true, quota: {},
     cycles: { wk: [1, 2].map(k => ({ ...cloudWeek(k), owned: true })) }, open: {} }] });
   // This laptop used 4B of each week; the cloud used the other 4B of the same weeks (100% full).
@@ -1143,35 +1145,37 @@ test('a row reads its live window from a member that can prove it, in either ord
 });
 
 test('a partial registry row does not hide a complete plan entered for the account', t => {
-  const plan = { priceUsd: 200, billingMonths: 1 };
-  const local = (extra = {}) => new AccountManager([{ type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org', plan }], 0.9);
-  const mirror = (am, link = 'one') => am.syncRemoteMirrors({ name: link, lastOkAt: now, status: { accounts: [{ type: 'oauth', provider: 'codex', name: 'shared',
-    accountUuid: 'user', organizationUuid: 'org', enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
-  const files = (...entries) => ({ ui: { subscriptionRegistries: entries.map(e => ({ ...e.ui.subscriptionRegistries[0] })) } });
-  const bare = (...subs) => subs.map(rows => ({ file: registry(t, rows).ui.subscriptionRegistries[0].file }));
-  const linked = (link, rows) => ({ ...registry(t, rows, link).ui.subscriptionRegistries[0] });
+  const account = { type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org' };
+  const local = plan => new AccountManager([{ ...account, plan }], 0.9);
+  const link = (am, name = 'one') => am.syncRemoteMirrors({ name, lastOkAt: now, status: { accounts: [{ ...account, enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  // `registry` writes one private file and returns { ui }. No pool: a local account reads it.
+  // With a pool: only that link's mirror reads it.
+  const bare = rows => ({ file: registry(t, rows).ui.subscriptionRegistries[0].file });
+  const linked = rows => registry(t, rows, 'one').ui.subscriptionRegistries[0];
+  const files = (...entries) => ({ ui: { subscriptionRegistries: entries } });
+  const complete = { priceUsd: 200, billingMonths: 1 };
   // The same LOCAL account holds a cadence-only registry row and a complete plan.
-  const own = local();
-  assert.match(codex(page(own, files(...bare([{ cycle: 'monthly' }])))), /\$200\/mo/, 'a registry row with only the billing period does not hide the plan');
+  assert.match(codex(page(local(complete), files(bare([{ cycle: 'monthly' }])))), /\$200\/mo/,
+    'a registry row with only the billing period does not hide the plan');
   // A linked cadence-only row beside the local plan and a local cadence-only row.
-  const both = local();
-  mirror(both);
-  assert.match(codex(page(both, files(linked('one', [{ cycle: 'monthly' }]), ...bare([{ cycle: 'monthly' }])))), /\$200\/mo/);
+  const both = local(complete);
+  link(both);
+  assert.match(codex(page(both, files(linked([{ cycle: 'monthly' }]), bare([{ cycle: 'monthly' }])))), /\$200\/mo/);
   // Two incomplete rows that agree are one plan, still incomplete: never a conflict.
-  const incomplete = local({ plan: { cadence: 'monthly' } });
-  assert.match(codex(page(incomplete, files(...bare([{ cycle: 'monthly' }], [{ cycle: 'monthly' }])))), /monthly \?/,
+  const cadenceOnly = local({ cadence: 'monthly' });
+  assert.match(codex(page(cadenceOnly, files(bare([{ cycle: 'monthly' }]), bare([{ cycle: 'monthly' }])))), /monthly \?/,
     'two cadence-only rows merge into one incomplete plan');
-  assert.match(codex(page(incomplete, files(...bare([{ cycle: 'monthly' }], [{ cycle: 'quarterly' }])))), /Multiple plans/,
+  assert.match(codex(page(cadenceOnly, files(bare([{ cycle: 'monthly' }]), bare([{ cycle: 'quarterly' }])))), /Multiple plans/,
     'a differing billing period is a conflict');
   // A row that names a different price is a conflict, never merged.
-  assert.match(codex(page(local(), files(...bare([{ cycle: 'monthly', price: 150 }])))), /Multiple plans/, 'a differing fact stays a conflict');
+  assert.match(codex(page(local(complete), files(bare([{ cycle: 'monthly', price: 150 }])))), /Multiple plans/, 'a differing fact stays a conflict');
   // A complete registry row and the plan agree: no conflict either.
-  assert.match(codex(page(local(), files(...bare([{ cycle: 'monthly', price: 200, currency: 'USD' }])))), /\$200\/mo/);
+  assert.match(codex(page(local(complete), files(bare([{ cycle: 'monthly', price: 200, currency: 'USD' }])))), /\$200\/mo/);
   // The linked member alone: a cadence-only entry stays incomplete, a complete one prices the row.
   const remote = new AccountManager([], 0.9);
-  mirror(remote);
-  assert.match(codex(page(remote, files(linked('one', [{ cycle: 'monthly' }])))), /monthly \?/);
-  assert.match(codex(page(remote, files(linked('one', [{ cycle: 'monthly', price: 100, currency: 'USD' }])))), /\$100\/mo/);
+  link(remote);
+  assert.match(codex(page(remote, files(linked([{ cycle: 'monthly' }])))), /monthly \?/);
+  assert.match(codex(page(remote, files(linked([{ cycle: 'monthly', price: 100, currency: 'USD' }])))), /\$100\/mo/);
 });
 
 test('a row with withheld weeks says why, beside a measured week or an unmeasurable one', () => {
