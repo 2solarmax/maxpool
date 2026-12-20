@@ -7625,26 +7625,19 @@ export class AccountManager {
     const id = this.capacityIdentity(x) || (!x.remote && x.type === 'apikey' && credentialFp(x.credential));
     const uuid = x.remote ? x.remoteUuid : x.accountUuid;
     const known = new Set();
-    let org, bareStamp, qualified;
+    let org;
     if (x.type === 'oauth' && uuid) {
       const orgs = this._capacityOrgs(provider, uuid, { report: true });
       org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
       const bare = `uuid:${uuid}`;
-      bareStamp = JSON.stringify([provider, bare]);
-      // A window saved before the workspace was known belongs to the login that holds the
-      // name: once that login learns its workspace, the name records it.
-      const binding = this.capacity.identityOf(name);
-      let pair = null;
-      try { pair = typeof binding === 'string' ? JSON.parse(binding) : null; } catch { pair = null; }
-      const parts = Array.isArray(pair) && pair[0] === provider && typeof pair[1] === 'string' ? pair[1].split(':') : [];
-      if (parts.length === 3 && `${parts[0]}:${parts[1]}` === bare && parts[2]) qualified = binding;
-      // Only a recorded transition proves continuity. A replacement can have the
-      // same name and user, but belong to another workspace.
       // The receiver sees only the row's explicit organization, not this pool's
       // other aliases. Never certify a workspace using evidence absent on the wire.
-      if (exporting && !x.organizationUuid && (orgs.size || org || qualified)) return () => 'unknown';
-      // Without a workspace anywhere for this user, the bare login is the whole identity.
-      if (!org && !orgs.size && binding === bareStamp) known.add(bare);
+      if (exporting && !x.organizationUuid && (orgs.size || org)) return () => 'unknown';
+      // Usage saved without a workspace is never credited to one learned later: a name
+      // can pass between logins, and a single binding cannot tell them apart. It counts
+      // only while no workspace is known for this user anywhere here, and only under a
+      // name whose first holder was this workspace-less login.
+      if (!org && !orgs.size && this.capacity.identityOf(name) === JSON.stringify([provider, bare])) known.add(bare);
       if (org) {
         known.add(`${bare}:${org}`);
         const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
@@ -7653,7 +7646,6 @@ export class AccountManager {
     } else if (id) known.add(id);
     const classify = stamp => {
       if (!id || typeof stamp !== 'string') return 'unknown';
-      if (qualified && stamp === bareStamp) stamp = qualified;
       let pair;
       try { pair = JSON.parse(stamp); } catch { return 'unknown'; }
       if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => typeof v === 'string' && v)) return 'unknown';
@@ -7725,20 +7717,6 @@ export class AccountManager {
     }
   }
 
-  // Called on trusted updates of a local login, not from link discovery or a display
-  // read. The windows its name saved without a workspace were this login's, so the name
-  // records the workspace now, whatever else is configured, and a save right after
-  // suffices. Another login, added or learned in any order, never qualifies this name.
-  noteCapacityIdentity(account) {
-    if (!account || account.remote) return;
-    if (account.type === 'oauth' && account.accountUuid && account.organizationUuid) {
-      const provider = cacheProvider(account);
-      const bare = `uuid:${account.accountUuid}`;
-      this.capacity.qualifyIdentity(account.name, JSON.stringify([provider, bare]),
-        JSON.stringify([provider, `${bare}:${account.organizationUuid}`]));
-    }
-    this.bindWaitingCapacityName(account.name);
-  }
 
   bindWaitingCapacityName(name) {
     if (this.capacity.identityOf(name) != null || !this.capacity.kindExpectedFor(name)) return;
@@ -8573,13 +8551,6 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
-    // A replacement is not a profile update. Keep a retired login's history for
-    // a move to a mirror, but do not let a new local login later qualify it.
-    const added = this.accounts[index];
-    if (!added.remote && added.type === 'oauth' && added.accountUuid) {
-      const bare = JSON.stringify([cacheProvider(added), `uuid:${added.accountUuid}`]);
-      this.capacity.qualifyIdentity(added.name, bare, 'unattributed');
-    }
     this.bindWaitingCapacityName(acctData.name);
     if (this._savedLimits.has(acctData.name)) {
       this._restoreLimit(this.accounts[index], this._savedLimits.get(acctData.name), Date.now());
@@ -9107,6 +9078,17 @@ export class AccountManager {
       const candidates = this.accounts.filter(x => x.remote?.linkName === link.name &&
         x.remote.remoteName === ra.name && x.provider === provider);
       let a = candidates.find(x => this.capacityIdentity(x) === identity);
+      // An upstream login can learn its workspace between polls. The row mirrored from
+      // the earlier poll is that same account, so adopt it rather than add a second one:
+      // its stale snapshot would otherwise outvote the verified copy until a restart.
+      if (!a && identity?.startsWith('uuid:')) {
+        const user = identity.split(':')[1];
+        a = candidates.find(x => {
+          const prior = this.capacityIdentity(x);
+          return prior?.startsWith(`uuid:${user}`) && [2, 3].includes(prior.split(':').length)
+            && [2, 3].includes(identity.split(':').length);
+        });
+      }
       const previousCodexQuota = identity && provider === 'codex' ? a?.quota : null;
       if (!a && identity) a = candidates.find(x => !this.capacityIdentity(x));
 

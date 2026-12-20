@@ -19,10 +19,14 @@
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
 Stamp usage with the login's own identity, not the workspace inferred for
-cache placement. Only discovery on the same live login qualifies earlier
-workspace-less history. A display read, replacement or restore cannot do so.
-Keep unqualified usage and prices out of a known workspace's report, whether
-the source is local or linked. A moved ledger retains its name binding.
+cache placement. Usage saved before a workspace is known is never credited to
+one learned later: a display name can pass between logins, and one binding
+per name cannot tell them apart. Such usage counts only while no workspace is
+known for that user anywhere here (2026-12-20; supersedes the same-login
+qualification tried earlier that day). The cost is fewer kept weeks for an
+account whose workspace was learned after its first use. Keep unqualified usage
+and prices out of a known workspace's report, whether the source is local or
+linked. A moved ledger retains its name binding.
 
 A link row that names no workspace proves ownership only where this pool knows
 no workspace for that user; otherwise its windows are withheld and its plan
@@ -32,6 +36,15 @@ before local ones; an incomplete link entry falls back to a compatible local
 term. Compare only populated billing fields, and price only from one complete
 term. The primary mirror is not a billing preference. Reading capacity or
 exporting ownership writes nothing.
+
+An upstream login that learns its workspace between polls is still one account:
+the viewer adopts the mirror made from the earlier poll instead of adding a
+second one whose stale snapshot would outvote the verified copy until restart.
+The row's live reading comes from whichever member can prove its window, not
+the one the display order put first; a member with unproven use of the same
+window still withholds the estimate. One member's plan is read from every
+source: a registry row that carries only the billing period does not hide a
+complete plan entered for the account, and a differing fact stays a conflict.
 
 Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.

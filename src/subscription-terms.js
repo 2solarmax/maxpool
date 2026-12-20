@@ -139,7 +139,7 @@ export function rememberZaiTerms(account, subscriptions) {
 
 /** One row per current subscription, or known past ends if none remain. Link-scoped registry entries are explicitly
  * configured on the viewing machine. A remote's self-reported plan is never read. */
-export function subscriptionTermsFor(config, account) {
+export function subscriptionTermsFor(config, account, { allSources = false } = {}) {
   if (!account) return [];
   const pool = account.remote ? account.remote.linkName : null;
   if (account.remote && !pool) return [];
@@ -149,10 +149,12 @@ export function subscriptionTermsFor(config, account) {
   const today = new Date().toISOString().slice(0, 10);
   let past = [];
   let uncertain = null;
+  const found = [];
   // Only current details can win outright. Remember incomplete sources for
   // analytics, but keep looking for a definite charge before returning them.
   function select(rows) {
     if (!rows?.length) return null;
+    if (allSources) found.push(rows);
     const current = currentRows(rows, today);
     if (current.some(hasDetails)) return rows;
     if (current.length) uncertain ??= rows.some(hasDetails) ? rows : [];
@@ -165,14 +167,14 @@ export function subscriptionTermsFor(config, account) {
     for (const source of sources) {
       if ((source?.pool ?? null) !== pool || typeof source?.file !== 'string' || !isAbsolute(source.file)) continue;
       const selected = select(registry(source.file).get(key));
-      if (selected) return selected;
+      if (selected && !allSources) return selected;
     }
   }
-  if (account.remote) return uncertain ?? past;
+  if (account.remote) return allSources ? found : uncertain ?? past;
   const live = observed.get(account);
   if (live && live.fingerprint === credentialFp(account.credential)) {
     const selected = select(live.rows);
-    if (selected) return selected;
+    if (selected && !allSources) return selected;
   }
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
@@ -184,5 +186,6 @@ export function subscriptionTermsFor(config, account) {
     row.cadence = cadence ?? null;
     if (!cadence) row.billingMonths = plan.billingMonths;
   }
-  return row && hasDetails(row) ? [row] : uncertain ?? past;
+  if (row && hasDetails(row)) return allSources ? [...found, [row]] : [row];
+  return allSources ? found : uncertain ?? past;
 }

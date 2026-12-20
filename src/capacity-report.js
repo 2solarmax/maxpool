@@ -67,7 +67,10 @@ export function reportStats(history, win) {
 }
 
 function reading(am, row, win) {
-  const a = am.accounts[row.index];
+  // The live reading comes from a member that can prove its window, whatever the
+  // display order put first. A percentage is each pool's own view of one shared quota,
+  // so the first proven member's reading stands for the row.
+  const a = row.group.map(i => am.accounts[i]).find(x => liveSource(am, x, win)) || am.accounts[row.index];
   const { history, withheld, unproven } = am.capacityReportHistory(a, win);
   const stats = reportStats(history, win);
   const open = a.remote ? a.remoteOpen?.[win] : am.capacity.openCycle(a.name, win);
@@ -117,6 +120,20 @@ export function capacityReport(am, row, win) {
   return { ...data, scale, only5h, weeklyTokens, livePrice: !weekly.stats && positive(weeklyTokens) };
 }
 
+// Whether a member can carry the row's live window: enabled, proven, not expired and
+// past its reset, and (for a mirror) exported by a peer that vouches for it.
+function liveSource(am, x, win) {
+  const now = Date.now();
+  const open = x.remote ? x.remoteOpen?.[win] : am.capacity.openCycle(x.name, win);
+  const start = open?.windowStartedAt ?? open?.startedAt;
+  if (!open || x.enabled === false || !am.reportIdentityKnown(x)) return false;
+  if (x.remote && !(Number.isFinite(start) && start + duration[win] > now)) return false;
+  const q = x.quota || {};
+  const resetAt = win === 'wk' ? (q.unified7dReset ?? q.providerWkReset) : (q.unified5hReset ?? q.providerSesReset);
+  if (x.remote && Number.isFinite(resetAt) && resetAt <= now) return false;
+  return !x.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true);
+}
+
 const periods = { monthly: [1, 'mo'], quarterly: [3, 'qtr'], annual: [12, 'yr'] };
 const currencyMark = currency => currency === 'USD' ? '$' : currency === 'EUR' ? '€' : currency + ' ';
 
@@ -125,13 +142,24 @@ export function capacityBilling(config, am, row) {
   // Reconcile all link-scoped terms on the viewing machine before falling back
   // to local aliases. The primary row determines neither price nor precedence.
   const today = new Date().toISOString().slice(0, 10);
-  const lookup = x => {
-    const terms = subscriptionTermsFor(config, x);
-    return { x, terms, active: terms.filter(t => !t.endsOn || t.endsOn >= today) };
-  };
-  const members = row.group.map(i => am.accounts[i]).filter(x => am.reportIdentityKnown(x));
   const months = t => periods[t.cadence]?.[0] ?? t.billingMonths;
   const complete = t => t.price != null && t.currency && months(t) > 0;
+  // Two rows describe one subscription when every fact they both carry is equal.
+  const agree = (a, b) => [t => t.price, t => t.currency, months, t => t.endsOn, t => t.nextRenewal].every(get => {
+    const x = get(a), y = get(b);
+    return x == null || y == null || x === y;
+  });
+  // One member's sources: a registry row that carries only the billing period must
+  // not hide a complete plan entered for the account itself. A complete row that
+  // agrees with the others stands for them; conflicting facts stay separate.
+  const lookup = x => {
+    const currentRows = subscriptionTermsFor(config, x, { allSources: true })
+      .map(rows => rows.filter(t => !t.endsOn || t.endsOn >= today)).filter(rows => rows.length);
+    const [definite] = currentRows.filter(rows => rows.length === 1 && complete(rows[0])
+      && currentRows.every(other => other.length === 1 && agree(rows[0], other[0])));
+    return { x, terms: subscriptionTermsFor(config, x), active: definite ? definite : currentRows.flat(), sources: currentRows };
+  };
+  const members = row.group.map(i => am.accounts[i]).filter(x => am.reportIdentityKnown(x));
   const linked = members.filter(x => x.remote).map(lookup);
   const local = members.filter(x => !x.remote).map(lookup);
   // An incomplete link entry cannot price the row, but a compatible local term still can.

@@ -3053,11 +3053,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       mgr.autoRedeemReset = diskAcct.autoRedeemReset;
       mgr.model = diskAcct.model;
     }
-    if (diskAcct.organizationUuid && !mgr.organizationUuid) {
-      const sameGrant = diskAcct.accessToken && diskAcct.accessToken === mgr.credential;
-      mgr.organizationUuid = diskAcct.organizationUuid;
-      if (sameGrant) accountManager.noteCapacityIdentity(mgr);
-    }
+    if (diskAcct.organizationUuid && !mgr.organizationUuid) mgr.organizationUuid = diskAcct.organizationUuid;
     const enabled = diskAcct.enabled !== false;
     if (mgr.enabled !== enabled) {
       accountManager.setAccountEnabled(mgr.index, enabled);
