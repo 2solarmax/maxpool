@@ -30,6 +30,10 @@ test('drawing the unused-capacity notice leaves the router state as it was', () 
   const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
   restedGlm(am, 1);
   Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerWk: 0.2 });
+  // The row also carries a learned limit that has gone an hour with no refusal, and an
+  // expired quota window: both are things a screen redraw must not tidy away.
+  Object.assign(am.accounts[1], { providerCap: 2, providerCapAt: Date.now() - 61 * 60_000, inFlight: 0 });
+  Object.assign(am.accounts[1].quota, { providerWkReset: Date.now() - 1000 });
   waiting(am);
   const tui = tuiFor(am);
   assert.equal(am.accounts[1].status, 'throttled', 'precondition: the GLM account is in its pause');
@@ -60,6 +64,11 @@ test('asking without writing gives the router\'s own answer, and writing nothing
     ['switched off', (am) => { am.accounts[1].enabled = false; }, false],
     ['exhausted', (am) => { am.accounts[1].status = 'exhausted'; }, false],
     ['upstream throttle running', (am) => { am.accounts[1].provisionalUpstreamUntil = Date.now() + 30_000; }, false],
+    // The learned GLM limit of #59: a row that refused a request takes no more than it was carrying.
+    ['learned GLM limit full', (am) => { Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 1000, inFlight: 1 }); }, false],
+    ['learned GLM limit with room', (am) => { Object.assign(am.accounts[1], { providerCap: 3, providerCapAt: Date.now() - 1000, inFlight: 1 }); }, true],
+    // An hour with no refusal forgets the limit. The screen reads it as gone and must not forget it.
+    ['learned GLM limit an hour old, row full', (am) => { Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 61 * 60_000, inFlight: 1 }); }, true],
   ];
   for (const [name, setup, expected] of cases) {
     const am = new AccountManager([oauth('a1'), glm('g1')], 0.9);
@@ -71,6 +80,16 @@ test('asking without writing gives the router\'s own answer, and writing nothing
     // The router's real call answers the same, and is the one that does the writing.
     assert.equal(am._isAvailable(am.accounts[1]), expected, `${name}: the router's answer`);
   }
+});
+
+test('a learned GLM limit an hour old is read as gone by the screen and forgotten by the router', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9);
+  Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+  Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 61 * 60_000, inFlight: 1 });
+  assert.equal(am._isAvailable(am.accounts[1], { peek: true }), true, 'the screen: the row has room');
+  assert.equal(am.accounts[1].providerCap, 1, 'the screen did not forget the limit');
+  assert.equal(am._isAvailable(am.accounts[1]), true, 'the router: the row has room');
+  assert.equal(am.accounts[1].providerCap, null, 'the router forgot the limit');
 });
 
 test('the router still ends a pause that has run out (the screen must not take that over)', () => {
