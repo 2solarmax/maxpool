@@ -957,7 +957,7 @@ test('streaming response is not committed until first upstream chunk is availabl
   }
 });
 
-test('a body over the retry limit is held after a 429 (never re-sent at once) and served when the account frees', async () => {
+test('a body over the retry limit is held after a 429 for that account only: never sent to another account, and served when it frees', async () => {
   const seen = [];
   const upstream = http.createServer((req, res) => {
     seen.push(req.headers.authorization);
@@ -970,7 +970,7 @@ test('a body over the retry limit is held after a 429 (never re-sent at once) an
     res.end(JSON.stringify({ ok: true, usage: { input_tokens: 1, output_tokens: 1 } }));
   });
   const upstreamPort = await listen(upstream);
-  const am = new AccountManager([accounts()[0]], 0.90);
+  const am = new AccountManager(accounts(), 0.90);
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'tc-test' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
@@ -978,8 +978,11 @@ test('a body over the retry limit is held after a 429 (never re-sent at once) an
     queue: { enabled: true, pollMs: 20, nonStreamMaxWaitMs: 4000 },
   });
   const proxyPort = await listen(proxy);
-  // The refusal benches the account for 60 s; it frees shortly after the hold begins.
+  // The refusal benches a1 for 60 s. a2 is free the whole time: the body must not go there.
+  // a1 frees shortly after the hold begins.
+  let seenWhileHeld = null;
   const free = setTimeout(() => {
+    seenWhileHeld = [...seen];
     const a = am.accounts[0];
     a.status = 'active';
     a.rateLimitedUntil = Date.now() - 1;
@@ -993,7 +996,8 @@ test('a body over the retry limit is held after a 429 (never re-sent at once) an
       signal: AbortSignal.timeout(8000),
     });
     assert.equal(res.status, 200, 'held, not answered with a 429 while the account was about to free');
-    assert.deepEqual(seen, ['Bearer t1', 'Bearer t1'], 'sent once per attempt, on the same account: never replayed to another at once');
+    assert.deepEqual(seenWhileHeld, ['Bearer t1'], 'while a1 was benched nothing was sent: a replay to the free a2 would break the retry limit');
+    assert.deepEqual(seen, ['Bearer t1', 'Bearer t1'], 'sent once per attempt, both on the account that refused');
   } finally {
     clearTimeout(free);
     await close(proxy);

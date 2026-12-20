@@ -2812,7 +2812,7 @@ async function forwardRequest(
         `all routes failed after 429 from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'quota',
-        { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`] },
+        { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`], holdFor: account },
       );
       if (queued) return;
 
@@ -2992,7 +2992,7 @@ async function forwardRequest(
         `all routes failed after ${upstreamRes.status} from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
-        { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'] },
+        { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'], holdFor: account },
       );
       if (queued) return;
 
@@ -3825,7 +3825,7 @@ async function forwardRequest(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
         retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'network',
-        { attempt: [account.name, transientKind, 'transient; no other route'] },
+        { attempt: [account.name, transientKind, 'transient; no other route'], holdFor: account },
       );
       if (queued) return;
       // F3: a request with a deadline that ran out of routes on a first-byte timeout answers the request-scoped
@@ -3870,7 +3870,7 @@ async function forwardRequest(
       `all routes failed after proxy error from "${account.name}"`,
       req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
       retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'proxy',
-      { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`] },
+      { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`], holdFor: account },
     );
     if (queued) return;
     ctx.status = 502;
@@ -5259,6 +5259,8 @@ async function queueAndRetry(...args) {
   if (!desc || !Array.isArray(desc.attempt)) return queueAndRetryInner(...args, null, null);
   const inner = args.slice(0, -1);
   const [acct, kind, detail] = desc.attempt;
+  // A body too large to replay may wait for the account that refused it, and for no other.
+  const holdFor = desc.holdFor && !inner[12] ? desc.holdFor : null;   // inner[12] = canRetryBufferedBody
   let held = false;
   let finalized = false;
   const onHold = () => {
@@ -5272,7 +5274,7 @@ async function queueAndRetry(...args) {
     if (held) console.log(`[Maxpool] hold gave up for the (${kind}) attempt on "${acct}" → surfaced`);
     else logFailedAttempt(acct, kind, `${detail}; not held`, 'surfaced');
   };
-  const result = await queueAndRetryInner(...inner, onGiveUp, onHold);
+  const result = await queueAndRetryInner(...inner, onGiveUp, onHold, holdFor);
   if (!result) onGiveUp();
   return result;
 }
@@ -5280,7 +5282,7 @@ async function queueAndRetry(...args) {
 async function queueAndRetryInner(
   reason, req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
   retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody = canRetryBufferedBody, cause = 'quota',
-  onGiveUp = null, onHold = null,
+  onGiveUp = null, onHold = null, holdFor = null,
 ) {
   const giveUp = (msg) => { onGiveUp?.(); return finishQueuedStreamIfNeeded(res, requestInfo, msg); };
   if (!queueConfig.enabled || !canQueueBufferedBody || (res.headersSent && !requestInfo.queueHeartbeatActive) || res.destroyed || res.closed) {
@@ -5304,6 +5306,12 @@ async function queueAndRetryInner(
   // the next-best account instead of parking the request on one busy account.
   if (requestInfo.pinAccount != null) return false;
   if (cause === 'network' && !canQueueBufferedBody) return false;
+  // A body too large to replay across accounts may hold only for the ONE account that
+  // refused it: every other row is excluded from the wait and from the resumed send, so the
+  // limit on replaying a large body is kept and the request still waits instead of failing.
+  // If that account can never recover inside the window, the hold below declines as usual.
+  const holdExcluded = holdFor ? new Set(accountManager.accounts.filter(a => a !== holdFor).map(a => a.index)) : null;
+  if (holdExcluded && holdExcluded.size >= accountManager.accounts.length) return false;
   // NETWORK SOAK, hard-bounded. A brief connectivity blip should not throw away a turn —
   // but an unbounded soak is worse than a fast error (it presents as a hang, which is the
   // failure mode the user explicitly fears). Bound the SUM of time actually HELD (never the
@@ -5358,7 +5366,9 @@ async function queueAndRetryInner(
   const countTokensMaxWaitMs = queueConfig.countTokensMaxWaitMs == null
     ? 8000
     : Math.max(0, Number(queueConfig.countTokensMaxWaitMs) || 0);
-  const retryPlan = accountManager.nextRetryForRequest?.(requestInfo, new Set()) || {
+  // A held large body may only return to the account that refused it: judge recovery on that
+  // account alone (an idle sibling is no recovery for a body that must not be replayed).
+  const retryPlan = accountManager.nextRetryForRequest?.(requestInfo, holdExcluded || new Set()) || {
     retryAfterMs: Infinity,
     cause: 'unavailable',
   };
@@ -5487,7 +5497,7 @@ async function queueAndRetryInner(
   requestInfo._service?.wait();
   let available;
   try {
-    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now());
+    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now(), holdExcluded);
   } finally {
     // Charge exactly the time this hold lasted, once — ended by a route, expiry or the client leaving.
     if (cause === 'network') requestInfo.networkHeldMs = (requestInfo.networkHeldMs ?? 0) + Math.max(0, Date.now() - holdStartedAt);
@@ -5511,7 +5521,7 @@ async function queueAndRetryInner(
   // re-holdability on a post-resume failover.
   return forwardRequest(
     req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir,
-    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, new Set(),
+    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, holdExcluded || new Set(),
   ).then(() => true);
 }
 
@@ -5624,7 +5634,7 @@ function finishQueuedStreamIfNeeded(res, requestInfo, message) {
   return true;
 }
 
-async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs) {
+async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs, excludedIndexes = new Set()) {
   const startedAt = Date.now();
   const pollMs = Math.max(100, Number(queueConfig.pollMs) || 1000);
   let closed = false;
@@ -5636,7 +5646,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
     while (Date.now() - startedAt < maxWaitMs) {
       if (closed || res.destroyed) return false;
       if (
-        accountManager.hasAvailableRoute(requestInfo, new Set())
+        accountManager.hasAvailableRoute(requestInfo, excludedIndexes)
         && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false
       ) return true;
 
@@ -5659,7 +5669,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
       await sleep(Math.min(jittered, remaining));
     }
 
-    return accountManager.hasAvailableRoute(requestInfo, new Set())
+    return accountManager.hasAvailableRoute(requestInfo, excludedIndexes)
       && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false;
   } finally {
     if (closed || res.destroyed) {
