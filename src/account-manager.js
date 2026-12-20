@@ -7046,7 +7046,7 @@ export class AccountManager {
 
   /** One read-only ownership rule for history, open windows and link exports.
    *  A bare login can already belong to a workspace no longer in the account list. */
-  _reportOwner(x, name) {
+  _reportOwner(x, name, { exporting = false } = {}) {
     const provider = cacheProvider(x);
     const id = this.capacityIdentity(x) || (!x.remote && x.type === 'apikey' && credentialFp(x.credential));
     const uuid = x.remote ? x.remoteUuid : x.accountUuid;
@@ -7060,6 +7060,9 @@ export class AccountManager {
       const bare = `uuid:${uuid}`;
       bareStamp = JSON.stringify([provider, bare]);
       assigned = this.capacity.assignedCacheOwner(bareStamp);
+      // The receiver sees only the row's explicit organization, not this pool's
+      // other aliases. Never certify a workspace using evidence absent on the wire.
+      if (exporting && !x.organizationUuid && (orgs.size || org || assigned)) return () => 'unknown';
       if (!assigned && orgs.size <= 1) known.add(bare);
       if (org) {
         known.add(`${bare}:${org}`);
@@ -7130,7 +7133,25 @@ export class AccountManager {
       const fits = a && cacheProvider(a) === this.capacity.kindExpectedFor(name);
       const identity = fits ? this._capacityBinding(a) : null;
       this.capacity.bindIdentity(name, identity || (kind ? null : 'unattributed'));
+      if (fits) this.noteCapacityIdentity(a);
     }
+  }
+
+  // Called on trusted updates of an existing local login, not from link discovery
+  // or a display read. A save immediately after learning the workspace must suffice.
+  noteCapacityIdentity(account) {
+    if (!account || account.remote) return;
+    if (account.type === 'oauth' && account.accountUuid && account.organizationUuid) {
+      const provider = cacheProvider(account);
+      if (this._capacityOrgs(provider, account.accountUuid).size === 1) {
+        const bare = `uuid:${account.accountUuid}`;
+        const key = JSON.stringify([provider, bare]);
+        const target = JSON.stringify([provider, `${bare}:${account.organizationUuid}`]);
+        const assigned = this.capacity.assignCacheOwner(key, target);
+        this.capacity.qualifyIdentity(account.name, key, assigned || target);
+      }
+    }
+    this.bindWaitingCapacityName(account.name);
   }
 
   bindWaitingCapacityName(name) {
@@ -7938,7 +7959,7 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
-    this.bindWaitingCapacityName(acctData.name);
+    this.noteCapacityIdentity(this.accounts[index]);
     return index;
   }
 
@@ -7982,7 +8003,7 @@ export class AccountManager {
       account.consecutiveFailures = 0;
       account.refreshDead = false;
     }
-    this.bindWaitingCapacityName(account.name);
+    this.noteCapacityIdentity(account);
     return idx;
   }
 
@@ -8860,6 +8881,11 @@ export class AccountManager {
 
   getStatus() {
     const now = Date.now();
+    const ownership = new Map();
+    const owns = (a, c) => {
+      if (!ownership.has(a)) ownership.set(a, this._reportOwner(a, a.name, { exporting: true }));
+      return ownership.get(a)(c) === 'mine';
+    };
     return {
       // Owner-only means a linked pool never re-exports an upstream total.
       ownedProviderCache: this._ownedProviderCache(now),
@@ -8971,15 +8997,15 @@ export class AccountManager {
         // `owned` tells a linked report whether this identity earned each stamped
         // window. Owner keys stay here, and placement ignores the flag.
         cycles: a.remote ? null : {
-          wk: this.capacity?.exportCycles(a.name, 'wk', CAPACITY_EXPORT_LIMIT.wk, c => this.capacityOwnedBy(a, c)) || [],
-          ses: this.capacity?.exportCycles(a.name, 'ses', CAPACITY_EXPORT_LIMIT.ses, c => this.capacityOwnedBy(a, c)) || [],
+          wk: this.capacity?.exportCycles(a.name, 'wk', CAPACITY_EXPORT_LIMIT.wk, c => owns(a, c)) || [],
+          ses: this.capacity?.exportCycles(a.name, 'ses', CAPACITY_EXPORT_LIMIT.ses, c => owns(a, c)) || [],
         },
         // D3 (audit 2026-11-18): the OPEN window rides beside the closed ones so a
         // linked pool can show a LIVE Current for mirror rows — closed-only export
         // meant every cloud row could never show the running week.
         open: a.remote ? null : {
-          wk: this.capacity?.exportOpenCycle(a.name, 'wk', c => this.capacityOwnedBy(a, c)) || null,
-          ses: this.capacity?.exportOpenCycle(a.name, 'ses', c => this.capacityOwnedBy(a, c)) || null,
+          wk: this.capacity?.exportOpenCycle(a.name, 'wk', c => owns(a, c)) || null,
+          ses: this.capacity?.exportOpenCycle(a.name, 'ses', c => owns(a, c)) || null,
         },
         upstream: a.upstream,
         profiles: a.profiles,

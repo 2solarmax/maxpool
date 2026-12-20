@@ -460,6 +460,12 @@ export class CapacityLedger {
     if (rec && typeof key === 'string' && !rec.identity) rec.identity = key;
   }
 
+  // Legacy ledgers may have a name binding but no per-owner cache record.
+  qualifyIdentity(name, bare, qualified) {
+    const rec = this._accounts.get(name);
+    if (rec?.identity === bare) rec.identity = qualified;
+  }
+
   identityOf(name) { return this._accounts.get(name)?.identity ?? null; }
 
   /** The kind of account that may claim a name's waiting history. Set once, when the

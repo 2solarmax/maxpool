@@ -830,7 +830,8 @@ test('history and status reads preserve workspace assignments, even across a mov
   const original = make();
   original.accounts[0].organizationUuid = 'first';
   assert.equal(read(original), 3e8);
-  original.accrueCapacity(0, { input: 1 }, now + 1000);
+  // Disk sync can be followed immediately by shutdown: no more usage before save.
+  original.noteCapacityIdentity(original.accounts[0]);
   const saved = original.capacity.serialize();
   const bare = saved.accounts.work.wk.closed[0].owner;
   assert.equal(JSON.parse(saved.ownerCache[bare].assignedOwner)[1], 'uuid:user:first');
@@ -852,6 +853,55 @@ test('history and status reads preserve workspace assignments, even across a mov
   native.addAccount(account('first'));
   assert.equal(read(native), 3e8, 'the same workspace keeps its native history');
   assert.equal(native.getStatus().accounts[0].cycles.wk[0].owned, true);
+});
+
+test('a sender cannot certify a workspace it does not identify on the link', () => {
+  const make = (name, organizationUuid, tokens) => {
+    const am = new AccountManager([{ type: 'oauth', provider: 'codex', name, accountUuid: 'user', organizationUuid }], 0.9);
+    am.accrueCapacity(0, { input: tokens }, now - week);
+    am.capacity.closeCycle(name, 'wk', now, { resetAt: now, finalUtilization: 1 });
+    return am;
+  };
+  const sender = make('sender', 'first', 3e8);
+  const qualified = sender.getStatus();
+  assert.equal(qualified.accounts[0].cycles.wk[0].owned, true);
+  sender.accounts[0].organizationUuid = null;
+  sender.syncRemoteMirrors({ name: 'sibling', lastOkAt: now, status: make('sibling', 'first', 1).getStatus() });
+  const before = sender.capacity.serialize();
+  const unknown = sender.getStatus();
+  assert.deepEqual(sender.capacity.serialize(), before);
+  assert.equal(unknown.accounts[0].organizationUuid, null);
+  assert.equal(unknown.accounts[0].cycles.wk[0].owned, false);
+  assert.equal(unknown.accounts[0].open.ses.owned, false);
+  const receive = (org, status) => {
+    const am = make('viewer', org, 7e8);
+    am.syncRemoteMirrors({ name: 'sender', lastOkAt: now, status });
+    return am.capacityRows(am.accounts.map(a => a.index)).map(r => capacityReport(am, r, 'wk'));
+  };
+  for (const org of ['first', 'second']) {
+    const rows = receive(org, unknown);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].stats, null);
+    assert.equal(rows[0].unproven, true);
+  }
+  assert.deepEqual(receive('first', qualified).map(r => r.stats.last), [1e9]);
+  assert.deepEqual(receive('second', qualified).map(r => r.stats.last).sort((a, b) => a - b), [3e8, 7e8]);
+});
+
+test('link-specific prices are reconciled independently of mirror order', t => {
+  const one = registry(t, [{ currency: 'USD', cycle: 'monthly', price: 100 }], 'one');
+  const two = registry(t, [{ currency: 'USD', cycle: 'monthly', price: 200 }], 'two');
+  const both = { ui: { subscriptionRegistries: [...one.ui.subscriptionRegistries, ...two.ui.subscriptionRegistries] } };
+  for (const order of [['one', 'two'], ['two', 'one']]) {
+    const am = new AccountManager([], 0.9);
+    for (const name of order) am.syncRemoteMirrors({ name, lastOkAt: now, status: { accounts: [{
+      type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org', enabled: true,
+      quota: {}, cycles: { wk: [{ ...cloudWeek(3), owned: true }] }, open: {},
+    }] } });
+    assert.equal(am.capacityRows([0, 1])[0].group.length, 2);
+    assert.match(codex(page(am, two)), /\$200\/mo/);
+    assert.match(codex(page(am, both)), /Multiple plans.*--\s*$/);
+  }
 });
 
 test('compatible alias metadata does not hide a verified price or pick a tier by order', t => {

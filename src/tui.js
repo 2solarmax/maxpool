@@ -3235,6 +3235,7 @@ export class TUI {
         amAcct.expiresAt = creds.expiresAt;
         amAcct.accountUuid = entry.accountUuid;
         amAcct.organizationUuid = entry.organizationUuid;
+        this.am.noteCapacityIdentity?.(amAcct);
         amAcct.name = name;
         // Fresh tokens from re-auth revive a dead-refresh account. This in-place
         // update is the actual re-login path (the index.js reconcile sees no change
@@ -3304,7 +3305,10 @@ export class TUI {
 
   _mirrorOrganization(entry) {
     const live = this._runningAccount(entry);
-    if (live) live.organizationUuid = entry.organizationUuid;
+    if (live) {
+      live.organizationUuid = entry.organizationUuid;
+      this.am.noteCapacityIdentity?.(live);
+    }
   }
 
   _runningAccount(entry) {

@@ -18,6 +18,11 @@
 
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
+Bind a bare login when a trusted local identity update learns its workspace,
+without waiting for a request. Do not export an ownership claim that relies on
+a workspace missing from the link row. Reconcile all link-scoped plan entries
+before using local aliases. The primary mirror is not a billing preference.
+
 Reading capacity or exporting ownership must not assign a cache owner. A saved
 workspace assignment takes precedence over current membership. Within one group,
 use the known workspace even if an older link omits it. Compare only populated

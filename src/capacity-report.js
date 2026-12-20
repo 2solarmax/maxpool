@@ -121,16 +121,16 @@ const currencyMark = currency => currency === 'USD' ? '$' : currency === 'EUR' ?
 
 export function capacityBilling(config, am, row) {
   const a = am.accounts[row.index];
-  // The viewing machine's current registry entry for this link takes precedence.
-  // Otherwise reconcile all local aliases. Never choose between conflicting prices
-  // by row order, or collapse multiple subscriptions on a single account.
+  // Reconcile all link-scoped terms on the viewing machine before falling back
+  // to local aliases. The primary row determines neither price nor precedence.
   const today = new Date().toISOString().slice(0, 10);
   const lookup = x => {
     const terms = subscriptionTermsFor(config, x);
     return { x, terms, active: terms.filter(t => !t.endsOn || t.endsOn >= today) };
   };
-  const linked = a.remote ? lookup(a) : null;
-  const sources = linked?.active.length ? [linked] : row.group.map(i => am.accounts[i]).filter(x => !x.remote).map(lookup);
+  const members = row.group.map(i => am.accounts[i]);
+  const linked = members.filter(x => x.remote).map(lookup);
+  const sources = linked.some(m => m.active.length) ? linked : members.filter(x => !x.remote).map(lookup);
   const current = sources.filter(m => m.active.length);
   if (current.some(m => m.active.length > 1)) return { plan: 'Multiple plans' };
   if (current.length) {
@@ -152,7 +152,7 @@ export function capacityBilling(config, am, row) {
     return { plan: `${tier}${renewal}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, renewal: !!renewal,
       foreign: currency !== 'USD' };
   }
-  if (linked?.terms.length || sources.some(m => m.terms.length)) return { plan: 'Ended' };
+  if (linked.some(m => m.terms.length) || sources.some(m => m.terms.length)) return { plan: 'Ended' };
   // Legacy local settings are monthly estimates, not evidence of a linked invoice.
   if (a.remote || !isClaudeOAuthAccount(a) || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
   const monthly = am.monthlyPriceFor(row.priceAccount);
