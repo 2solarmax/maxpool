@@ -1,6 +1,7 @@
 /* global Headers, Response */
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { noteResponsesEvidence } from './routing-service-analytics.js';
 import { foreignToolBlockText } from './provider-thinking-scrub.js';
 
 export const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
@@ -204,7 +205,7 @@ export function toOpenAIRequest(json, model, { native = false, priorSearches = w
   return { body, toolNames, webSearch: webSearch?.name, boundedSearch };
 }
 
-async function* readEvents(body) {
+async function* readEvents(body, trace) {
   const decoder = new TextDecoder();
   let pending = '';
   for await (const chunk of body) {
@@ -214,7 +215,11 @@ async function* readEvents(body) {
       const frame = pending.slice(0, boundary.index);
       pending = pending.slice(boundary.index + boundary[0].length);
       const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-      if (data && data !== '[DONE]') yield JSON.parse(data);
+      if (data && data !== '[DONE]') {
+        const event = JSON.parse(data);
+        noteResponsesEvidence(trace, event);
+        yield event;
+      }
     }
     if (pending.length > 16 * 1024 * 1024) throw new Error('OpenAI event exceeds size limit');
   }
@@ -450,7 +455,7 @@ function jsonResponse(body, status, headers) {
  * meaningful event before releasing the response to the existing retry layer,
  * so early structured quota failures can take the same failover path as HTTP 429.
  */
-export async function fromOpenAIResponse(response, { model, stream, toolNames, webSearch, upstreamModel, upstreamEffort, defaultEffort }) {
+export async function fromOpenAIResponse(response, { model, stream, toolNames, webSearch, upstreamModel, upstreamEffort, defaultEffort, trace }) {
   const headers = normalizedHeaders(response.headers);
   if (!response.ok) {
     const error = (await response.json().catch(() => null))?.error;
@@ -466,7 +471,7 @@ export async function fromOpenAIResponse(response, { model, stream, toolNames, w
     await response.body?.cancel();
     return jsonResponse(errorEvent(502), 502, headers);
   }
-  const events = readEvents(response.body);
+  const events = readEvents(response.body, trace);
   let id;
   let servedModel;
   let servedEffort;

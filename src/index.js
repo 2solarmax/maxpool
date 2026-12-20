@@ -803,6 +803,8 @@ async function serverWorkerCommand() {
   if (savedState?.callerStats) accountManager.restoreCallerStats?.(savedState.callerStats);
   // Per-person assignments + last use (unreadable or missing = relearn from traffic).
   if (savedState?.perPerson) accountManager.restorePerPersonState?.(savedState.perPerson);
+  // Adaptive limits keep their absolute deadlines across restarts.
+  if (savedState?.limits) accountManager.restoreLimitState?.(savedState.limits);
 
   // ── config-sourced providers (GCP Secret Manager) ──────────────────────────
   // Provider keys (GLM, Kimi) defined in the config's `providers` section, each
@@ -924,6 +926,8 @@ async function serverWorkerCommand() {
           // PER-PERSON ROUTING: account assignments, last use and per-person use, so a
           // restart keeps who holds which account (SC 6). Same guarded payload.
           perPerson: accountManager.exportPerPersonState?.() || null,
+          // Adaptive per-account limits, recovery progress and trial backoff.
+          limits: accountManager.exportLimitState?.() || null,
           // Last-good remote identity maps — the boot-time single-writer guard reads
           // these (see restore above). Rides the same generation-guarded payload.
           poolIdentities: accountManager.exportPoolIdentities?.() || null,
@@ -1779,6 +1783,7 @@ async function serverWorkerCommand() {
     accountManager.restoreNativeCodexConversationOwners(finalState?.nativeCodexConversationOwners);
     // The old worker's final assignments (it may have claimed accounts after our boot).
     if (finalState?.perPerson) accountManager.restorePerPersonState?.(finalState.perPerson);
+    if (finalState?.limits) accountManager.restoreLimitState?.(finalState.limits);
   };
 
   const becomePrimary = async ({ viaTakeover }) => {
@@ -3094,9 +3099,9 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
   if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {
     memConfig.ui = { ...memConfig.ui, subscriptionRegistries: diskConfig.ui?.subscriptionRegistries };
   }
-  // routing.perPerson follows the disk, presence and absence alike (routingFromDisk): a
-  // hand edit, or the block's removal, applies within one sync, no restart — except while a
-  // TUI toggle is still on its way to disk.
+  // routing.perPerson and routing.limits follow the disk, presence and absence alike
+  // (routingFromDisk): a hand edit, or the block's removal, applies within one sync, no
+  // restart — except a per-person toggle still on its way to disk.
   memConfig.routing = routingFromDisk(diskConfig.routing, memConfig.routing, switchState);
   const preferredApplied = accountManager.setRoutingMode(
     memConfig.routing.mode,

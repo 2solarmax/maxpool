@@ -237,6 +237,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-20 · #15 — One adaptive per-account limit for z.ai, Kimi and Codex; a gate only after a busy refusal
+
+A burst of z.ai refusals used to step an account's learned limit down once per refused request, to one at a time for an hour; z.ai code 1313 took the same path. z.ai, Kimi and Codex accounts now have one limit, cut once per burst to floor(0.7 x the requests that were running) and never above what real answers have proved. It comes back only through used demand after 15 clean minutes or a served trial. Owner criterion: no added waits: the limit is a hard admission gate only for the hour after that account refused for being too busy; otherwise admission is as before (hard caps 50/150, plus an explicitly configured ceiling). Each family starts at the configured pin depth (2 x `perAccountConcurrencyTarget`, 6 by default), so existing pin thresholds and the warm-hold and room knobs keep their values. Anthropic 429s are quota and organisation signals, so no Claude refusal ever moves a limit and Claude accounts are never gated below ordinary depth. At most one trial runs per family across the pool, and only a completed model answer grows a limit or promotes a trial: an HTTP 200 whose body is an error, a refusal or an empty message, a cut-off stream, count_tokens and metadata requests count for nothing and do not take the trial slot. A Codex refusal that its usage headers place at a weekly or five-hour wall (99.9% included) is a quota wall on both Codex routes and never also a concurrency signal. The doubling bench, its streak and a still-running bench deadline survive restarts beside a later quota refusal. `routing.limits.mode: "off"` restores the previous code.
+
 ### 2026-12-17 · #14 — Make Wi-Fi name access explicit
 
 CoreWLAN can return access points with no names. A saved list alone cannot tell which are nearby. Distinguish unreadable names from a scan with no matches, ask for Location access only from the menu, and verify from Maxbar itself without joining. Never infer a saved name from an anonymous scan result.
