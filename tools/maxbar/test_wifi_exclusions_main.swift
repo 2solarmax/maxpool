@@ -315,6 +315,24 @@ do {
     check(!isTransientJoinError("Error: 3900  no minus sign"), "the minus sign is part of the code")
     check(!isTransientJoinError("Wi-Fi interface unavailable"), "a missing interface is not retried")
     check(joinErrorText(-3905, "timed out") == "Error: -3905  timed out", "both join routes format errors alike")
+    check(joinErrorText(-3901, "two\nlines") == "Error: -3901  two lines", "a direct error is one line, so a later split cannot be fooled by it")
+    check(joinErrorCode("Error: -3900  x") == -3900 && joinErrorCode("no code") == nil, "the error code is read from an error line")
+    // A saved network's name is part of networksetup's answer, after "Failed to join
+    // network ". The real code is on the next line and must be the one that decides.
+    let oddName = "Failed to join network Error: -3905 net.\nError: -3900  The operation couldn’t be completed. tmpErr"
+    check(joinErrorCode(oddName) == -3900 && isTransientJoinError(oddName) && !timedOutJoin(oddName),
+          "a network name that contains an error code does not decide: the real error line does")
+    let oddName2 = "Failed to join network Could not find network box.\nError: -3909  Association denied"
+    check(!isTransientJoinError(oddName2), "a network name that contains \"Could not find network\" does not make a denial a refusal")
+    check(isTransientJoinError("Could not find network " + home + ".") && isTransientJoinError(kJoinNotFound), "the not-found answer is still a refusal")
+    let oddName3 = "Failed to join network Error: -3905 a.\nError: -3909  Association denied"
+    check(!timedOutJoin(oddName3) && !isTransientJoinError(oddName3), "a name with a timeout-looking line does not send a denial to the trial")
+    check(joinErrorCode("Error: -  x") == nil, "a code needs digits")
+    // Text before "Error: -" on a line is never read as the code, even when it holds digits
+    // where a code would sit (8 characters in, the length of "Error: -").
+    check(joinErrorCode("Network 3905 then Error: -1") == nil && joinErrorCode("Network 3900 Error: -3909") == nil,
+          "an error code counts only at the start of a line")
+    check(joinErrorCode("Error: -  x") == nil, "a code needs digits")
     check(transientPhoneJoinError(tmpErr) && transientPhoneJoinError(notFound), "the phone join still retries its two answers")
     check(!transientPhoneJoinError(cwTimeout), "the phone join's rule is unchanged: a timeout is not retried there")
 
@@ -329,6 +347,15 @@ do {
     let directRefusedNameDenied = "Error: -3900  refused" + kByNameAnswer + "Failed to join network \(home).\nError: -3909  denied"
     check(!isTransientJoinError(directRefusedNameDenied), "after a direct refusal, a by-name denial is not retried")
     check(joinVerdict(bothRefused) == Substring(tmpErr), "the verdict is the by-name answer")
+    // Split at the FIRST separator: the direct part never holds one, while the name in
+    // networksetup's answer can. Splitting at the last one would judge "Error: -3909  denied"
+    // without its network line, which changes nothing here, but with a name that ends in
+    // a code-like line it would judge the name.
+    let nameHoldsSeparator = "Error: -3900  refused" + kByNameAnswer + "Failed to join network a" + kByNameAnswer + "b.\nError: -3909  denied"
+    check(joinVerdict(nameHoldsSeparator) == Substring("Failed to join network a" + kByNameAnswer + "b.\nError: -3909  denied"),
+          "the verdict starts at the first separator, so a name holding one is still part of the by-name answer")
+    check(!isTransientJoinError(nameHoldsSeparator) && !timedOutJoin(nameHoldsSeparator),
+          "a network name that contains the separator does not change the verdict")
     check(joinVerdict(cwTimeout) == Substring(cwTimeout), "a single answer is its own verdict")
     check(timedOutJoin(cwTimeout), "a CoreWLAN timeout is recognised")
     check(!timedOutJoin(tmpErr) && !timedOutJoin(notFound), "a refusal is not a timeout")
@@ -403,40 +430,70 @@ do {
     check(benchDurationText(45) == "45 s" && benchDurationText(90) == "90 s", "a short pause is logged in seconds, never as 0 min")
     check(benchDurationText(600) == "10 min" && benchDurationText(7200) == "120 min", "a long pause is logged in minutes")
 
-    // Join targets: CoreWLAN joins by the scanned object; a name alone falls back to
-    // networksetup. The strongest hit per saved name is kept; unsaved names never are.
-    func hit(_ name: String?, _ rssi: Int, _ index: Int) -> ScanHit { ScanHit(name: name, rssi: rssi, index: index) }
-    let saved = [home, car]
-    let full = WiFiDiscovery(names: nil, saved: saved, scan: [hit(home, -50, 0), hit(home, -70, 1), hit(car, -60, 2), hit("Not Saved", -10, 3)])
-    check(full.seen == [home, car, "Not Saved"], "names come from the scan when no name list is given")
-    check(full.unnamed == 0, "a scan with no anonymous networks counts none")
-    check(full.targets == [home: hit(home, -50, 0), car: hit(car, -60, 2)], "the strongest hit of each saved network is the join target")
-    check(full.targets["Not Saved"] == nil, "a network nobody saved gets no join target")
-    let mixed = WiFiDiscovery(names: nil, saved: saved, scan: [hit(nil, -40, 0), hit("", -41, 1), hit(home, -50, 2)])
-    check(mixed.unnamed == 2 && mixed.seen == [home] && mixed.targets == [home: hit(home, -50, 2)], "anonymous scan results are counted, never targeted")
-    let noScan = WiFiDiscovery(names: [home], saved: saved)
-    check(noScan.seen == [home] && noScan.targets.isEmpty, "a name-only result has no join target")
-    var directed = noScan
-    directed.remember(hit(car, -65, 9), as: car)
-    check(directed.targets[car] == hit(car, -65, 9), "a directed scan hit becomes the join target")
-    directed.remember(hit(car, -55, 10), as: car)
-    check(directed.targets[car] == hit(car, -55, 10), "among directed hits the strongest is kept")
-    directed.remember(hit(car, -75, 11), as: car)
-    check(directed.targets[car] == hit(car, -55, 10), "a weaker later directed hit does not replace it")
-    var withFull = full
-    withFull.remember(hit(home, -90, 8), as: home)
-    check(withFull.targets[home] == hit(home, -50, 0), "a weaker directed hit does not replace a full-scan hit")
-    withFull.remember(hit(home, -30, 9), as: home)
-    check(withFull.targets[home] == hit(home, -30, 9), "a stronger directed hit does: it is the better access point")
-    var unsavedDirected = noScan
-    unsavedDirected.remember(hit("Not Saved", -30, 5), as: "Not Saved")
-    check(unsavedDirected.targets["Not Saved"] != nil, "the caller only asks for saved names; the store keeps what it is given")
-    let tied = WiFiDiscovery(names: nil, saved: saved, scan: [hit(home, -60, 0), hit(home, -60, 1)])
-    check(tied.targets[home] == hit(home, -60, 0), "equal signal keeps the first hit")
-    let emptySaved = WiFiDiscovery(names: nil, saved: [], scan: [hit(home, -50, 0)])
-    check(emptySaved.targets.isEmpty, "no saved networks: no join targets")
-    let emptyScan = WiFiDiscovery(names: nil, saved: saved, scan: [])
-    check(emptyScan.seen.isEmpty && emptyScan.targets.isEmpty, "no scan results: nothing seen, no targets")
+    // Tries per look: three until macOS has refused this network, then one per look.
+    check(joinTries(priorRefusals: 0) == 3, "a network macOS has not refused gets three tries in one look")
+    check(joinTries(priorRefusals: 1) == 1 && joinTries(priorRefusals: 5) == 1, "a network macOS has refused gets one try per look")
+
+    // The bench state the controller keeps. Its logic lives here, where the checks and the
+    // CI mutants can reach it (a controller-only counter was once left unwritten).
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    var benches = WiFiBenches()
+    check(benches.benched(home, now: t0) == nil, "a network never benched is eligible")
+    // Six no-internet failures in a row, each after the last bench ran out: 10, 20, 40, 80, 120, 120 min.
+    var now = t0
+    let expected: [TimeInterval] = [600, 1200, 2400, 4800, 7200, 7200]
+    var pauses: [TimeInterval] = []
+    for _ in expected {
+        check(benches.benched(home, now: now) == nil, "the next failure comes after the last bench ran out")
+        pauses.append(benches.bench(home, kind: .failed, now: now))
+        now = benches.benched(home, now: now)! + 1
+    }
+    check(pauses == expected, "repeat no-internet failures double the pause up to 2 h")
+    check(benches.repeats(home, kind: .failed) == 6 && benches.repeats(home, kind: .refused) == 0, "no-internet failures are counted, refusals are not")
+    // Refusals on another network: 45, 90, 180 s.
+    var refusals: [TimeInterval] = []
+    now = t0
+    for _ in 1...3 {
+        refusals.append(benches.bench(car, kind: .refused, now: now))
+        now = benches.benched(car, now: now)! + 1
+    }
+    check(refusals == [45, 90, 180], "repeat refusals double the short pause")
+    // The two kinds do not touch each other's counts.
+    _ = benches.bench(home, kind: .refused, now: now)
+    check(benches.repeats(home, kind: .refused) == 1 && benches.repeats(home, kind: .failed) == 6, "a refusal does not touch the no-internet count")
+    check(benches.pause(home, kind: .failed).seconds == 7200 && benches.pause(home, kind: .failed).repeats == 7, "the no-internet backoff survives a run of refusals")
+    now = benches.benched(home, now: now)! + 1
+    _ = benches.bench(home, kind: .failed, now: now)
+    check(benches.repeats(home, kind: .failed) == 7 && benches.repeats(home, kind: .refused) == 1, "a no-internet failure does not touch the refusal count")
+    // A joined network starts its refusals over; its no-internet count stands until it passes its trial.
+    benches.forgetRefusals(home)
+    check(benches.repeats(home, kind: .refused) == 0 && benches.repeats(home, kind: .failed) == 7, "a join starts the refusals over and keeps the no-internet count")
+    check(benches.pause(home, kind: .refused).seconds == 45, "the next refusal after a join is the first again")
+    // A passed trial (or a lid open) ends the bench and forgets both counts.
+    benches.clear(home)
+    check(benches.benched(home, now: t0) == nil && benches.repeats(home, kind: .failed) == 0 && benches.repeats(home, kind: .refused) == 0, "a passed trial ends the bench and forgets both counts")
+    check(benches.pause(home, kind: .failed).seconds == 600 && benches.pause(home, kind: .refused).seconds == 45, "after a pass both kinds start at their first pause")
+    // Other networks are not touched by clearing one.
+    check(benches.repeats(car, kind: .refused) == 3, "clearing one network leaves the others")
+    // An expired bench is forgotten; its count stays, so the next failure still backs off.
+    benches.expire(now: now.addingTimeInterval(3600))
+    check(benches.until.isEmpty && benches.repeats(car, kind: .refused) == 3 && benches.pause(car, kind: .refused).seconds == 360, "an expired bench is forgotten but its count stands")
+
+    // The trial decision for a Wi-Fi Maxbar just joined, and for a join that timed out.
+    let trial = 45.0
+    check(trialDecision(onPhone: false, online: true, elapsed: 1, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .passed, "internet over the Wi-Fi passes the trial at once")
+    check(trialDecision(onPhone: true, online: true, elapsed: 1, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .fellToPhone, "a phone link right after a join means the Wi-Fi led back to the phone")
+    check(trialDecision(onPhone: false, online: false, elapsed: trial - 1, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .watching, "no internet yet: keep watching")
+    check(trialDecision(onPhone: false, online: false, elapsed: trial, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .noInternet, "no internet when the trial runs out: the Wi-Fi failed")
+    // A timed-out join from the phone: the Mac can still be on that phone while the switch finishes.
+    check(trialDecision(onPhone: true, online: true, elapsed: trial - 1, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .watching, "still on the phone right after a timed-out join is not a verdict")
+    check(trialDecision(onPhone: true, online: true, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .refused, "still on the phone when the trial runs out means the join was refused")
+    check(trialDecision(onPhone: true, online: true, elapsed: trial, trialSeconds: trial, fromTimeout: false, startedOnPhone: true) == .fellToPhone, "an ordinary join that ends on the phone is a fall back to the phone")
+    check(trialDecision(onPhone: false, online: true, elapsed: 1, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .passed, "a timed-out join that reaches the Wi-Fi with internet passes at once")
+    check(trialDecision(onPhone: false, online: false, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .noInternet, "a timed-out join that reaches a Wi-Fi with no internet fails the trial")
+    check(trialDecision(onPhone: false, online: false, elapsed: trial - 1, trialSeconds: trial, fromTimeout: true, startedOnPhone: false) == .watching, "a timed-out join from no phone still waits")
+    check(trialDecision(onPhone: true, online: false, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .refused, "on the phone with no internet after a timed-out join: still a refusal, no re-dial")
+    check(trialDecision(onPhone: true, online: true, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: false) == .fellToPhone, "a timed-out join that started off the phone and ends on one is a fall back to the phone")
 }
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")

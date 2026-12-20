@@ -111,39 +111,15 @@ struct WiFiDiscovery {
     private(set) var seen: Set<String>
     let unnamed: Int
     private var unnamedDirected = false
-    /// Join targets by saved name: the strongest scanned result per saved name
-    /// (index into the scan), or nothing when the name was only looked up.
-    private(set) var targets: [String: ScanHit] = [:]
     var hasUnnamed: Bool { unnamed > 0 || unnamedDirected }
     func namesUnavailable(matches: [String]) -> Bool {
         matches.isEmpty && hasUnnamed
     }
 
-    init(names: [String?]?, saved: [String] = [], scan: [ScanHit] = []) {
-        // A scan-only caller (no names list) is read from the scan itself, so the two
-        // inputs cannot disagree.
-        let listed = names ?? scan.map { $0.name }
-        let named = listed.compactMap { $0 }.filter { !$0.isEmpty }
+    init(names: [String?]?) {
+        let named = (names ?? []).compactMap { $0 }.filter { !$0.isEmpty }
         seen = Set(named)
-        unnamed = listed.count - named.count
-        for hit in scan where hit.name.map(saved.contains) == true { keep(hit, as: hit.name ?? "") }
-    }
-
-    /// A directed scan confirmed this network is the saved name it was asked for.
-    /// A full-scan hit stands: its signal was measured against every network in range.
-    /// Among directed hits the strongest is kept.
-    mutating func remember(_ hit: ScanHit, as name: String) {
-        if let kept = targets[name] { keep(hit, as: name, over: kept) }
-        else { targets[name] = hit }
-    }
-
-    private mutating func keep(_ hit: ScanHit, as name: String) {
-        guard let kept = targets[name] else { targets[name] = hit; return }
-        keep(hit, as: name, over: kept)
-    }
-
-    private mutating func keep(_ hit: ScanHit, as name: String, over kept: ScanHit) {
-        if hit.rssi > kept.rssi { targets[name] = hit }
+        unnamed = (names?.count ?? 0) - named.count
     }
 
     mutating func recordDirected(_ name: String?, requested: String) -> Bool {
@@ -152,14 +128,6 @@ struct WiFiDiscovery {
         seen.insert(name)
         return true
     }
-}
-
-/// One network a scan returned, in the form the pure logic can compare. `index`
-/// points at the scan result the join uses (CoreWLAN joins by the scanned object).
-struct ScanHit: Equatable, Sendable {
-    let name: String?
-    let rssi: Int
-    let index: Int
 }
 
 /// The saved list, never a broadcast name, determines what can be joined.
@@ -178,44 +146,70 @@ let kHotspotLookbackChecks = 4          // on the phone: look for remembered Wi-
 let kWiFiCooldownSeconds = 600.0        // a Wi-Fi with no internet sits out 10 min, doubling
 let kWiFiCooldownMaxSeconds = 7200.0    // per repeat failure, capped at 2 h (car Wi-Fi etc.)
 /// How long a saved network sits out after macOS refused to join it for now: at most
-/// one look-back interval (poll * look-back count), so the next look finds the network
-/// eligible instead of "cooling down". Pinned by a check against those two constants.
+/// the gap between two looks while on the phone, so the next look finds the network
+/// eligible instead of "cooling down". The looks fall kHotspotLookbackChecks polls
+/// apart and the cooldown is dropped at the start of a poll, so the gap to respect
+/// is one poll less. Pinned by a check against those two constants.
 let kWiFiRefusedCooldownSeconds = 45.0
 let kJoinRetryPauseSeconds = 4.0        // between tries of one join (phone or saved Wi-Fi)
 
-/// CoreWLAN error codes a saved-network join may try again after.
+/// CoreWLAN error codes a saved-network join treats specially.
 /// networksetup prints them as "Error: <code> ... tmpErr".
 enum CWJoinError: Int {
     /// The Wi-Fi daemon no longer holds the scan result it was handed. A fresh scan
     /// and another try fix it; resending the same object would not.
     case invalidParameter = -3900
+    /// The association was still running when the caller gave up: it may complete by
+    /// itself, so the link is watched instead of being judged failed.
     case timeout = -3905
 }
 
-/// The separator between the two answers when the direct route was refused and the
-/// same try fell back to networksetup (joinWiFi in Maxbar.swift).
+/// The separator between the two answers when the direct route failed and the same
+/// try went on by name (joinWiFi in Maxbar.swift).
 let kByNameAnswer = " | by name: "
 
-/// The answer that decides what happens next: the last route's. After a direct
-/// refusal the try went on by name, so that answer is the verdict; the direct one is
-/// kept in the full text only for the log.
+/// The answer that decides what happens next: the last route's. When the direct route
+/// failed and the try went on by name, that answer is the verdict; the direct one is
+/// kept in the full text only for the log. Split at the first separator: the direct
+/// part never holds one, while networksetup's answer holds the network's name, which can.
 func joinVerdict(_ text: String) -> Substring {
-    guard let range = text.range(of: kByNameAnswer, options: .backwards) else { return Substring(text) }
+    guard let range = text.range(of: kByNameAnswer) else { return Substring(text) }
     return text[range.upperBound...]
 }
+
+/// The code of an answer's error line: "Error: <code>" at the start of a line, taken
+/// from the last such line, with the digits read to the first other character. nil
+/// when there is none.
+/// - A line must start with it: a saved network's name is part of networksetup's
+///   text ("Failed to join network <name>."), and a name that happens to contain
+///   "Error: -3905" must not read as an error code.
+/// - The last one: networksetup prints its code on the line after the name, so a
+///   name that holds a line break and an "Error:" line still comes before the real one.
+func joinErrorCode<S: StringProtocol>(_ text: S) -> Int? {
+    var found: Int?
+    for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        guard line.hasPrefix("Error: -") else { continue }
+        let digits = String(line.dropFirst("Error: -".count).prefix { $0.isNumber })
+        if let code = Int("-" + digits), !digits.isEmpty { found = code }
+    }
+    return found
+}
+
+/// networksetup's answer when the network is not in its scan cache.
+let kJoinNotFound = "Could not find network"
 
 /// A saved-network join is worth another try when macOS answered "invalid
 /// parameter" (each retry rescans and joins a fresh result) or networksetup could
 /// not find the network in its cache. A timeout (-3905) is not retried: the
 /// association may still be completing, and another join would cut across it.
-/// Joins report errors as "Error: <code>  <message>" (joinErrorText); only the last
-/// route's answer counts (joinVerdict).
+/// Only the last route's answer counts (joinVerdict).
 func isTransientJoinError(_ text: String) -> Bool {
     let text = joinVerdict(text)
-    if text.contains("Could not find network") { return true }
-    guard let range = text.range(of: "Error: -") else { return false }
-    let digits = text[range.upperBound...].prefix { $0.isNumber }
-    return Int("-" + digits) == CWJoinError.invalidParameter.rawValue
+    if joinErrorCode(text) == CWJoinError.invalidParameter.rawValue { return true }
+    // networksetup's whole answer is then "Could not find network <name>.". Its other
+    // answers start "Failed to join network <name>.", and a name can hold the phrase,
+    // so only the start of the answer counts.
+    return text.hasPrefix(kJoinNotFound)
 }
 
 /// The phone join's rule, as it has always been: only these two answers are retried.
@@ -224,19 +218,18 @@ func transientPhoneJoinError(_ text: String) -> Bool {
 }
 
 /// One error text for both join routes, so the retry logic and the log read the same.
+/// Always one line: joinErrorCode reads the code from the start of a line.
 func joinErrorText(_ code: Int, _ message: String) -> String {
-    "Error: \(code)  \(message)"
+    "Error: \(code)  " + message.split(separator: "\n", omittingEmptySubsequences: false).joined(separator: " ")
 }
 
 /// CoreWLAN answered that the association timed out (-3905), so the switch may still
-/// complete and the join goes to the trial instead of being judged failed. Only a
-/// direct answer can be this: a direct timeout never falls back to networksetup, and
-/// networksetup killed at its own limit ("join timed out") keeps its old handling.
+/// complete and the join goes to the trial instead of being judged failed. A direct
+/// timeout never goes on by name, so the answer that carries it is the direct one.
+/// networksetup killed at its own limit ("join timed out") is not this: the code
+/// keeps its old handling.
 func timedOutJoin(_ text: String) -> Bool {
-    let text = joinVerdict(text)
-    guard let range = text.range(of: "Error: -") else { return false }
-    let digits = text[range.upperBound...].prefix { $0.isNumber }
-    return Int("-" + digits) == CWJoinError.timeout.rawValue
+    joinErrorCode(joinVerdict(text)) == CWJoinError.timeout.rawValue
 }
 
 /// One join, tried again after a pause when macOS refused it for a transient reason.
@@ -288,9 +281,9 @@ extension WiFiPath {
 }
 
 /// How long a saved network sits out after it failed. Refused for now (transient
-/// join error): at most one look-back interval, so the next look tries again. Joined
-/// without internet, or refused for any other reason: 10 min. Either doubles per
-/// repeat, capped at 2 h.
+/// join error): at most one look gap, so the next look tries again. Joined without
+/// internet, or refused for any other reason: 10 min. Either doubles per repeat,
+/// capped at 2 h.
 func benchSeconds(failures: Int, transientJoin: Bool) -> TimeInterval {
     let base = transientJoin ? kWiFiRefusedCooldownSeconds : kWiFiCooldownSeconds
     return min(base * pow(2, Double(max(failures, 1) - 1)), kWiFiCooldownMaxSeconds)
@@ -300,4 +293,96 @@ func benchSeconds(failures: Int, transientJoin: Bool) -> TimeInterval {
 /// minutes up, seconds below (a 45 s pause must not print as "0 min").
 func benchDurationText(_ secs: TimeInterval) -> String {
     secs >= 120 ? "\(Int(secs / 60)) min" : "\(Int(secs)) s"
+}
+
+/// How a saved network last failed. The two kinds keep separate counts because
+/// they mean different things: refusals are macOS being busy and must not lengthen
+/// the bench of a network that later joins but has no internet, and a run of
+/// refusals must not erase the backoff such a network has built up.
+enum WiFiBenchKind: String, Sendable {
+    case refused      // macOS refused the join for now
+    case failed       // joined but no internet, or refused for any other reason
+}
+
+/// The bench state of every saved network: when each may be tried again and how
+/// often each kind has repeated. A pass resets both counts of its network; neither
+/// count touches the other.
+struct WiFiBenches: Sendable {
+    private(set) var until: [String: Date] = [:]
+    private var failures: [WiFiBenchKind: [String: Int]] = [:]
+
+    /// The date a benched network becomes eligible, nil when it is not benched or
+    /// its bench has run out by `now`.
+    func benched(_ ssid: String, now: Date) -> Date? {
+        until[ssid].flatMap { $0 > now ? $0 : nil }
+    }
+
+    /// How long a network sits out when it fails now, and the new repeat count.
+    func pause(_ ssid: String, kind: WiFiBenchKind) -> (seconds: TimeInterval, repeats: Int) {
+        let n = (failures[kind]?[ssid] ?? 0) + 1
+        return (benchSeconds(failures: n, transientJoin: kind == .refused), n)
+    }
+
+    mutating func bench(_ ssid: String, kind: WiFiBenchKind, now: Date) -> TimeInterval {
+        let (seconds, n) = pause(ssid, kind: kind)
+        failures[kind, default: [:]][ssid] = n
+        until[ssid] = now + seconds
+        return seconds
+    }
+
+    /// A join went through: refusals start over. A no-internet count stands until the
+    /// network passes its trial.
+    mutating func forgetRefusals(_ ssid: String) {
+        failures[.refused]?[ssid] = nil
+    }
+
+    /// End a bench early and forget both counts (the network works again, or the
+    /// lid opened).
+    mutating func clear(_ ssid: String) {
+        until[ssid] = nil
+        failures[.refused]?[ssid] = nil
+        failures[.failed]?[ssid] = nil
+    }
+
+    /// Forget every expired bench; counts stay, so a network that keeps failing
+    /// after a bench runs out still backs off.
+    mutating func expire(now: Date) {
+        until = until.filter { $0.value > now }
+    }
+
+    /// The repeat count of one kind, for checks.
+    func repeats(_ ssid: String, kind: WiFiBenchKind) -> Int {
+        failures[kind]?[ssid] ?? 0
+    }
+}
+
+/// What the poll should do with a Wi-Fi it has just joined, or is still switching to.
+enum TrialVerdict: Equatable, Sendable {
+    case watching       // keep watching; nothing to decide yet
+    case passed         // internet over the Wi-Fi: it is trusted
+    case refused        // a timed-out join never went through: the Mac is still on the phone it started from
+    case fellToPhone    // a phone answers instead of the Wi-Fi (macOS fell back, or it was someone's iPhone)
+    case noInternet     // the trial ran out with no internet
+}
+
+/// Decide about a Wi-Fi under trial: joined by Maxbar, or a join that timed out and may
+/// still complete. A timed-out join gets the whole trial before any verdict but a
+/// pass: until then the Mac can still be on the phone link the join started from while
+/// the association finishes, and that is not the Wi-Fi leading back to the phone. When
+/// it never went through and the Mac is still on that phone, it counts as a refusal:
+/// short pause, and no re-dial of a phone the Mac never left.
+func trialDecision(onPhone: Bool, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
+                   fromTimeout: Bool, startedOnPhone: Bool) -> TrialVerdict {
+    if online && !onPhone { return .passed }
+    if fromTimeout && elapsed < trialSeconds { return .watching }
+    if onPhone { return fromTimeout && startedOnPhone ? .refused : .fellToPhone }
+    return elapsed >= trialSeconds ? .noInternet : .watching
+}
+
+/// Tries per look at one saved network: three while macOS has not refused it yet, one
+/// once it has. A refused try can knock the Mac off the phone (on the Mac this was
+/// measured on, 1 of 7 failed joins from the phone was followed by lost internet within
+/// 90 s), so repeated looks at a network macOS keeps refusing must not each make three.
+func joinTries(priorRefusals: Int) -> Int {
+    priorRefusals == 0 ? 3 : 1
 }

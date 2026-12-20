@@ -88,9 +88,40 @@ jobs:
             'let base = kWiFiCooldownSeconds' \
             'a refused join sits out the short pause'
           run_mutant retry-a-timeout "$H" \
-            'return Int("-" + digits) == CWJoinError.invalidParameter.rawValue' \
-            'return true' \
+            'if joinErrorCode(text) == CWJoinError.invalidParameter.rawValue { return true }' \
+            'if joinErrorCode(text) != nil { return true }' \
             'a join timeout is not retried'
+          # The bench state lives where these can reach it: a controller-only counter was
+          # once left unwritten, and a network with no internet was retried every 10 min
+          # instead of backing off.
+          run_mutant no-internet-count-not-kept "$H" \
+            'failures[kind, default: [:]][ssid] = n' \
+            'failures[kind, default: [:]][ssid] = n > 1 ? 1 : n' \
+            'repeat no-internet failures double the pause up to 2 h'
+          run_mutant one-kind-wipes-the-other "$H" \
+            'let n = (failures[kind]?[ssid] ?? 0) + 1' \
+            'let n = (failures[.refused]?[ssid] ?? 0) + (failures[.failed]?[ssid] ?? 0) + 1' \
+            'a refusal does not touch the no-internet count'
+          run_mutant timed-out-join-judged-at-once "$H" \
+            'if fromTimeout && elapsed < trialSeconds { return .watching }' \
+            'if fromTimeout && elapsed < trialSeconds && !onPhone { return .watching }' \
+            'still on the phone right after a timed-out join is not a verdict'
+          run_mutant timed-out-join-redials-the-phone "$H" \
+            'if onPhone { return fromTimeout && startedOnPhone ? .refused : .fellToPhone }' \
+            'if onPhone { return .fellToPhone }' \
+            'still on the phone when the trial runs out means the join was refused'
+          run_mutant refused-network-gets-three-tries "$H" \
+            'priorRefusals == 0 ? 3 : 1' \
+            '3' \
+            'a network macOS has refused gets one try per look'
+          run_mutant error-code-reads-a-name "$H" \
+            'guard line.hasPrefix("Error: -") else { continue }' \
+            'guard line.contains("Error: -") else { continue }' \
+            'an error code counts only at the start of a line'
+          run_mutant verdict-split-at-last-separator "$H" \
+            'guard let range = text.range(of: kByNameAnswer) else { return Substring(text) }' \
+            'guard let range = text.range(of: kByNameAnswer, options: .backwards) else { return Substring(text) }' \
+            'the verdict starts at the first separator, so a name holding one is still part of the by-name answer'
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists
