@@ -28,11 +28,16 @@ of the same provider kind learns its identity. The kind expected for a name is
 saved with the ledger, so another kind of account under that name never takes it,
 before or after a restart. A replacement of the same kind cannot be told apart
 from a key rotation.
-One week used by several pools is one shared quota. When another pool's part is
-not proven, or a full linked export may have dropped older weeks, the report
-withholds those weeks across all sources. Counting half the tokens would double
-the cost per token. N carries † when history is withheld. Routing still reads
-its own ledger.
+One week used by several pools is one shared quota. The report reads every
+contributor: each local ledger name, each linked pool, and a ledger left under a
+mirror's pre-migration name. When another contributor's part is not proven, is on
+the older token axis, is still an open window, or a full source may have dropped
+older weeks, the report withholds those weeks across all sources. Counting part of
+the tokens would read a smaller tank and a higher cost per token. N carries † when
+history is withheld. A ledger window saved before refill stamps is marked from its
+own readings, so a merge never pairs two tanks. Routing still reads its own ledger.
+A plan recorded under any local alias of an identity prices the row, whatever the
+table order.
 A linked window ends at its quota reset even when it started late. The first
 reading after a small refill is kept on the cycle, because sample thinning can
 drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud

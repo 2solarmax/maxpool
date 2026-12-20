@@ -696,7 +696,7 @@ test('capacity page $/1M: price ÷ measured weekly tank, monthly-normalized (own
   assert.match(page, /\$3\.86/, 'glm q: 134.4 ÷ (8M × 4.3486)');
   assert.match(page, /\$23\.00/, 'claude priced: $200 ÷ (2M × 4.3486)');
   assert.match(page, /\$\/1M/, 'header present');
-  assert.match(page, /monthly plan price/, 'legend names the derivation');
+  assert.match(page, /Cost = plan price per month/, 'legend names the derivation');
 });
 
 test('queue head-skip: a serveable waiter is not blocked forever by an unserveable head (redteam#5)', () => {
@@ -731,7 +731,7 @@ test('architect#5: the aggregate pool-row mechanism is DELETED from the codebase
 test('weekly-plan cost waits for weekly evidence, never a fixed multiple of 5h', async () => {
   const { AccountManager } = await import('../src/account-manager.js');
   const am = new AccountManager([
-    { name: 'glm wkplan', type: 'provider', provider: 'zai', credential: 'k', profiles: ['all'],
+    { name: 'glm wkplan', type: 'provider', provider: 'zai', authToken: 'fixture', profiles: ['all'],
       plan: { priceUsd: 403.2, cadence: 'quarterly' } },
   ], 0.9, { routingMode: 'balance' });
   const a = am.accounts[0];
@@ -745,6 +745,8 @@ test('weekly-plan cost waits for weekly evidence, never a fixed multiple of 5h',
   const { TUI } = await import('../src/tui.js');
   const strip = s => s.replace(/\x1b\[[0-9;]*m/g, '');
   const page = new TUI({ accountManager: am, config: {} })._renderCapacityPage(140).map(strip).join('\n');
+  const { capacityReport } = await import('../src/capacity-report.js');
+  assert.equal(capacityReport(am, am.capacityRows([0])[0], 'ses').stats?.n, 1, 'the 5h session is measured');
   assert.match(page, /glm wkplan.*\$403\.2\/qtr.*no data/, 'period known, no weekly basis');
   assert.doesNotMatch(page, /\$3\.\d\d/, 'the ×33.6 figure ($3.34) must not appear');
 });

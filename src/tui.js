@@ -4938,7 +4938,7 @@ export class TUI {
       const cost = gray(pricePerMTokens(billing, report));
       const note = only5h && win === 'wk';
       const forecast = note && current == null && stats;
-      const value = forecast ? tokens(stats.recent) + ' proj' : tokens(current);
+      const value = forecast ? tokens(stats.recent) + ' Proj' : tokens(current);
       return {
         Account: sliceCells(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
         Provider: gray(providerLabel(this.am.accounts[row.index])), Where: gray(row.where || '--'),
@@ -4956,14 +4956,16 @@ export class TUI {
       'Tokens ÷ quota used, or changes between readings after a reset or late start',
       'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
       'N counts measured windows. * = combined sources. † = some history withheld',
+      "Withheld = a shared window lacks another pool's part or predates its history",
       'Old count = before 2026-11-06. No sample = too little to measure',
       'Unproven = laptop or cloud owner unknown. Account ? = identity unknown',
-      'Plan ? = a term lacks its price or currency. Plan -- = no terms on record',
+      'Plan -- = no terms on record. Ended = term over. Multiple plans = 2+ active',
+      'Monthly ? = that term lacks its price or currency. Cost = plan price per month',
       '1st wk MM-DD = first week ends then. No week yet / first 5h = none finished',
       'Tokens = processed tokens (provider-native), including cache reads and writes',
       'Different tokenizers and workloads make provider comparisons approximate',
-      `${costLabel} = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)`,
-      'Live = first estimate. Renews = next renewal price. Est = default price',
+      `${costLabel} = Cost ÷ weekly Med-3 in millions × 30.44/7, each row in its own currency`,
+      'Live = priced on the open window. Renews = next renewal price. Est = default',
       'Est shows only while no plan file is configured. No data = no weekly basis',
       'Current -- with @% = too little data, shared window or unverified usage',
     ];
@@ -4971,6 +4973,7 @@ export class TUI {
       legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. N×5h counts windows');
       legend.push('Proj = Med-3 × 33.6');
       legend.push('Peaks vary: the projection assumes every 5-hour window is used in full');
+      legend.push('@% /5h = share of the current 5-hour window');
     }
     for (const text of legend) out.push(' ' + dim(text));
     return out;

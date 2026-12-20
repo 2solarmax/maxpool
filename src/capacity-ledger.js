@@ -137,7 +137,7 @@ function exportSamples(samples) {
 
 // Reports only: the first reading after the latest refill. Thinning may drop it from
 // the samples, so the writer also keeps it on the cycle (`refillReading`).
-function refillFields(cycle) {
+export function refillFields(cycle) {
   const tail = afterRefill(cycle?.samples);
   const seen = tail.refill ? tail.samples[0] : null;
   const kept = cycle?.refillReading;

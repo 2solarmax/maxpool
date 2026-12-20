@@ -12,7 +12,7 @@ import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity
 import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
-import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
+import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, refillFields, tankStatsFromCycles } from './capacity-ledger.js';
 // A1: the ONE shared grant-scope answer (display, routing, claim and lift all read it).
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
@@ -6966,43 +6966,84 @@ export class AccountManager {
     return mergeCycles(local, remote);
   }
 
-  /** A shared quota needs every contributor. Filter the individual sources before
-   *  combining them, including two linked pools or two local aliases. */
+  /** A shared quota needs every contributor: each local ledger name (a row, an alias, or a
+   *  mirror's pre-migration name), each linked pool, and the windows still open elsewhere.
+   *  Reports only; placement keeps capacityHistory as it was. */
   capacityReportHistory(a, window) {
-    const sources = [], held = [], names = new Set();
+    const group = this.capacityGroupOf(a);
+    const length = WINDOW_MS_BY_KIND[window];
+    const localNames = new Set(group.filter(x => !x.remote).map(x => x.name));
+    const sources = [], held = [], seen = new Set();
     let cutoff = -Infinity;
-    for (const x of this.capacityGroupOf(a)) {
-      if (!x.remote && names.has(x.name)) continue;
-      if (!x.remote) names.add(x.name);
-      const cycles = x.remote ? x.remoteCycles?.[window] : this.capacity.closedCycles(x.name, window);
-      if (!Array.isArray(cycles)) continue;
+    const add = (member, cycles, limit, own) => {
+      if (!Array.isArray(cycles)) return;
       // Either the ledger or the link can omit older windows. Apply a full
-      // source’s boundary to all contributors, not just the laptop.
-      const limit = x.remote ? Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]) : MAX_CYCLES_PER_WINDOW;
+      // source's boundary to all contributors, not just the laptop.
       if (cycles.length >= limit) {
         const keys = cycles.map(cycleKey).filter(Number.isFinite);
         if (keys.length) cutoff = Math.max(cutoff, Math.min(...keys) - MERGE_TOLERANCE_MS);
       }
       const owned = [];
       for (const c of cycles) {
-        if (x.remote ? c.owned === true : this.capacityOwnedBy(x, c)) owned.push(c);
-        else if (c.axis === 'all') held.push({ member: x, key: cycleKey(c) });
+        const proven = own(c);
+        if (proven) owned.push(proven);
+        // A window on the older token axis is use of the same quota that cannot be paired.
+        if (!proven || c.axis !== 'all') held.push({ member, cycle: c, unproven: !proven && c.axis === 'all' });
       }
-      sources.push({ member: x, owned });
+      sources.push({ member, owned });
+    };
+    for (const x of group) {
+      if (!x.remote) {
+        if (seen.has(x.name)) continue;
+        seen.add(x.name);
+        // A ledger window saved before refill stamps still carries its readings: mark the
+        // refill on the report's copy, so a merge never pairs two tanks.
+        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW,
+          c => this.capacityOwnedBy(x, c) && { ...c, ...refillFields(c) });
+        continue;
+      }
+      add(x, x.remoteCycles?.[window], Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]),
+        c => c.owned === true && c);
+      // Placement also reads this ledger under a mirror's pre-migration name, left by the
+      // laptop account that moved to the pool. A window there is this identity's only when
+      // its owner stamp, or the identity its name was bound to, is this mirror's own; an
+      // unrelated account that once had the name proves nothing.
+      const old = x.remote.remoteName;
+      if (old && !localNames.has(old) && !seen.has(old)) {
+        seen.add(old);
+        const id = this.capacityIdentity(x);
+        const mine = new Set(id ? [JSON.stringify([cacheProvider(x), id]),
+          ...(id.startsWith('uuid:') ? [JSON.stringify([cacheProvider(x), id.split(':', 2).join(':')])] : [])] : []);
+        const bound = this.capacity.identityOf(old);
+        add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW, c => {
+          const owners = c.owner === undefined ? [bound] : [c.owner, ...(c.otherOwners || [])];
+          return owners.every(k => typeof k === 'string' && mine.has(k)) && { ...c, ...refillFields(c) };
+        });
+      }
     }
-    let local = [], remote = [], withheld = held.length > 0;
+    // A window still open on another member over the same span is use of that quota
+    // the report cannot see yet.
+    for (const x of group) {
+      const open = x.remote ? x.remoteOpen?.[window] : this.capacity.openCycle(x.name, window);
+      if (open?.tokensSoFar > 0 && Number.isFinite(open.startedAt)) {
+        held.push({ member: x, cycle: { startedAt: open.startedAt, endedAt: open.startedAt + length }, unproven: false });
+      }
+    }
+    // The same window, or any span the two share beyond the merge tolerance.
+    const overlaps = (w, c) => Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS
+      || (w.startedAt < c.endedAt - MERGE_TOLERANCE_MS && c.startedAt < w.endedAt - MERGE_TOLERANCE_MS);
+    let local = [], remote = [], withheld = held.some(h => h.unproven);
     for (const { member, owned } of sources) {
       const usable = owned.filter(c => {
         if (c.axis !== 'all') return true;
-        const key = cycleKey(c);
-        if (key >= cutoff && !held.some(h => h.member !== member && Math.abs(h.key - key) <= MERGE_TOLERANCE_MS)) return true;
+        if (cycleKey(c) >= cutoff && !held.some(h => h.member !== member && overlaps(h.cycle, c))) return true;
         withheld = true;
         return false;
       });
       if (member.remote) remote = mergeCycles(remote, usable);
       else local = mergeCycles(local, usable);
     }
-    return { history: mergeCycles(local, remote), withheld, unproven: held.length > 0 };
+    return { history: mergeCycles(local, remote), withheld, unproven: held.some(h => h.unproven) };
   }
 
   /** Whether every identity that added tokens to a window is this row's. A window from

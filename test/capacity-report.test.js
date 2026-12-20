@@ -296,6 +296,22 @@ test('private cadence and currency determine cost, including first-week accounts
     assert.doesNotMatch(codex(page(am, registry(t, subs))), /0\.023/);
   }
   assert.doesNotMatch(JSON.stringify(am.getStatus()), /1200\/yr|subscriptionRegistries|monthlyPriceUSD/);
+  // Two local aliases of one identity: the plan recorded on either one is the account's,
+  // whichever the table lists first. A linked row still reads its link's registry first.
+  for (const order of [[0, 1], [1, 0]]) {
+    const aliases = new AccountManager(['one', 'two'].map(name => ({ name, type: 'oauth', accountUuid: 'same' })), 0.9);
+    aliases.accounts[order[0] === 0 ? 1 : 0].plan = { priceUsd: 300, billingMonths: 3 };
+    const rows = aliases.capacityRows(order);
+    assert.equal(rows.length, 1, 'one row for the identity');
+    assert.match(page(aliases, {}, 180).find(l => l.includes('one ')), /\$300\/qtr/, `order ${order}: no default price`);
+  }
+  // Every word the Plan cell can show is in the legend, and none of them is priced.
+  for (const [subs, word] of [[[euro, { ...euro, currency: 'USD' }], 'Multiple plans'],
+    [[{ ...euro, auto_renew: false, paid_through: '2000-01-01' }], 'Ended'], [[{ ...euro, currency: null }], 'annual ?']]) {
+    const row = codex(page(am, registry(t, subs), 180));
+    assert.ok(row.includes(word), `${word}: ${row}`);
+    assert.match(row, /--\s*$/, `${word} is never priced: ${row}`);
+  }
   for (const width of [60, 80, 120, 180]) {
     const row = codex(page(am, {}, width));
     assert.ok(row.length <= width, row);
@@ -432,7 +448,8 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.ok(page(am, {}, 40).find(l => l.includes('short')).includes('5h only'), 'the note returns when it fits');
   const legend = page(am, {}, 80, 'ses').join('\n');
   assert.match(legend, /Account \? = identity unknown/);
-  assert.match(legend, /Plan \? = a term lacks its price or currency\. Plan -- = no terms on record/);
+  assert.match(legend, /Plan -- = no terms on record/);
+  assert.match(legend, /Monthly \? = that term lacks its price or currency/);
   assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
   assert.match(legend, /† = some history withheld/);
   assert.match(legend, /Unproven = laptop or cloud owner unknown/);
@@ -440,9 +457,14 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /N×5h counts windows/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
   assert.match(legend, /5h only: weekly = 5h × 33\.6 in weekly columns and cost/, 'the 5h view explains the projected cost too');
-  assert.match(legend, /\$\/1M = monthly plan price/, 'the legend names the header the table shows');
+  assert.match(legend, /\$\/1M = Cost ÷ weekly Med-3 in millions × 30\.44\/7, each row in its own currency/, 'the legend names the header the table shows');
+  assert.match(legend, /Cost = plan price per month/);
+  assert.match(legend, /Withheld = a shared window lacks another pool's part/);
+  assert.match(legend, /Ended = term over\. Multiple plans = 2\+ active/);
+  assert.match(legend, /@% \/5h = share of the current 5-hour window/);
+  for (const line of page(am, {}, 80).slice(4)) assert.ok(line.length <= 80, `legend fits 80 columns: ${line}`);
   // Two 100M sessions: the weekly projection is the median × 33.6.
-  assert.match(page(am, {}, 120).find(l => l.includes('short ')), /3\.4B proj/);
+  assert.match(page(am, {}, 120).find(l => l.includes('short ')), /3\.4B Proj/);
 });
 
 test('history waits for an identity that was not known at boot', () => {
@@ -601,6 +623,85 @@ test('a full linked export bounds every source without trimming placement or a s
     cycles: { wk: [{ ...cloudWeek(-9), owned: true }, ...recent.slice(0, 11)] }, open: {} }] } });
   const [row] = two.capacityRows([0, 1]);
   assert.equal(capacityReport(two, row, 'wk').stats.n, 12, 'an older linked contribution is withheld too');
+});
+
+test('a contributor the report cannot pair withholds the window: an open snapshot, an older axis, a moved ledger', () => {
+  const local = () => {
+    const am = new AccountManager([{ name: 'local', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
+    am.accrueCapacity(0, { input: 3e8 }, now - week);
+    am.capacity.closeCycle('local', 'wk', now, { resetAt: now, finalUtilization: 1 });
+    return am;
+  };
+  const read = am => { const r = capacityReport(am, am.capacityRows([0, 1])[0], 'wk'); return [r.withheld, r.unproven, r.stats?.n]; };
+  // The linked pool has not sent this week yet, but its open window used it.
+  const open = am => am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {}, cycles: { wk: [] },
+    open: { wk: { startedAt: now - week, windowStartedAt: now - week, tokensSoFar: 7e8, peakUtilization: 0.99,
+      disabledDuring: false, peakReset: false, owned: true } } }] } });
+  assert.deepEqual(read(open(local())), [true, false, undefined], 'an open window elsewhere is use the report cannot pair');
+  // An older pool counts tokens on the earlier axis; the two cannot be summed.
+  for (const owned of [true, false]) {
+    const am = mirror([{ ...cloudWeek(1), tokens: 7e8, axis: 'io', owned }]);
+    am.accrueCapacity(0, { input: 3e8 }, now - week);
+    am.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
+    assert.deepEqual(read(am), [true, false, undefined], `io axis, owned ${owned}`);
+  }
+  // The laptop account moved to the pool: its ledger keeps the pool's name and no row holds it.
+  const moved = new AccountManager([{ name: 'shared', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
+  moved.accrueCapacity(0, { input: 4e9 }, now - week);
+  moved.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  const saved = moved.capacity.serialize();
+  moved.removeAccount(0);
+  moved.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
+    cycles: { wk: [{ ...cloudWeek(1), owned: true }] }, open: {} }] } });
+  assert.deepEqual([moved.capacityReportHistory(moved.accounts[0], 'wk').withheld, capacityReport(moved, moved.capacityRows([0])[0], 'wk').stats?.last],
+    [false, 8e9], 'a saved owner stamp proves the moved ledger, so the week is whole');
+  delete saved.accounts.shared.wk.closed[0].owner;
+  const unstamped = new AccountManager([], 0.9);
+  unstamped.restoreCapacityState(JSON.parse(JSON.stringify(saved)));
+  unstamped.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
+    cycles: { wk: [{ ...cloudWeek(1), owned: true }] }, open: {} }] } });
+  assert.deepEqual(read(unstamped), [true, true, undefined], 'without the stamp the laptop half is unproven, so the cloud half is withheld too');
+  // An unrelated account that once had the pool's name proves nothing about this identity.
+  const namesake = new AccountManager([{ name: 'shared', type: 'oauth', provider: 'codex', accountUuid: 'someone-else' }], 0.9);
+  namesake.accrueCapacity(0, { input: 4e9 }, now - week);
+  namesake.capacity.closeCycle('shared', 'wk', now, { resetAt: now, finalUtilization: 1 });
+  namesake.removeAccount(0);
+  namesake.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
+    cycles: { wk: [{ ...cloudWeek(1), owned: true }] }, open: {} }] } });
+  const namesakeReport = capacityReport(namesake, namesake.capacityRows([0])[0], 'wk');
+  assert.deepEqual([namesakeReport.withheld, namesakeReport.unproven, namesakeReport.stats], [true, true, null]);
+  // A window open only on this member, and a week both proved, stay as they were.
+  const own = local();
+  own.accrueCapacity(0, { input: 1e9 }, now - 3600e3);
+  assert.deepEqual(read(own), [false, false, 1]);
+  const both = sharedWeeks([{ ...cloudWeek(1), owned: true }]).am;
+  both.accrueCapacity(0, { input: 1e9 }, now - 3600e3);
+  assert.deepEqual(read(both), [false, false, 1]);
+});
+
+test('a window saved before refill stamps is measured after its refill when merged', () => {
+  const saved = new CapacityLedger();
+  saved.accrue('local', { input: 1.85e9 }, now - week, ['wk']);
+  [[0, 0], [0.4, 1.48e9], [0.35, 1.49e9], [0.5, 1.85e9]].forEach(([util, tokens], i) => {
+    saved.noteUtilizationObserved(now - week + (i + 1) * 1000, [{ name: 'local', window: 'wk', utilization: util }]);
+  });
+  saved.closeCycle('local', 'wk', now, { resetAt: now, finalUtilization: 0.5 });
+  const payload = saved.serialize();
+  delete payload.accounts.local.wk.closed[0].refillReading;   // as a cycle saved before the stamps
+  const am = new AccountManager([{ name: 'local', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
+  am.restoreCapacityState(payload);
+  am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
+    cycles: { wk: [{ ...cloudWeek(1), tokens: 1.85e9, finalUtilization: 0.5, owned: true }] }, open: {} }] } });
+  const merged = am.capacityReportHistory(am.accounts[1], 'wk').history[0];
+  assert.equal(merged.tokens, 3.7e9);
+  assert.equal(merged.spansRefill, true, 'the report reads the refill off the saved readings');
+  assert.equal(capacityReport(am, am.capacityRows([0, 1])[0], 'wk').stats, null, 'two tanks are never divided by one quota');
+  assert.equal(am.capacityTank(am.capacityRows([0, 1])[0].index, 'wk').last, 7.4e9, 'placement is unchanged');
 });
 
 test('a refill reading is never second-guessed, and a week without readings does not crash', () => {

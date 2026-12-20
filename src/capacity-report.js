@@ -121,9 +121,16 @@ const currencyMark = currency => currency === 'USD' ? '$' : currency === 'EUR' ?
 
 export function capacityBilling(config, am, row) {
   const a = am.accounts[row.index];
-  const local = row.group.map(i => am.accounts[i]).find(x => !x.remote);
-  let terms = subscriptionTermsFor(config, a);
-  if (!terms.length && local && local !== a) terms = subscriptionTermsFor(config, local);
+  // Terms can be recorded for the row itself (a linked row reads only this machine's
+  // registry for that link) or for any local member of the identity, in table order. The
+  // first member with terms stands for the account. A linked pool's own plan is never read.
+  const members = [a, ...row.group.map(i => am.accounts[i])].filter((x, i, all) => x && (x === a || !x.remote) && all.indexOf(x) === i);
+  let terms = [], termsOf = a;
+  for (const x of members) {
+    terms = subscriptionTermsFor(config, x);
+    if (terms.length) { termsOf = x; break; }
+  }
+  const local = termsOf;
   const today = new Date().toISOString().slice(0, 10);
   const active = terms.filter(t => !t.endsOn || t.endsOn >= today);
   if (active.length > 1) return { plan: 'Multiple plans' };
