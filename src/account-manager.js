@@ -2329,6 +2329,10 @@ export class AccountManager {
     return Boolean(key && this.conversationLastAccount.get(key) === account.name);
   }
 
+  /** Whether an account can take a request now. Changes the account on the way: a pause or
+   *  cooldown that has run out ends here, and so does an expired quota window. A caller that
+   *  only asks, and never routes (the screen, redrawn on every tick), passes `peek: true`:
+   *  the same answer from the same rules, and nothing is written. */
   _isAvailable(account, options = {}) {
     if (!account) return false;
     if (!account.enabled) return false;
@@ -2348,31 +2352,37 @@ export class AccountManager {
     // Check rate limit expiry
     if (account.status === 'throttled' && account.rateLimitedUntil) {
       if (now < account.rateLimitedUntil) return false;
-      account.status = 'active';
-      account.rateLimitedUntil = null;
-      account.recoveredAt = now;
-      if (account.lastError === 'rate_limited') {
-        account.lastError = null;
-        account.lastErrorAt = null;
-        account.provisionalRateLimitFingerprint = null;
+      if (!options.peek) {
+        account.status = 'active';
+        account.rateLimitedUntil = null;
+        account.recoveredAt = now;
+        if (account.lastError === 'rate_limited') {
+          account.lastError = null;
+          account.lastErrorAt = null;
+          account.provisionalRateLimitFingerprint = null;
+        }
+        console.log(`[Maxpool] Account "${account.name}" rate limit expired, marking active`);
       }
-      console.log(`[Maxpool] Account "${account.name}" rate limit expired, marking active`);
     }
 
     if (account.cooldownUntil) {
       if (now < account.cooldownUntil) return false;
-      account.cooldownUntil = null;
-      account.recoveredAt = now;
+      if (!options.peek) {
+        account.cooldownUntil = null;
+        account.recoveredAt = now;
+      }
     }
 
     if (account.provisionalUpstreamUntil) {
       if (now < account.provisionalUpstreamUntil) return false;
-      account.provisionalUpstreamUntil = null;
-      account.provisionalUpstreamFingerprint = null;
-      account.recoveredAt = now;
-      if (account.lastError === 'upstream_throttled') {
-        account.lastError = null;
-        account.lastErrorAt = null;
+      if (!options.peek) {
+        account.provisionalUpstreamUntil = null;
+        account.provisionalUpstreamFingerprint = null;
+        account.recoveredAt = now;
+        if (account.lastError === 'upstream_throttled') {
+          account.lastError = null;
+          account.lastErrorAt = null;
+        }
       }
     }
 
@@ -2383,11 +2393,11 @@ export class AccountManager {
     // the clock, so an availability decision and the retry oracle that explains it must
     // read the same instant. The drift is milliseconds today, but it is always in the
     // direction that manufactures a spurious 'capped' verdict, and nothing else enforces it.
-    if (this._isSessionQuotaUnavailable(account, now)) return false;
+    if (this._isSessionQuotaUnavailable(account, now, options.peek)) return false;
     // Gate on RAW weekly usage, not pace-adjusted: an account with real
     // headroom (e.g. 69% used, resets in days) must stay in the healthy-spread
     // pool even if it's burning fast. Pace is a soft SCORE cost, never a bench.
-    const weeklyState = this._weeklyRawState(account, now);
+    const weeklyState = options.peek ? this._weeklyTier(account, now) : this._weeklyRawState(account, now);
     if (weeklyState === 'exhausted' || weeklyState === 'capped') return false;
     if (weeklyState === 'critical' && !options.allowWeeklyCritical) return false;
     if (weeklyState === 'reserve' && !options.allowWeeklyReserve) return false;
@@ -3158,9 +3168,11 @@ export class AccountManager {
     return cap != null && utilization != null && utilization >= cap;
   }
 
-  _isSessionQuotaUnavailable(account, now = Date.now()) {
+  /** `peek`: answer from the readings as they stand and clear no expired window (the
+   *  screen asks this way, every tick). Without it an expired window is closed here. */
+  _isSessionQuotaUnavailable(account, now = Date.now(), peek = false) {
     const q = account.quota;
-    this._clearExpiredQuotas(account);
+    if (!peek) this._clearExpiredQuotas(account);
     const bench = this._sessionBenchThreshold(account, now);
 
     // Unified 5h quota is immediate availability. Weekly quota is handled

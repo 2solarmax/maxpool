@@ -2540,15 +2540,16 @@ export class TUI {
   /** Accounts of a provider that could take a chat right now and are doing nothing: the
    *  router's own availability test (status, cooldowns, pause point, cap, weekly band, peak
    *  bar, link state), not assigned to one person only, and with nothing in flight here or
-   *  on the cloud. _render has already cleared expired readings, so this check changes
-   *  nothing on screen. */
+   *  on the cloud. Asked with `peek`, so it reads the router's rules and writes nothing:
+   *  without it this redraw, repeated every tick while requests wait, was what marked an
+   *  account as active when its pause ran out (v1.24.147). */
   _roomOn(family) {
     const fam = (a) => (a.type === 'provider' ? a.provider : a.provider === 'codex' ? 'codex' : 'claude');
     return this.am.accounts.filter(a => {
       if (fam(a) !== family || a.enabled === false || a.poolBenchedBy) return false;
       if (a.exclusive || a.remoteAssignment?.exclusive) return false;
       if (a.inFlight > 0 || (a.remote && (a._remoteInflightCount || 0) > 0)) return false;
-      try { return this.am._isAvailable(a) === true; } catch { return false; }
+      try { return this.am._isAvailable(a, { peek: true }) === true; } catch { return false; }
     });
   }
 
@@ -4158,7 +4159,12 @@ export class TUI {
       // the longer note after the bars appears only on a wide terminal.
       case '5h full': {
         const at = pausePoint(this.am, a, new Date());
-        status = yellow(`5h paused ${Math.round(at * 100)}%`);
+        // "5h paused 100%" is one character wider than the cell and pushed every later
+        // column to the right on GLM and Kimi rows. GLM and Kimi always pause at 100%,
+        // so those rows read "5h paused"; the share is on the routing screen's pause line
+        // and in the note after the bars. Claude and ChatGPT keep their percentage.
+        const share = Math.round(at * 100);
+        status = yellow(share === 100 ? '5h paused' : `5h paused ${share}%`);
         break;
       }
       case 'error':     status = red('error'); break;
