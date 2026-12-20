@@ -104,11 +104,11 @@ jobs:
             'a refusal does not touch the no-internet count'
           run_mutant timed-out-join-judged-at-once "$H" \
             'if fromTimeout && elapsed < trialSeconds { return .watching }' \
-            'if fromTimeout && elapsed < trialSeconds && reached { return .watching }' \
+            'if fromTimeout && elapsed < trialSeconds && link == .target { return .watching }' \
             'still on the phone right after a timed-out join is not a verdict'
           run_mutant timed-out-join-redials-the-phone "$H" \
-            'if !reached { return fromTimeout ? .refused : .fellToPhone }' \
-            'if !reached { return .fellToPhone }' \
+            'if !trialReached(link: link) { return fromTimeout ? .refused : .fellToPhone }' \
+            'if !trialReached(link: link) { return .fellToPhone }' \
             'still on the phone when the trial runs out means the join was refused'
           run_mutant refused-network-gets-three-tries "$H" \
             'priorRefusals == 0 ? 3 : 1' \
@@ -132,21 +132,44 @@ jobs:
             'case .unknown: return true' \
             'a saved network whose security is unknown is never joined directly'
           run_mutant timed-out-join-reached-by-any-network "$H" \
-            'return associated && !onPhone && currentName == target && onSavedNetwork' \
-            'return associated && !onPhone && onSavedNetwork' \
+            'return currentName == target && onSavedNetwork ? .target : .otherLink' \
+            'return currentName == target && onSavedNetwork ? .target : (onSavedNetwork ? .target : .otherLink)' \
             'a timed-out join that ends on another network did not reach the target'
           run_mutant timed-out-join-reached-by-look-alike "$H" \
-            'return associated && !onPhone && currentName == target && onSavedNetwork' \
-            'return associated && !onPhone && currentName == target' \
+            'return currentName == target && onSavedNetwork ? .target : .otherLink' \
+            'return currentName == target ? .target : .otherLink' \
             'a timed-out join that ends on an open look-alike with the name did not reach the target'
           run_mutant timed-out-trial-clock-restarts "$H" \
-            'func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }' \
-            'func trialClockMayRestart(fromTimeout: Bool) -> Bool { true }' \
+            '!fromTimeout || justReached' \
+            'true' \
             'a timed-out join'"'"'s trial clock is not pushed forward'
           run_mutant expired-bench-still-blocks "$H" \
             'Set(until.filter { $0.value > now }.keys)' \
             'Set(until.keys)' \
             'an expired bench no longer blocks the network, even before the sweep'
+          # A look-alike macOS joined by itself must not reset the saved network's backoff.
+          run_mutant bench-reset-by-look-alike "$H" \
+            'onlineOverWiFi && !underTrial && name != nil && isSavedNetwork' \
+            'onlineOverWiFi && !underTrial && name != nil' \
+            'online over a look-alike with the name does not lift the saved network'"'"'s bench'
+          # The security mappings feed the open-twin rule. savedWiFiAuth's switch is exhaustive,
+          # so a dropped case there fails the build; the offered list is not, and is pinned here.
+          run_mutant secured-type-dropped "$H" \
+            'secured: [.wep, .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,' \
+            'secured: [.wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,' \
+            'every password and enterprise type is reported as secured when offered'
+          run_mutant link-security-ignored "$H" \
+            'offeredWiFiAuth { $0 == security }' \
+            'offeredWiFiAuth { _ in true }' \
+            'a link with a known type offers exactly that type'
+          run_mutant cancelled-join-retried "$H" \
+            'if error == kJoinCancelled { return (JoinOutcome(error: kJoinCancelled, tries: tries), .notWanted) }' \
+            '_ = error' \
+            'a join cancelled after its rescan stops at once and is never retried'
+          run_mutant timed-out-trial-pending-for-ever "$H" \
+            'elapsed < timeoutTrialDeadline(trialSeconds: trialSeconds)' \
+            'true' \
+            'past its deadline a timed-out trial is retired on a poll that could not judge it'
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists

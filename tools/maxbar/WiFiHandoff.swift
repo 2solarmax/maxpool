@@ -130,8 +130,31 @@ struct WiFiDiscovery {
     }
 }
 
+/// Every security type CoreWLAN knows (CoreWLANTypes.h, CWSecurity), as plain values so
+/// the mappings below can be checked without a radio. Read from a saved profile or a
+/// scan result in Maxbar.swift.
+enum WiFiSecurityKind: Equatable, Sendable, CaseIterable {
+    case open                    // kCWSecurityNone
+    case wep                     // kCWSecurityWEP
+    case wpaPersonal             // kCWSecurityWPAPersonal
+    case wpaPersonalMixed        // kCWSecurityWPAPersonalMixed
+    case wpa2Personal            // kCWSecurityWPA2Personal
+    case personal                // kCWSecurityPersonal (any WPA/WPA2/WPA3 Personal)
+    case dynamicWEP              // kCWSecurityDynamicWEP
+    case wpaEnterprise           // kCWSecurityWPAEnterprise
+    case wpaEnterpriseMixed      // kCWSecurityWPAEnterpriseMixed
+    case wpa2Enterprise          // kCWSecurityWPA2Enterprise
+    case enterprise              // kCWSecurityEnterprise (any WPA/WPA2/WPA3 Enterprise)
+    case wpa3Personal            // kCWSecurityWPA3Personal
+    case wpa3Enterprise          // kCWSecurityWPA3Enterprise
+    case wpa3Transition          // kCWSecurityWPA3Transition (WPA3/WPA2 Personal)
+    case owe                     // kCWSecurityOWE (Enhanced Open)
+    case oweTransition           // kCWSecurityOWETransition
+    case unknown                 // kCWSecurityUnknown
+}
+
 /// How a saved network authenticates, reduced to what decides whether an access point
-/// with its name may be it (CWNetworkProfile.security, mapped in Maxbar.swift).
+/// with its name may be it.
 enum SavedWiFiAuth: Equatable, Sendable {
     case open       // no password
     case owe        // Enhanced Open: encrypted, no password
@@ -139,11 +162,38 @@ enum SavedWiFiAuth: Equatable, Sendable {
     case unknown    // could not be read
 }
 
-/// What a scanned access point offers (CWNetwork.supportsSecurity, read in Maxbar.swift).
+/// What a scanned access point offers (which security types it supports).
 struct OfferedWiFiAuth: Equatable, Sendable {
     var open = false
     var owe = false
     var secured = false   // any password or enterprise type
+}
+
+/// The kind of security a saved network was saved with. Unknown is not trusted.
+func savedWiFiAuth(_ security: WiFiSecurityKind) -> SavedWiFiAuth {
+    switch security {
+    case .open: return .open
+    case .owe, .oweTransition: return .owe
+    case .unknown: return .unknown
+    case .wep, .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,
+         .wpaEnterprise, .wpaEnterpriseMixed, .wpa2Enterprise, .enterprise,
+         .wpa3Personal, .wpa3Enterprise, .wpa3Transition: return .secured
+    }
+}
+
+/// What a scanned access point offers, in the form the rule compares.
+func offeredWiFiAuth(supports: (WiFiSecurityKind) -> Bool) -> OfferedWiFiAuth {
+    OfferedWiFiAuth(open: supports(.open),
+                    owe: supports(.owe) || supports(.oweTransition),
+                    secured: [.wep, .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,
+                              .wpaEnterprise, .wpaEnterpriseMixed, .wpa2Enterprise, .enterprise,
+                              .wpa3Personal, .wpa3Enterprise, .wpa3Transition].contains { supports($0) })
+}
+
+/// What the link the Mac is on uses, in the form the rule compares. One type only: the
+/// link runs with one, and an unknown type offers nothing.
+func linkWiFiAuth(_ security: WiFiSecurityKind) -> OfferedWiFiAuth {
+    offeredWiFiAuth { $0 == security }
 }
 
 /// Whether a scanned access point may be the saved network of the same name, judged by
@@ -172,6 +222,18 @@ func currentLinkMatchesSaved(_ saved: SavedWiFiAuth, linkSecurity: OfferedWiFiAu
     accessPointMatchesSaved(saved, offers: linkSecurity)
 }
 
+/// Whether a network's bench may be lifted because the Mac is online on it. Only when
+/// the probe went out over the Wi-Fi itself (not through a VPN), nothing is under
+/// trial, and the link is that very saved network (name and saved security: a
+/// look-alike macOS joined by itself must not reset the saved network's backoff).
+func benchMayReset(onlineOverWiFi: Bool, name: String?, isSavedNetwork: Bool, underTrial: Bool) -> Bool {
+    onlineOverWiFi && !underTrial && name != nil && isSavedNetwork
+}
+
+/// The marker a cancelled attempt returns (the user's choice changed after the rescan).
+/// It is not a join error: it is never retried and never benched.
+let kJoinCancelled = "\u{0}cancelled"
+
 /// The saved list, never a broadcast name, determines what can be joined.
 func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = nil) -> [String] {
     var matches = saved.filter { seen.contains($0) }
@@ -197,12 +259,16 @@ let kJoinRetryPauseSeconds = 4.0        // between tries of one join (phone or s
 
 /// CoreWLAN error codes a saved-network join treats specially.
 /// networksetup prints them as "Error: <code> ... tmpErr".
+/// Measured 2026-12-19 on macOS 27.3: `networksetup -setairportnetwork` printed
+/// -3900 for every automatic saved-network join (11 of 12), whatever the scan state.
 enum CWJoinError: Int {
-    /// The Wi-Fi daemon no longer holds the scan result it was handed. A fresh scan
-    /// and another try fix it; resending the same object would not.
+    /// CoreWLAN kCWInvalidParameterErr (SDK CoreWLANTypes.h:122). On the by-name route
+    /// it is the refusal measured above; on the direct route its cause is not yet
+    /// measured. Either way the try is worth another attempt with a fresh scan.
     case invalidParameter = -3900
-    /// The association was still running when the caller gave up: it may complete by
-    /// itself, so the link is watched instead of being judged failed.
+    /// CoreWLAN kCWTimeoutErr (SDK CoreWLANTypes.h:127): the association was still
+    /// running when the caller gave up. It may complete by itself, so the link is
+    /// watched instead of being judged failed.
     case timeout = -3905
 }
 
@@ -302,6 +368,7 @@ func joinRetryingTransient(attempts: Int = 3, attempt: () -> String?, pause: () 
     while tries < attempts {
         tries += 1
         error = attempt()
+        if error == kJoinCancelled { return (JoinOutcome(error: kJoinCancelled, tries: tries), .notWanted) }
         guard let err = error, isTransientJoinError(err), tries < attempts else { break }
         if let stop = stillWanted() { return (JoinOutcome(error: err, tries: tries), stop) }
         pause()
@@ -398,7 +465,8 @@ struct WiFiBenches: Sendable {
         until = until.filter { $0.value > now }
     }
 
-    /// The repeat count of one kind, for checks.
+    /// The repeat count of one kind. The controller reads the refusal count to choose
+    /// one try per look or three (joinTries).
     func repeats(_ ssid: String, kind: WiFiBenchKind) -> Int {
         failures[kind]?[ssid] ?? 0
     }
@@ -414,37 +482,69 @@ enum TrialVerdict: Equatable, Sendable {
 }
 
 /// Decide about a Wi-Fi under trial: joined by Maxbar, or a join that timed out and may
-/// still complete. `reached` says whether the Mac is on the Wi-Fi now.
+/// still complete. `link` is where the Mac is now (trialLink).
 /// - A timed-out join gets the whole trial before any verdict but a pass: until then the
 ///   association may still be finishing, on any link the Mac is on meanwhile.
-/// - A timed-out join that did not reach the Wi-Fi is a refusal wherever the Mac is
-///   (still on the phone it started from, or with no link at all): short pause, the
-///   network was never joined, so it is not "no internet".
+/// - A timed-out join that has not reached the Wi-Fi is a refusal wherever the Mac is
+///   (still on the phone, on another network, or with no link): short pause. The network
+///   was never joined, so it is not "no internet". A link that is not proven to be the
+///   target never counts as reached.
 /// - A join that went through and ends on a phone means the Wi-Fi led back to the phone.
-func trialDecision(reached: Bool, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
+func trialDecision(link: TrialLink, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
                    fromTimeout: Bool) -> TrialVerdict {
-    if online && reached { return .passed }
+    if online && trialReached(link: link) { return .passed }
     if fromTimeout && elapsed < trialSeconds { return .watching }
-    if !reached { return fromTimeout ? .refused : .fellToPhone }
+    if !trialReached(link: link) { return fromTimeout ? .refused : .fellToPhone }
     return elapsed >= trialSeconds ? .noInternet : .watching
 }
 
-/// Whether the Mac is on the Wi-Fi under trial. After a join that went through, being off
-/// the phone is enough (as before: the name can be unreadable). After a join that timed
-/// out, the Mac must be associated to that very network with the saved kind of security
-/// (`onSavedNetwork`): any other link, an open look-alike with the name, or no link means
-/// the switch has not happened.
-func trialReached(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: String?, target: String,
-                  onSavedNetwork: Bool) -> Bool {
-    guard fromTimeout else { return !onPhone }
-    return associated && !onPhone && currentName == target && onSavedNetwork
+/// Where the Mac is while a Wi-Fi join is under trial.
+enum TrialLink: Equatable, Sendable {
+    case none                    // no Wi-Fi link
+    case phone                   // a phone hotspot
+    case target                  // the Wi-Fi under trial, proven (its name and, after a timeout, its saved security)
+    case otherLink               // associated, off the phone, but not proven to be the target
 }
+
+/// Classify the link for a Wi-Fi under trial.
+/// - After a join that went through, any associated link off the phone counts as the
+///   target, as before this change: the name can be unreadable, and Maxbar just asked
+///   for that network.
+/// - After a join that timed out, only the target itself counts: it needs the name and
+///   the saved security (`onSavedNetwork`). An open look-alike with the name, another
+///   network the user picked, and no link all mean the switch has not happened.
+func trialLink(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: String?, target: String,
+               onSavedNetwork: Bool) -> TrialLink {
+    if onPhone { return .phone }
+    if !associated { return .none }
+    if !fromTimeout { return .target }
+    return currentName == target && onSavedNetwork ? .target : .otherLink
+}
+
+/// Whether the Mac is on the Wi-Fi under trial (trialLink).
+func trialReached(link: TrialLink) -> Bool { link == .target }
 
 /// A poll that could not judge anything (route changed during the probe, VPN holding)
 /// restarts the trial clock of a Wi-Fi whose link is still worth judging: one Maxbar
 /// did join. A timed-out join that has not reached the Wi-Fi has no such link, and
 /// pushing its clock forward would defer its verdict for as long as those polls last.
-func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }
+/// The one exception is the first poll that finds the Mac on the target: the internet
+/// trial starts then, because the time before it was spent waiting for the switch.
+func trialClockMayRestart(fromTimeout: Bool, justReached: Bool = false) -> Bool {
+    !fromTimeout || justReached
+}
+
+/// How long a timed-out join may stay pending in all, counting polls that could not judge
+/// it (route changed during the probe, VPN holding): twice its trial.
+func timeoutTrialDeadline(trialSeconds: TimeInterval) -> TimeInterval { 2 * trialSeconds }
+
+/// Whether a timed-out trial may stay pending on a poll that could not judge it. It is
+/// not pushed forward for ever: past `timeoutTrialDeadline` since it began it is retired.
+/// Retiring it is inconclusive: the network is not benched (it was never shown to fail)
+/// and nothing is dialed.
+func timeoutTrialMayStayPending(elapsed: TimeInterval, trialSeconds: TimeInterval) -> Bool {
+    elapsed < timeoutTrialDeadline(trialSeconds: trialSeconds)
+}
 
 /// Tries per look at one saved network: three while macOS has not refused it yet, one
 /// once it has. A refused try can knock the Mac off the phone (on the Mac this was
