@@ -53,7 +53,9 @@ Two incomplete sources that agree are one plan shown with a question mark, not a
 conflict. The amounts decide everywhere, on one account and across a laptop
 account and its mirror: equal amounts are one plan (labelled renews when a
 complete renewal quote supplies the price), different amounts are Multiple
-plans. Whether an amount is the next renewal or the price paid describes that
+plans. Accounts of one row are compared on every current row each states,
+under the same rule as the rows of one account, so an amount recorded only in
+an incomplete row is not hidden by another account's plan. Whether an amount is the next renewal or the price paid describes that
 amount and is not a second plan by itself. A renewal quote with no currency is
 incomplete, so it falls back to the plan or linked term instead of conflicting
 with it (2026-12-21).

@@ -175,7 +175,9 @@ export function capacityBilling(config, am, row) {
     const active = several || conflicts ? rows
       : rows.filter(complete).length ? rows.filter(complete).slice(0, 1)
         : rows.length ? [mergeIncomplete(rows)] : [];
-    return { x, terms: subscriptionTermsFor(config, x), active, sources: groups };
+    // `active` is what this account would show on its own. `rows` keeps every current
+    // row, so accounts of one row can be compared on every fact each of them states.
+    return { x, terms: subscriptionTermsFor(config, x), active, rows, sources: groups };
   };
   const members = row.group.map(i => am.accounts[i]).filter(x => am.reportIdentityKnown(x));
   const linked = members.filter(x => x.remote).map(lookup);
@@ -186,13 +188,15 @@ export function capacityBilling(config, am, row) {
   const current = sources.filter(m => m.active.length);
   if (current.some(m => m.active.length > 1)) return { plan: 'Multiple plans' };
   if (current.length) {
+    // The same rule as within one account (`agree`), over every current row of every
+    // account: a fact stated anywhere by one account must not differ from a fact stated
+    // anywhere by another. Only known facts are compared, so an incomplete term never
+    // conflicts by what it leaves out, and a price is never assembled from two of them.
+    // Whether an amount is the next renewal or the price paid describes that amount; it
+    // is a second plan only when the two amounts differ.
+    const stated = current.flatMap(m => m.rows);
+    if (stated.some((r, i) => stated.slice(i + 1).some(o => !agree(r, o)))) return { plan: 'Multiple plans' };
     const terms = current.map(m => m.active[0]);
-    // Compare known facts only. Never assemble a price from two incomplete terms. Whether
-    // an amount is the next renewal or the price paid describes that amount; it is a
-    // second plan only when the two amounts differ, which the price comparison above
-    // already reports.
-    const facts = [t => t.price, t => t.currency, months, t => t.endsOn, t => t.nextRenewal];
-    if (facts.some(get => new Set(terms.map(get).filter(v => v != null)).size > 1)) return { plan: 'Multiple plans' };
     const chosen = terms.find(complete);
     if (!chosen) return { plan: (terms.find(t => t.cadence)?.cadence || 'Plan') + ' ?' };
     const { price, cadence, currency } = chosen;

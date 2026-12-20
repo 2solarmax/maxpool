@@ -1298,6 +1298,20 @@ test('merged plan rows keep their renewal-quote mark', t => {
   assert.match(cell(split, [file('shared', [quote(80)], 'one')]), /\$150\/mo/,
     'split: an incomplete linked quote still falls back to the plan, instead of a conflict');
   assert.match(cell(split, [file('shared', [plan(100, 'USD')], 'one')]), /\$100\/mo/, 'a complete linked term still wins over the plan');
+  // A different amount stated only by rows that are incomplete together is not hidden. Two
+  // rows of one account, one with the amount and one with the billing period, disagree with
+  // the other account's plan wherever they sit: on one account, on a mirror, or on an alias.
+  const amountOnly = [{ price: 100, currency: 'USD' }], periodOnly = [{ cycle: 'monthly' }];
+  const priced = { ...user('shared'), plan: { priceUsd: 150, billingMonths: 1 } };
+  assert.match(cell(new AccountManager([priced], 0.9), [file('shared', amountOnly), file('shared', periodOnly)]), /Multiple plans/);
+  const splitAmount = new AccountManager([priced], 0.9);
+  splitAmount.syncRemoteMirrors({ name: 'one', lastOkAt: now, status: { accounts: [{ ...priced, plan: undefined, enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  assert.match(cell(splitAmount, [file('shared', amountOnly, 'one'), file('shared', periodOnly, 'one')]), /Multiple plans/,
+    'the same rows on the mirror: the plan does not hide a different recorded amount');
+  assert.match(cell(aliases(), [file('a', amountOnly), file('a', periodOnly), file('b', [{ cycle: 'monthly', price: 150, currency: 'USD' }])]),
+    /Multiple plans/, 'and on a second alias');
+  // The same amount in those rows stays one plan.
+  assert.match(cell(splitAmount, [file('shared', [{ price: 150, currency: 'USD' }], 'one'), file('shared', periodOnly, 'one')]), /\$150\/mo/);
   // The mark is not a fact of the term: rows compare equal to plain ones and never serialize it.
   const rows = subscriptionTermsFor(files(file('shared', [quote(100, 'USD')])), linked.accounts[0]);
   assert.deepEqual(rows, [{ price: 150, currency: 'USD', cadence: 'monthly', nextRenewal: null }]);
