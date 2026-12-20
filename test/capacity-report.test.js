@@ -68,6 +68,7 @@ test('provider namesakes never share a capacity history or location', () => {
   const org = new AccountManager([{ name: 'org', type: 'oauth', accountUuid: 'same' }], 0.9);
   org.accrueCapacity(0, { input: 1e9 }, now - week);
   org.accounts[0].organizationUuid = 'learned';
+  org.noteCapacityIdentity(org.accounts[0]);
   org.accrueCapacity(0, { input: 3e9 }, now - week + 1000);
   org.capacity.closeCycle('org', 'wk', now, { finalUtilization: 1 });
   assert.match(page(org).find(l => l.includes('org ')), /4\.0B/, 'learning the organization keeps the window');
@@ -155,6 +156,7 @@ test('legacy history follows the first bound identity, never a later namesake or
   am.capacity.closeCycle('legacy', 'wk', now, { finalUtilization: 1 });
   assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/);
   am.accounts[0].organizationUuid = 'learned-later';
+  am.noteCapacityIdentity(am.accounts[0]);
   assert.match(page(am).find(l => l.includes('legacy ')), /4\.0B/, 'learning an organization keeps legacy history');
   const orgs = new AccountManager([{ name: 'org', type: 'oauth', accountUuid: 'u', organizationUuid: 'one' }], 0.9);
   orgs.capacity.accrue('org', { input: 4e9 }, now - week, ['wk']);
@@ -829,9 +831,10 @@ test('history and status reads preserve workspace assignments, even across a mov
   };
   const original = make();
   original.accounts[0].organizationUuid = 'first';
-  assert.equal(read(original), 3e8);
+  assert.equal(read(original), undefined, 'a read cannot qualify an earlier login');
   // Disk sync can be followed immediately by shutdown: no more usage before save.
   original.noteCapacityIdentity(original.accounts[0]);
+  assert.equal(read(original), 3e8, 'a trusted update qualifies the earlier login');
   const saved = original.capacity.serialize();
   assert.equal(JSON.parse(saved.accounts.work.wk.closed[0].owner)[1], 'uuid:user', 'precondition: saved before the workspace');
   assert.equal(JSON.parse(saved.accounts.work.identity)[1], 'uuid:user:first');
@@ -931,6 +934,33 @@ test('history saved without a workspace stays with the login that saved it', () 
       ...user(name, org), enabled: true, quota: {}, cycles: { wk: tokens ? [{ ...cloudWeek(3), tokens, owned: true }] : [] }, open: {} })) } });
     return am.capacityRows(am.accounts.map(a => a.index)).map(r => capacityReport(am, r, 'wk').stats?.last ?? null);
   };
+  // A known sibling may supply the placement cache key, but not the usage or bill.
+  const firstUse = new AccountManager([user('a'), user('b', 'second')], 0.9);
+  firstUse.accounts[0].plan = { priceUsd: 100, billingMonths: 1 };
+  accrue(firstUse, 0, 3e8);
+  assert.equal(JSON.parse(firstUse.capacity.closedCycles('a', 'wk')[0].owner)[1], 'uuid:user');
+  assert.equal(capacityReport(firstUse, firstUse.capacityRows([0, 1])[0], 'wk').unproven, true);
+  assert.doesNotMatch(codex(page(firstUse)), /\$100\/mo/);
+  const unresolved = firstUse.capacity.serialize();
+  firstUse.accounts[0].organizationUuid = 'first';
+  firstUse.noteCapacityIdentity(firstUse.accounts[0]);
+  assert.deepEqual(restored(firstUse.capacity.serialize(), [['a', 'first']]), [3e8]);
+  const replacement = new AccountManager([user('a', 'second')], 0.9);
+  replacement.restoreCapacityState(unresolved);
+  assert.equal(capacityOwned(replacement, 0), false, 'restore alone cannot resolve the old grant');
+  const ambiguous = new AccountManager([user('a'), user('b', 'second'), user('c', 'third')], 0.9);
+  accrue(ambiguous, 0, 3e8);
+  assert.equal(capacityOwned(ambiguous, 0), false);
+  replacement.restoreCapacityState(ambiguous.capacity.serialize());
+  assert.equal(capacityOwned(replacement, 0), false, 'a restart must not infer the sole remaining workspace');
+  ambiguous.accounts[0].organizationUuid = 'first';
+  ambiguous.noteCapacityIdentity(ambiguous.accounts[0]);
+  assert.deepEqual(restored(ambiguous.capacity.serialize(), [['a', 'first']]), [3e8]);
+  const reused = new AccountManager([user('a')], 0.9);
+  accrue(reused, 0, 3e8);
+  reused.removeAccount(0);
+  reused.addAccount(user('a', 'second'));
+  assert.equal(capacityOwned(reused, 0), false, 'a new local login is not a workspace discovery');
   // Two logins of one user learn their workspaces in either order.
   for (const order of [[0, 1], [1, 0]]) {
     const am = new AccountManager([user('a'), user('b')], 0.9);

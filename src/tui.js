@@ -3230,12 +3230,13 @@ export class TUI {
       // Revive the account in memory even if the disk write fails.
       const amAcct = this._runningAccount(previous);
       if (amAcct) {
+        const sameGrant = !amAcct.organizationUuid && creds.accessToken && amAcct.credential === creds.accessToken;
         amAcct.credential = creds.accessToken;
         amAcct.refreshToken = creds.refreshToken;
         amAcct.expiresAt = creds.expiresAt;
         amAcct.accountUuid = entry.accountUuid;
         amAcct.organizationUuid = entry.organizationUuid;
-        this.am.noteCapacityIdentity?.(amAcct);
+        if (sameGrant) this.am.noteCapacityIdentity?.(amAcct);
         amAcct.name = name;
         // Fresh tokens from re-auth revive a dead-refresh account. This in-place
         // update is the actual re-login path (the index.js reconcile sees no change
@@ -3306,8 +3307,9 @@ export class TUI {
   _mirrorOrganization(entry) {
     const live = this._runningAccount(entry);
     if (live) {
+      const learned = !live.organizationUuid && live.name === entry.name;
       live.organizationUuid = entry.organizationUuid;
-      this.am.noteCapacityIdentity?.(live);
+      if (learned) this.am.noteCapacityIdentity?.(live);
     }
   }
 

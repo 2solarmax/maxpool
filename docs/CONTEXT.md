@@ -18,12 +18,11 @@
 
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
-History saved before a login's workspace was known belongs to the login that
-holds that name. When that login learns its workspace, the name records it at
-once (no request needed), whatever other logins or links exist. Another login,
-added or resolved in any order, never takes it. Until then the history is
-unproven wherever a workspace is known for the user. The cache owner
-assignment is placement telemetry and is not ownership evidence for reports.
+Stamp usage with the login's own identity, not the workspace inferred for
+cache placement. Only discovery on the same live login qualifies earlier
+workspace-less history. A display read, replacement or restore cannot do so.
+Keep unqualified usage and prices out of a known workspace's report, whether
+the source is local or linked. A moved ledger retains its name binding.
 
 A link row that names no workspace proves ownership only where this pool knows
 no workspace for that user; otherwise its windows are withheld and its plan

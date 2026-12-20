@@ -496,7 +496,7 @@ export class CapacityLedger {
    *  M3 in the pre-mortem — Anthropic interim deltas are CUMULATIVE, so the SSE seam
    *  passes the running max, and this adds it exactly once per request).
    *  count_tokens requests are the CALLER's job to skip (M4) — they never reach here. */
-  accrue(name, { input, output, cacheRead = 0, cacheCreation = 0, model = null }, at = this._now(), windows = ['ses', 'wk'], owner = true) {
+  accrue(name, { input, output, cacheRead = 0, cacheCreation = 0, model = null }, at = this._now(), windows = ['ses', 'wk'], cacheOwner = true, owner = cacheOwner) {
     // TOKEN DEFINITION (v5, owner 2026-11-06): every token the provider processed =
     // input + cache_read + cache_creation + output, identical for Anthropic and z.ai so
     // both sit on one axis. NOTE (audit 2026-11-17): "one axis" means
@@ -509,8 +509,8 @@ export class CapacityLedger {
     // `model` is recorded as a per-family token breakdown (open.models), never used by the tank.
     const fam = capacityModelFamily(model);
     const rec = this._rec(name);
-    if (owner) {
-      const history = typeof owner === 'string' ? this._cacheForOwner(owner, at) : (rec.cacheHistory ||= emptyCacheHistory(at));
+    if (cacheOwner) {
+      const history = typeof cacheOwner === 'string' ? this._cacheForOwner(cacheOwner, at) : (rec.cacheHistory ||= emptyCacheHistory(at));
       addCacheUsage(history, at, [input || 0, cr, cc, output || 0]);
     }
     for (const w of windows) {

@@ -3048,7 +3048,11 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       mgr.autoRedeemReset = diskAcct.autoRedeemReset;
       mgr.model = diskAcct.model;
     }
-    if (diskAcct.organizationUuid && !mgr.organizationUuid) mgr.organizationUuid = diskAcct.organizationUuid;
+    if (diskAcct.organizationUuid && !mgr.organizationUuid) {
+      const sameGrant = diskAcct.accessToken && diskAcct.accessToken === mgr.credential;
+      mgr.organizationUuid = diskAcct.organizationUuid;
+      if (sameGrant) accountManager.noteCapacityIdentity(mgr);
+    }
     const enabled = diskAcct.enabled !== false;
     if (mgr.enabled !== enabled) {
       accountManager.setAccountEnabled(mgr.index, enabled);
@@ -3100,7 +3104,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       if (mgr.status === 'error') mgr.status = 'active';
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
-    accountManager.noteCapacityIdentity(mgr);
+    accountManager.bindWaitingCapacityName(mgr.name);
   }
   // The terminal reads private registry paths from memory, not from link status.
   if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {

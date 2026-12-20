@@ -83,12 +83,12 @@ function reading(am, row, win) {
   // A pool's own window start can be later than the reset, so the reset, when known,
   // ends the linked window as well as its percentage.
   const pastReset = a.remote && Number.isFinite(resetAt) && resetAt <= now;
-  const eligible = open && a.enabled !== false && !expired && !pastReset
-    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true
-      && am.remoteClaimHolds(a)));
+  const proven = am.reportIdentityKnown(a);
+  const eligible = open && proven && a.enabled !== false && !expired && !pastReset
+    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true));
   // Percentages count every pool's use of an account, while each window counts
   // only its own pool's tokens. Without proof the uses are separate, withhold Current.
-  if (expired || pastReset) used = null;
+  if (!proven || expired || pastReset) used = null;
   const since = Number.isFinite(open?.windowStartedAt) ? Math.min(open.windowStartedAt, open.startedAt)
     : (open?.startedAt ?? now) - duration[win];
   const sharedUse = row.group.some(i => {
@@ -129,11 +129,10 @@ export function capacityBilling(config, am, row) {
     const terms = subscriptionTermsFor(config, x);
     return { x, terms, active: terms.filter(t => !t.endsOn || t.endsOn >= today) };
   };
-  const members = row.group.map(i => am.accounts[i]);
+  const members = row.group.map(i => am.accounts[i]).filter(x => am.reportIdentityKnown(x));
   const months = t => periods[t.cadence]?.[0] ?? t.billingMonths;
   const complete = t => t.price != null && t.currency && months(t) > 0;
-  // A link that names no workspace may be another subscription's: its terms are not this row's.
-  const linked = members.filter(x => x.remote && am.remoteClaimHolds(x)).map(lookup);
+  const linked = members.filter(x => x.remote).map(lookup);
   const local = members.filter(x => !x.remote).map(lookup);
   // An incomplete link entry cannot price the row, but a compatible local term still can.
   const sources = !linked.some(m => m.active.length) ? local
@@ -160,7 +159,8 @@ export function capacityBilling(config, am, row) {
   }
   if (linked.some(m => m.terms.length) || sources.some(m => m.terms.length)) return { plan: 'Ended' };
   // Legacy local settings are monthly estimates, not evidence of a linked invoice.
-  if (a.remote || !isClaudeOAuthAccount(a) || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
+  if (a.remote || !isClaudeOAuthAccount(a) || !members.includes(row.priceAccount)
+    || config?.ui?.subscriptionRegistries?.length) return { plan: '--' };
   const monthly = am.monthlyPriceFor(row.priceAccount);
   return monthly == null ? { plan: '--' } : { plan: `est $${monthly}/mo`, monthly, mark: '$', est: true };
 }

@@ -7015,8 +7015,9 @@ export class AccountManager {
           this._reportOwner(x, x.name), this.capacity.openCycle(x.name, window));
         continue;
       }
+      const proven = this.reportIdentityKnown(x);
       add(x, x.remoteCycles?.[window], Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]),
-        c => c.owned === true && this.remoteClaimHolds(x) ? 'mine' : 'unknown', x.remoteOpen?.[window]);
+        c => c.owned === true && proven ? 'mine' : 'unknown', x.remoteOpen?.[window]);
       // Placement also reads this ledger under a mirror's pre-migration name, left by the
       // laptop account that moved to the pool. A name held now by another local account is
       // that account's ledger, not this one's. Otherwise a window is this identity's only
@@ -7053,10 +7054,8 @@ export class AccountManager {
     const known = new Set();
     let org, bareStamp, qualified;
     if (x.type === 'oauth' && uuid) {
-      const orgs = this._capacityOrgs(provider, uuid);
-      // All aliases in a single-org group contribute the same identity evidence.
-      org = (x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId)
-        || (orgs.size === 1 ? [...orgs][0] : null);
+      const orgs = this._capacityOrgs(provider, uuid, { report: true });
+      org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
       const bare = `uuid:${uuid}`;
       bareStamp = JSON.stringify([provider, bare]);
       // A window saved before the workspace was known belongs to the login that holds the
@@ -7066,15 +7065,13 @@ export class AccountManager {
       try { pair = typeof binding === 'string' ? JSON.parse(binding) : null; } catch { pair = null; }
       const parts = Array.isArray(pair) && pair[0] === provider && typeof pair[1] === 'string' ? pair[1].split(':') : [];
       if (parts.length === 3 && `${parts[0]}:${parts[1]}` === bare && parts[2]) qualified = binding;
-      // The holder reading its own name is the same evidence noteCapacityIdentity records.
-      else if (!x.remote && x.name === name && x.organizationUuid && binding === bareStamp) {
-        qualified = JSON.stringify([provider, `${bare}:${x.organizationUuid}`]);
-      }
+      // Only a recorded transition proves continuity. A replacement can have the
+      // same name and user, but belong to another workspace.
       // The receiver sees only the row's explicit organization, not this pool's
       // other aliases. Never certify a workspace using evidence absent on the wire.
       if (exporting && !x.organizationUuid && (orgs.size || org || qualified)) return () => 'unknown';
       // Without a workspace anywhere for this user, the bare login is the whole identity.
-      if (!org) known.add(bare);
+      if (!org && !orgs.size && binding === bareStamp) known.add(bare);
       if (org) {
         known.add(`${bare}:${org}`);
         const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
@@ -7109,16 +7106,17 @@ export class AccountManager {
     };
   }
 
-  /** A link row's ownership claim, when it names no workspace, holds only where this pool
-   *  knows no workspace for that user either: otherwise it could be any of them. */
-  remoteClaimHolds(x) {
-    if (!x?.remote || x.type !== 'oauth' || !x.remoteUuid || x.remoteOrganizationUuid) return true;
-    return this._capacityOrgs(cacheProvider(x), x.remoteUuid).size === 0;
+  // Neither local nor linked metadata can identify a workspace by elimination.
+  reportIdentityKnown(x) {
+    if (x.type !== 'oauth') return true;
+    const user = x.remote ? x.remoteUuid : x.accountUuid;
+    const org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
+    return !user || !!org || this._capacityOrgs(cacheProvider(x), user, { report: true }).size === 0;
   }
 
-  _capacityOrgs(provider, uuid) {
+  _capacityOrgs(provider, uuid, { report = false } = {}) {
     return new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === uuid)
-      .map(a => a.remoteOrganizationUuid || a.organizationUuid).filter(Boolean));
+      .map(a => a.remoteOrganizationUuid || a.organizationUuid || (report && !a.remote && a.codexAccountId)).filter(Boolean));
   }
 
   /** Whether every identity that added tokens to a window is this row's. A window from
@@ -7151,7 +7149,6 @@ export class AccountManager {
       const fits = a && cacheProvider(a) === this.capacity.kindExpectedFor(name);
       const identity = fits ? this._capacityBinding(a) : null;
       this.capacity.bindIdentity(name, identity || (kind ? null : 'unattributed'));
-      if (fits) this.noteCapacityIdentity(a);
     }
   }
 
@@ -7182,10 +7179,9 @@ export class AccountManager {
     const id = nativeCodexOwnerIdentity(account) || accountIdentity(account)
       || (account.type === 'apikey' && credentialFp(account.credential));
     if (!id) return null;
-    const provider = cacheProvider(account);
-    if (account.type === 'oauth' && !account.organizationUuid
-      && this._capacityOrgs(provider, account.accountUuid).size > 1) return null;
-    return JSON.stringify([provider, id]);
+    // Record the actual login even when its workspace is ambiguous. Otherwise a
+    // later restore could fill a missing binding from an unrelated workspace.
+    return JSON.stringify([cacheProvider(account), id]);
   }
 
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with
@@ -7269,7 +7265,11 @@ export class AccountManager {
     const windows = account.type === 'provider' && account.quota?.weeklyAbsent
       ? ['ses'] : ['ses', 'wk'];
     if (!account.remote) this.bindWaitingCapacityName(account.name);
-    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, account.remote ? false : this._localCacheKeys(account)[0]);
+    // Placement may infer a cache bucket from another login. A measured window
+    // must use this login's own stamp, never that inferred workspace.
+    const cache = account.remote ? false : this._localCacheKeys(account)[0];
+    const owner = !account.remote && account.type === 'oauth' ? cacheOwnerKey(account) : cache;
+    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, cache, owner);
   }
 
   _localCacheKeys(account, { readOnly = false } = {}) {
@@ -7975,7 +7975,14 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
-    this.noteCapacityIdentity(this.accounts[index]);
+    // A replacement is not a profile update. Keep a retired login's history for
+    // a move to a mirror, but do not let a new local login later qualify it.
+    const added = this.accounts[index];
+    if (!added.remote && added.type === 'oauth' && added.accountUuid) {
+      const bare = JSON.stringify([cacheProvider(added), `uuid:${added.accountUuid}`]);
+      this.capacity.qualifyIdentity(added.name, bare, 'unattributed');
+    }
+    this.bindWaitingCapacityName(acctData.name);
     return index;
   }
 
@@ -8019,7 +8026,7 @@ export class AccountManager {
       account.consecutiveFailures = 0;
       account.refreshDead = false;
     }
-    this.noteCapacityIdentity(account);
+    this.bindWaitingCapacityName(account.name);
     return idx;
   }
 

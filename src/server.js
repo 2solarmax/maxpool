@@ -878,8 +878,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           || (acct.organizationUuid ? organizationUnknownMatch(accountManager.accounts, acct)
             : (sameUserRows.length === 1 ? sameUserRows[0] : null));
         if (amAcct && acct.organizationUuid) {
+          const learned = !amAcct.organizationUuid && acct.accessToken && amAcct.credential === acct.accessToken;
           amAcct.organizationUuid = acct.organizationUuid;
-          accountManager.noteCapacityIdentity?.(amAcct);
+          if (learned) accountManager.noteCapacityIdentity?.(amAcct);
         }
         const tokenFields = {
           accessToken: acct.accessToken,
