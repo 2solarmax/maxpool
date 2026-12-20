@@ -27,6 +27,7 @@ function refuse(am, others) {
   for (let i = 0; i < others; i++) held.push(am.acquireAccount(ri()));
   const refused = am.acquireAccount(ri());
   assert.ok(refused, 'the refused request had a lease');
+  // The request path benches before it releases the refused lease: inFlight includes it.
   am.markRateLimited(0, 5, { status: 429, recordFailure: false });
   am.releaseAccount(refused, { status: 429, error: 'rate_limited' });
   return held;
@@ -118,9 +119,34 @@ test('Claude accounts and GLM rows that never refused are untouched', () => {
   assert.equal(am.accounts[1].providerCap ?? null, null, 'a Claude 429 teaches no GLM limit');
 });
 
-test('the status shows the learned limit for the row that owns the key', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+test('the status shows the learned limit, and hands it to a linked pool as the pin limit', () => {
+  const am = new AccountManager([glm('g1'), glm('g2')], 0.9);
   refuse(am, 2);
-  const row = am.getStatus().accounts.find(a => a.name === 'g1');
-  assert.equal(row.providerCap, 2);
+  const rows = am.getStatus().accounts;
+  const capped = rows.find(a => a.name === 'g1');
+  const free = rows.find(a => a.name === 'g2');
+  assert.equal(capped.providerCap, 2);
+  assert.equal(capped.pinBusyAt, 2, 'a linked pool sees the lowered limit');
+  assert.equal(free.providerCap, null);
+  assert.equal(free.pinBusyAt, am._pinBusyLimit(free), 'an untouched row keeps the usual limit');
+});
+
+// The "no account" sentence must name the side that is actually busy. When every GLM row
+// is in a short refusal cooldown while the Claude rows are out of quota for days, the old
+// text read "all N Claude accounts and the GLM/Kimi providers are momentarily at their
+// limit", which sent the reader to look at Claude.
+import { __serverTest } from '../src/server.js';
+const { unavailableMessage } = __serverTest;
+
+test('when only the GLM rows are briefly busy, the no-account sentence says so', () => {
+  const am = new AccountManager([glm('g1'), glm('g2'), claude('c1')], 0.9);
+  am.accounts[0].status = 'throttled';
+  am.accounts[0].rateLimitedUntil = Date.now() + 45_000;
+  am.accounts[1].status = 'throttled';
+  am.accounts[1].rateLimitedUntil = Date.now() + 45_000;
+  am.accounts[2].quota.unified7d = 1;
+  am.accounts[2].quota.unified7dReset = Date.now() + 5 * 86400_000;
+  const msg = unavailableMessage(am, {}, 45, true);
+  assert.match(msg, /GLM/, 'names GLM as the busy side');
+  assert.doesNotMatch(msg, /Claude accounts? (and|are|is)/, 'does not blame the Claude accounts');
 });

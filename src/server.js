@@ -2809,7 +2809,7 @@ async function forwardRequest(
       const queued = await queueAndRetry(
         `all routes failed after 429 from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'quota',
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'quota',
         { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`] },
       );
       if (queued) return;
@@ -3822,7 +3822,7 @@ async function forwardRequest(
       const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'network',
         { attempt: [account.name, transientKind, 'transient; no other route'] },
       );
       if (queued) return;
@@ -3867,7 +3867,7 @@ async function forwardRequest(
     const queued = await queueAndRetry(
       `all routes failed after proxy error from "${account.name}"`,
       req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-      retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'proxy',
+      retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'proxy',
       { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`] },
     );
     if (queued) return;
@@ -4248,7 +4248,28 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
     return `No account can take this request right now — ${what}, not out of quota${offNote}. Retry in ~${formatRetryDuration(retryAfter)}; it clears on its own.${providersBarredHint}`;
   }
 
+  // Which side is actually holding the request up? The one-line summary said "all N
+  // Claude accounts and the GLM/Kimi providers are … at their limit" whenever ANY route
+  // was missing, so a GLM-only slowdown read as a Claude problem and sent the reader to
+  // the Claude rows. When every Claude account is free and only the providers are busy,
+  // say that.
+  const providers = enabledProviders(accountManager);
+  if (accountManager._isAvailable && providers.length && providers.every(a => !accountManager._isAvailable?.(a, { allowWeeklyReserve: true, allowWeeklyCritical: true }))
+      && accountManager.accounts.some(a => a.type !== 'provider' && a.enabled !== false
+        && accountManager._isAvailable?.(a, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: accountManager._availabilityModel?.(a, requestInfo) }))) {
+    const label = providerLabel(providers);
+    return `No account can take this request right now — the ${label} account${providers.length === 1 ? ' is' : 's are'} ${waitLong ? 'at their limit' : 'momentarily at their limit'}; the Claude accounts are not what is holding this. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+  }
   return `No account can take this request right now — all ${claudeCount} Claude account${claudeCount === 1 ? '' : 's'}${providersClause} are ${waitLong ? 'at their limit' : 'momentarily at their limit'}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+}
+
+function enabledProviders(accountManager) {
+  return accountManager.accounts.filter(a => a.type === 'provider' && a.enabled !== false);
+}
+
+function providerLabel(providers) {
+  const names = [...new Set(providers.map(a => (a.provider === 'zai' ? 'GLM' : a.provider === 'kimi' ? 'Kimi' : 'GLM/Kimi')))];
+  return names.join(' and ') || 'GLM/Kimi';
 }
 
 // A provider (GLM/Kimi) rejecting a request whose token count exceeds its context

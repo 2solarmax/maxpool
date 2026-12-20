@@ -577,6 +577,10 @@ const IDENTITY_RECOVER_RATE = 0.7;
 const PROVIDER_429_MIN_BENCH_SEC = 60;
 const PROVIDER_429_MAX_BENCH_SEC = 15 * 60;
 const PROVIDER_429_STREAK_FORGET_MS = 60 * 60 * 1000;
+// A provider 429 beside N running requests teaches the row a concurrency limit of N
+// (never below 1). It holds the row back until that many requests succeed in one
+// round (then it grows by one), and is forgotten an hour after the last refusal.
+const PROVIDER_CAP_FORGET_MS = 60 * 60 * 1000;
 
 function clampRetryAfterSeconds(value) {
   const n = Number(value);
@@ -1886,6 +1890,17 @@ export class AccountManager {
       account.requestFaultEscalated = false;
       account.softCooldownUntil = null;
       account.providerRateLimitStreak = 0;
+      // Ease back in: a request that succeeded under the learned limit counts once
+      // towards a full round. When `providerCap` of them have succeeded, the limit grows
+      // by one; past the pin limit it is dropped and the row is unrestricted again.
+      if (account.providerCap && lease.startedAt >= (account.providerCapAt || 0)) {
+        account.providerCapOk = (account.providerCapOk || 0) + 1;
+        if (account.providerCapOk >= account.providerCap) {
+          account.providerCapOk = 0;
+          account.providerCap += 1;
+          if (account.providerCap > this._pinBusyLimit(account)) account.providerCap = null;
+        }
+      }
       account.lastStatus = outcome.status || account.lastStatus;
       account.lastResponseMs = Date.now() - lease.startedAt;
       if (account.provisionalUpstreamFingerprint) {
@@ -2332,6 +2347,11 @@ export class AccountManager {
   _isAvailable(account, options = {}) {
     if (!account) return false;
     if (!account.enabled) return false;
+    if (account.providerCap && Date.now() - (account.providerCapAt || 0) > PROVIDER_CAP_FORGET_MS) {
+      account.providerCap = null;
+      account.providerCapAt = null;
+      account.providerCapOk = 0;
+    }
     // Subscription latched gone (org-disabled 403): benched until re-subscribed. The
     // clear path is a successful re-auth (updateAccountTokens) after re-purchasing.
     if (account.subscriptionGone) return false;
@@ -2377,6 +2397,7 @@ export class AccountManager {
     }
 
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount) return false;
+    if (account.providerCap && account.inFlight >= account.providerCap) return false;
     if (this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) return false;
     if (account.status === 'exhausted' || account.status === 'error') return false;
     // `now` is threaded deliberately: under a DYNAMIC cap the bench threshold moves with
@@ -3523,6 +3544,7 @@ export class AccountManager {
     // bounded re-poll rather than error-fasting (Infinity): the symmetric case to a
     // concurrency-capped weekly-critical account, which already holds finite above.
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount
+        || (account.providerCap && account.inFlight >= account.providerCap)
         || this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) {
       return { cause: 'concurrency_cap', retryAt: null, queueable: false, transientCap: true };
     }
@@ -4239,7 +4261,8 @@ export class AccountManager {
       // unavailable one (rate-limited, cooling, exhausted) matches here and is rejected
       // by the selection loop's _isAvailable, so the refusal reads 'unavailable' and the
       // edge moves at once instead of waiting out its budget on it.
-      if ((account.inFlight || 0) >= this._pinBusyLimit(account)
+      const depthLimit = Math.min(this._pinBusyLimit(account), account.providerCap || Infinity);
+      if ((account.inFlight || 0) >= depthLimit
         && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: this._availabilityModel(account, requestInfo) })) {
         // A negotiated set's other members are simply skipped: "busy" (wait for a slot)
         // describes the Mac's own pick only.
@@ -7342,6 +7365,17 @@ export class AccountManager {
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
+      // A SHORT refusal (not a five-hour or weekly wall): the provider refused one more
+      // request while `inFlight` others were running, so that depth is the row's real
+      // concurrency limit for now. Without it every waiter lands on the row the instant its
+      // bench expires, all but one are refused, and the row is benched again.
+      if (sessionDeadline == null && benchSeconds < 30 * 60) {
+        // inFlight still counts the refused request itself (its lease is released after
+        // this call), so the row carried one fewer when the provider said no.
+        account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
+        account.providerCapAt = now;
+        account.providerCapOk = 0;
+      }
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
         benchSeconds = Math.max(retryAfter, Math.ceil((account.rateLimitedUntil - now) / 1000));
       } else {
@@ -8807,7 +8841,10 @@ export class AccountManager {
           last1h: { ...this._loadSummary(a, 60 * 60 * 1000, now), efficiency: this.rowEfficiencySummary(a, 'last1h', now) },
         },
         // The cloud's pin limit for this row (linked pools skip it one short of this).
-        pinBusyAt: a.remote ? null : this._pinBusyLimit(a),
+        // The depth a NEW pinned request is refused at. A learned provider cap lowers it,
+        // so a pool linked to this one ranks the row "one short" while it is eased back in.
+        pinBusyAt: a.remote ? null : Math.min(this._pinBusyLimit(a), a.providerCap || Infinity),
+        providerCap: a.providerCap ?? null,
         // A cloud row's cache figures as the SERVING pool exported them (team-wide on
         // that account); null on an older cloud or a local row.
         accountCache: a.remote ? null : this._ownerCacheWindows(a, now),
