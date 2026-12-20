@@ -5015,7 +5015,9 @@ export class TUI {
         Provider: gray(providerLabel(this.am.accounts[row.index])), Where: gray(row.where || '--'),
         Plan: gray(billing.plan), Current: cyan(value) + pct,
         Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),
-        'Med-3': tokens(stats?.recent), 'Med-all': tokens(stats?.avg),
+        // The dagger rides the recent median too: it is the last column dropped, so a
+        // narrow terminal still shows that some of this row's history is missing.
+        'Med-3': tokens(stats?.recent) + (report.withheld ? '†' : ''), 'Med-all': tokens(stats?.avg),
         N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') + (report.withheld ? '†' : '') + (note ? '×5h' : '') : '--',
         '$/1M': cost, 'Cost/1M': cost, note,
       };
@@ -5029,8 +5031,9 @@ export class TUI {
       'N counts measured windows. * = combined sources. † = some history withheld',
       "Withheld = a shared window lacks another pool's part or predates its history",
       'Old count = before 2026-11-06. No sample = too little to measure',
-      "Unproven = saved before the account's workspace was known, or owner unknown",
-      'Unproven weeks never count. Account ? = identity unknown',
+      'Unproven = owner not proven yet, or saved before the workspace was known',
+      'Unproven weeks count only once the owner is proven',
+      'Account ? = identity unknown',
       'Plan -- = no terms on record. Ended = term over',
       'Multiple plans = overlapping subscriptions or conflicting terms',
       'Plan or period with ? = missing price, currency or billing period',

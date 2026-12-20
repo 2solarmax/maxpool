@@ -130,6 +130,19 @@ export function capacityReport(am, row, win) {
   return { ...data, scale, only5h, weeklyTokens, livePrice: !weekly.stats && positive(weeklyTokens) };
 }
 
+// One row from several incomplete ones that agree. A fact survives only when EVERY row
+// states the same value; one row's fact is never filled in from another's, so two
+// incomplete rows can never make a complete price.
+function mergeIncomplete(rows) {
+  const keys = [...new Set(rows.flatMap(r => Object.keys(r)))];
+  const merged = {};
+  for (const key of keys) {
+    const value = rows[0][key];
+    if (value != null && rows.every(r => r[key] === value)) merged[key] = value;
+  }
+  return merged;
+}
+
 const periods = { monthly: [1, 'mo'], quarterly: [3, 'qtr'], annual: [12, 'yr'] };
 const currencyMark = currency => currency === 'USD' ? '$' : currency === 'EUR' ? '€' : currency + ' ';
 
@@ -145,17 +158,21 @@ export function capacityBilling(config, am, row) {
     const x = get(a), y = get(b);
     return x == null || y == null || x === y;
   });
-  // One member's sources are one plan when every fact they share is equal. A complete row
-  // then stands for the rest (a registry row carrying only the billing period must not
-  // hide a complete plan entered for the account), and agreeing incomplete rows merge into
-  // one that shows its period with a question mark. A differing fact stays a conflict.
+  // One member's sources describe one plan when every fact they share is equal. Each
+  // source must itself be one plan: several subscriptions in one source are several plans.
+  // A complete row stands for compatible incomplete ones (a registry row carrying only
+  // the billing period must not hide a complete plan entered for the account). Incomplete
+  // rows merge only on facts they state identically, so a price is never assembled from
+  // two rows, and the merged row stays incomplete.
   const lookup = x => {
     const groups = subscriptionTermsFor(config, x, { allSources: true })
       .map(rows => rows.filter(t => !t.endsOn || t.endsOn >= today)).filter(rows => rows.length);
+    const several = groups.some(rows => rows.length > 1);
     const rows = groups.flat();
     const conflicts = rows.some((r, i) => rows.slice(i + 1).some(o => !agree(r, o)));
-    const active = conflicts ? rows : rows.filter(complete).length ? rows.filter(complete).slice(0, 1)
-      : rows.length ? [rows.reduce((merged, r) => Object.fromEntries(Object.keys(r).map(k => [k, merged[k] ?? r[k]])))] : [];
+    const active = several || conflicts ? rows
+      : rows.filter(complete).length ? rows.filter(complete).slice(0, 1)
+        : rows.length ? [mergeIncomplete(rows)] : [];
     return { x, terms: subscriptionTermsFor(config, x), active, sources: groups };
   };
   const members = row.group.map(i => am.accounts[i]).filter(x => am.reportIdentityKnown(x));

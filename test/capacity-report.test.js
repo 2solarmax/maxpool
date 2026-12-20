@@ -479,8 +479,8 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /Plan or period with \? = missing price, currency or billing period/);
   assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
   assert.match(legend, /† = some history withheld/);
-  assert.match(legend, /Unproven = saved before the account's workspace was known, or owner unknown/);
-  assert.match(legend, /Unproven weeks never count\. Account \? = identity unknown/);
+  assert.match(legend, /Unproven = owner not proven yet, or saved before the workspace was known/);
+  assert.match(legend, /Unproven weeks count only once the owner is proven/);
   assert.match(legend, /Est = monthly estimate used only when no plan file is configured/);
   assert.match(legend, /Cost column: -- = no usable price\. No data = no weekly basis/);
   assert.match(legend, /N×5h counts windows/);
@@ -1117,6 +1117,25 @@ test('a slot name reused for another login does not supersede the first account\
   learned.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('A', 'org-a') });
   assert.equal(learned.accounts.filter(a => learned.supersededMirror(a)).length, 1, 'precondition: the stale copy is superseded');
   assert.deepEqual(read(learned), [['A+A+A', 8e9, false]]);
+  // The first login has NO workspace either when the other login takes the slot: its mirror
+  // is workspace-less and disabled, exactly like a superseded one, and must still count.
+  const bare = new AccountManager([user('work', 'A', null)], .9);
+  for (const k of [1, 2]) {
+    bare.accrueCapacity(0, { input: 4e9 }, now - (4 - k) * week);
+    bare.capacity.closeCycle('work', 'wk', now - (3 - k) * week, { resetAt: now - (3 - k) * week, finalUtilization: 1 });
+  }
+  bare.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('A', null) });
+  bare.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('B', null) });
+  assert.equal(bare.accounts.filter(a => bare.supersededMirror(a)).length, 0, 'another workspace-less login supersedes nothing');
+  assert.deepEqual(read(bare).sort(), [['A+A', 8e9, false], ['B', 4e9, false]], 'each account keeps its own linked half');
+  // Reverse: the proven copy arrives first, then an older worker answers without the workspace
+  // and exports no week of its own. The proven weeks still count.
+  const reverse = new AccountManager([user('work', 'A', 'org-a')], .9);
+  reverse.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('A', 'org-a') });
+  reverse.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: { accounts: [{ ...user('s', 'A', null), enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  assert.equal(reverse.accounts.filter(a => reverse.supersededMirror(a)).length, 0, 'the proven copy is never the superseded one');
+  const kept = capacityReport(reverse, reverse.capacityRows(reverse.accounts.map(a => a.index))[0], 'wk');
+  assert.deepEqual([kept.stats?.last, kept.withheld], [4e9, false], 'its exported weeks still count');
 });
 
 test('a row reads its live window from a member that can prove it, in either order', () => {
@@ -1176,6 +1195,21 @@ test('a partial registry row does not hide a complete plan entered for the accou
   link(remote);
   assert.match(codex(page(remote, files(linked([{ cycle: 'monthly' }])))), /monthly \?/);
   assert.match(codex(page(remote, files(linked([{ cycle: 'monthly', price: 100, currency: 'USD' }])))), /\$100\/mo/);
+  // A price is never assembled from two incomplete rows.
+  const priceOnly = [{ cycle: 'monthly', price: 150 }];
+  const currencyOnly = [{ cycle: 'monthly', currency: 'EUR' }];
+  const unpriced = codex(page(local({ cadence: 'monthly' }), files(bare(priceOnly))));
+  assert.match(unpriced, /monthly \?/, 'a price without a currency beside a cadence-only plan');
+  assert.match(unpriced, /--\s*$/, 'nothing is priced');
+  assert.match(codex(page(local(), files(bare(priceOnly), bare(currencyOnly)))), /monthly \?/,
+    'a price-only row beside a currency-only row, in two sources, never makes €150/mo');
+  assert.match(codex(page(local(), files(bare(currencyOnly), bare(priceOnly)))), /monthly \?/, 'in either order');
+  // Several subscriptions in one source are several plans, whatever they hold.
+  assert.match(codex(page(local(), files(bare([...priceOnly, ...currencyOnly])))), /Multiple plans/, 'two rows in one source');
+  assert.match(codex(page(local(), files(bare([{ cycle: 'monthly', price: 100, currency: 'USD' }, { cycle: 'monthly', price: 100, currency: 'USD' }])))),
+    /Multiple plans/, 'two seats at the same price');
+  assert.match(codex(page(local(), files(bare([{ cycle: 'monthly', price: 100, currency: 'USD' }, { cycle: 'monthly' }])))),
+    /Multiple plans/, 'a complete and a cadence-only subscription in one source');
 });
 
 test('a row with withheld weeks says why, beside a measured week or an unmeasurable one', () => {
@@ -1191,15 +1225,15 @@ test('a row with withheld weeks says why, beside a measured week or an unmeasura
   };
   const row = am => page(am).find(l => l.includes('work ')).replace(/\s+/g, ' ').trim();
   const legend = page(make(5e8, 1)).join('\n');
-  assert.match(legend, /Unproven = saved before the account's workspace was known, or owner unknown/);
-  assert.match(legend, /Unproven weeks never count\. Account \? = identity unknown/);
+  assert.match(legend, /Unproven = owner not proven yet, or saved before the workspace was known/);
+  assert.match(legend, /Unproven weeks count only once the owner is proven/);
   // A measured week beside the withheld one: the value shows, the dagger marks the withholding.
-  assert.match(row(make(5e8, 1)), /-- -- 500M 500M 500M 1† --$/, 'the measured week shows with the withheld marker');
+  assert.match(row(make(5e8, 1)), /-- -- 500M 500M† 500M 1† --$/, 'the measured week shows with the withheld marker');
   // A kept week too weak to measure must not hide the withholding behind "no sample".
   const weak = make(1e8, 0.1);
   const report = capacityReport(weak, weak.capacityRows([0])[0], 'wk');
   assert.deepEqual([report.withheld, report.unproven, report.history.length, report.stats], [true, true, 1, null], 'precondition');
-  assert.match(row(weak), /-- -- unproven -- -- -- --$/, 'the reason is named');
+  assert.match(row(weak), /-- -- unproven --† -- -- --$/, 'the reason is named, and the dagger marks the withheld weeks');
 });
 
 test('an open window late in its 5h window covers only that window', () => {
