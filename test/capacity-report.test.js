@@ -431,7 +431,11 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.ok(short37.includes('@100%/5h') && !short37.includes('5h only'), short37);
   assert.ok(page(am, {}, 40).find(l => l.includes('short')).includes('5h only'), 'the note returns when it fits');
   const legend = page(am, {}, 80, 'ses').join('\n');
-  assert.match(legend, /Account \? = identity unknown\. Plan \? = no terms/);
+  assert.match(legend, /Account \? = identity unknown/);
+  assert.match(legend, /Plan \? = a term lacks its price or currency\. Plan -- = no terms on record/);
+  assert.match(legend, /Current -- with @% = another pool or an older worker shares this window/);
+  assert.match(legend, /Est shows only while no plan file is configured/);
+  assert.match(legend, /N×5h counts windows/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
   assert.match(legend, /5h only: weekly = 5h × 33\.6 in weekly columns and cost/, 'the 5h view explains the projected cost too');
   assert.match(legend, /\$\/1M = monthly plan price/, 'the legend names the header the table shows');

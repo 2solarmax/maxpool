@@ -4956,16 +4956,19 @@ export class TUI {
       'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
       'N counts measured windows, not polls. * combines laptop and cloud usage',
       'Old count = before 2026-11-06. No sample = too little to measure',
-      'Unproven = owner unknown. Account ? = identity unknown. Plan ? = no terms',
+      'Unproven = owner unknown. Account ? = identity unknown',
+      'Plan ? = a term lacks its price or currency. Plan -- = no terms on record',
       '1st wk MM-DD = first week ends then. No week yet / first 5h = none finished',
       'Tokens = processed tokens (provider-native), including cache reads and writes',
       'Different tokenizers and workloads make provider comparisons approximate',
       `${costLabel} = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)`,
       'Live = first estimate. Renews = next renewal price. Est = default price',
-      'Plan = renewal or recorded price. No data = no weekly basis',
+      'Est shows only while no plan file is configured. No data = no weekly basis',
+      'Current -- with @% = another pool or an older worker shares this window',
     ];
     if (reports.some(r => r.only5h)) {
-      legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. Proj = Med-3 × 33.6');
+      legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. N×5h counts windows');
+      legend.push('Proj = Med-3 × 33.6');
       legend.push('Peaks vary: the projection assumes every 5-hour window is used in full');
     }
     for (const text of legend) out.push(' ' + dim(text));
