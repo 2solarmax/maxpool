@@ -23,6 +23,7 @@ export const PER_PERSON_FAMILIES = Object.freeze(['anthropic', 'codex', 'zai']);
 export const UNATTRIBUTED_CALLERS = new Set(['legacy-key', 'local-codex']);
 export const PER_PERSON_DEFAULTS = Object.freeze({
   enabled: true,
+  policy: null,
   retentionDays: 7,
   resizeHours: 24,
   room: Object.freeze({ inFlight: 6, reserveInFlight: 4 }),
@@ -407,7 +408,7 @@ export class PerPersonRouter {
   /** { cfg, person } when per-person routing applies to this request, else null. */
   context(requestInfo = {}) {
     const cfg = this.config();
-    if (!cfg.enabled) return null;
+    if (!cfg.enabled || cfg.policy === 'balance') return null;
     const person = this.personOf(requestInfo.caller);
     return person ? { cfg, person } : null;
   }
@@ -650,7 +651,7 @@ export class PerPersonRouter {
     let kind;
     let reserved = false;
     const policy = this.policy();
-    if (policy != null && policy !== 'fixed') {
+    if (isDynamicPolicy(policy)) {
       // No claims and no daily shares: the account is this person's while they use it.
       kind = this.activeOthers(account, person) > 0 ? 'shared'
         : (this.activeCount(account, person) > 0 || as?.person === person ? 'own' : 'handoff');
@@ -865,9 +866,10 @@ export class PerPersonRouter {
       // Under `fixed` everyone on the roster has a share, with or without served use: a new
       // teammate, or someone who never got an account in this family, must not be locked out.
       // With no policy the shares come from served use alone, as before.
+      let roster = null;
       if (this.policy(cfg) === 'fixed') {
-        let roster = [];
-        try { roster = [...this.getClientNames()]; } catch { roster = []; }
+        try { roster = new Set([...this.getClientNames()]); } catch { /* An unreadable roster is not an empty one. */ }
+        if (!roster) continue;
         for (const p of roster) if (this.personOf(p) && !uses.has(p)) uses.set(p, 0);
       }
       const holders = new Map();
@@ -878,16 +880,16 @@ export class PerPersonRouter {
         list.push({ name: a.name, ...as, lastUse: as.lastUse ?? Infinity });
         holders.set(as.person, list);
       }
-      const persons = new Set([...uses.keys(), ...holders.keys()]);
+      const persons = roster ? new Set(uses.keys()) : new Set([...uses.keys(), ...holders.keys()]);
       const total = [...uses.values()].reduce((s, v) => s + v, 0);
       const targets = {};
       for (const p of persons) targets[p] = Math.max(1, total > 0 && n > 0 ? Math.round(n * (uses.get(p) || 0) / total) : 1);
       const release = (p, x) => {
         this.assignments.delete(x.name);
-        this.log(`[Maxpool] assignment released: account=${cleanLabel(x.name)} person=${cleanLabel(p)} (re-size, target ${targets[p]})`);
+        this.log(`[Maxpool] assignment released: account=${cleanLabel(x.name)} person=${cleanLabel(p)} (re-size, target ${targets[p] ?? 0})`);
       };
       for (const [p, list] of holders) {
-        const gone = withPolicy && !persons.has(p);
+        const gone = roster && !roster.has(p);
         const learned = list.filter(x => !x.manual).sort((a, b) => a.lastUse - b.lastUse);
         let surplus = gone ? list.length : list.length - (targets[p] ?? 1);
         while (surplus > 0 && learned.length) {
@@ -905,14 +907,10 @@ export class PerPersonRouter {
         let donor = null;
         for (const q of persons) {
           if (q === p) continue;
-          const held = this._held(q, family).filter(x => !x.manual && !x.provisional && !(withPolicy && busy.has(x.name)));
-          const all = this._held(q, family).length;
-          // Above its target, or (the last donor) holding two of which one is idle: a
-          // teammate with no account at all takes one from whoever can spare it.
-          const surplus = this.policy(cfg) === 'fixed'
-            ? Math.max(all - (targets[q] ?? 1), all >= 2 ? 1 : 0)
-            : all - (targets[q] ?? 1);
-          if (all < 2 || !held.length || (withPolicy && surplus <= 0)) continue;
+          const accounts = this._held(q, family);
+          const held = accounts.filter(x => !x.manual && !x.provisional && !(withPolicy && busy.has(x.name)));
+          if (accounts.length < 2 || !held.length) continue;
+          const surplus = accounts.length - (targets[q] ?? 1);
           if (!donor || surplus > donor.surplus) donor = { q, held, surplus };
         }
         if (!donor) continue;

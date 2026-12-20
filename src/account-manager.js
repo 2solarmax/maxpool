@@ -1057,27 +1057,20 @@ export class AccountManager {
    *  pressure count of free routes) does not leak into the second. Nothing waits between
    *  them. Returns the account, or null. */
   _selectSharing(requestInfo, excludedIndexes, placement) {
-    const refusal = [requestInfo.pinRefusal, requestInfo.pinRefusedBusy];
     const view = Object.create(requestInfo);
     view._ppNoOverlap = true;
     view.pinRefusal = null;
     view.pinRefusedBusy = false;
-    // Fields the selection writes on its request: they belong to the pass that set them.
-    for (const k of ['_linkPickForced', 'returnedHome', 'warmHoldCeiling', '_moveCause', '_ppChoice']) view[k] = undefined;
     const now = requestInfo.now;
-    let account = null;
-    try {
-      account = this._selectNext(view, excludedIndexes, now, placement);
-    } finally {
-      if (view._linkPickForced !== undefined) requestInfo._linkPickForced = view._linkPickForced;
-    }
+    const account = this._selectNext(view, excludedIndexes, now, placement);
     if (account) {
-      if (view._ppChoice) requestInfo._ppChoice = view._ppChoice;
-      if (view.returnedHome !== undefined) requestInfo.returnedHome = view.returnedHome;
-      if (view._moveCause !== undefined) requestInfo._moveCause = view._moveCause;
+      // Keep every selection side effect (including limit trial booking), not the
+      // pass marker or refusal evidence from candidates that lost.
+      const { _ppNoOverlap, ...selected } = view;
+      Object.assign(requestInfo, selected, { pinRefusal: null, pinRefusedBusy: false });
       return account;
     }
-    if (requestInfo.sharingNoOverlapFirst && Object.prototype.hasOwnProperty.call(view, 'pinRefusal') && view.pinRefusal) {
+    if (requestInfo.sharingNoOverlapFirst && view.pinRefusal) {
       // A linked pool has another route with no overlap: refuse here (cause `overlap`)
       // instead of running beside someone else's work.
       requestInfo.pinRefusal = view.pinRefusal;
@@ -1086,7 +1079,6 @@ export class AccountManager {
     }
     // The no-overlap pass's refusal evidence (a pinned row refused as in use by someone
     // else) is not the second pass's answer.
-    [requestInfo.pinRefusal, requestInfo.pinRefusedBusy] = refusal;
     return this._selectNext(requestInfo, excludedIndexes, now, placement);
   }
 
@@ -1281,15 +1273,6 @@ export class AccountManager {
 
   hasAvailableRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
     this.refreshExpiredQuotas();
-    const sharing = this.perPerson.policy();
-    if (sharing === 'exclusive' && !requestInfo._ppNoOverlap && this.perPerson.personOf(requestInfo.caller) != null) {
-      // One person at a time: an account someone else is working on is not this request's
-      // route, so it is not something to wait for. (A hand lock and a fixed owner already
-      // count through _matchesRequest.)
-      const view = Object.create(requestInfo);
-      view._ppNoOverlap = true;
-      return this.hasAvailableRoute(view, excludedIndexes, now);
-    }
     const profile = requestInfo.profile || 'claude';
     // Route-EXISTENCE check only (order-independent `.some`): unlike the acquire
     // path's re-home loop, pass ORDER doesn't matter here — the bound 2-entry set
@@ -1378,8 +1361,6 @@ export class AccountManager {
     this._noteIdentityHealth(requestInfo);
     this._noteConversationAccount(requestInfo, account);
     this._perPersonAcquired(requestInfo, account);
-    // Who is working on this account, until the lease is released (the sharing policy).
-    const ppActive = account.remote ? null : this.perPerson.enterActive(account, requestInfo.caller);
     account.inFlight++;
     account.activeWeight += weight;
     account.lastUsedAt = Date.now();
@@ -1389,7 +1370,7 @@ export class AccountManager {
     const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
-    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, ppActive, poolSendAt };
+    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt };
   }
 
   /** Fail-safe: snap a session's binding back to the pre-migration issuing account
@@ -1588,8 +1569,8 @@ export class AccountManager {
     requestInfo._perPerson = null;
     const prev = requestInfo._ppPending;
     if (prev && !prev.done) { prev.done = true; this.perPerson.discard(prev.prov); }
-    requestInfo._ppPending = null;
-    if (requestInfo.caller == null) return;
+    // The lease retains this attempt even if a retry reuses requestInfo. Booking ends
+    // at the first byte; occupancy lasts until release, even for an unnamed caller.
     let prov = null;
     const ctx = this.perPerson.context(requestInfo);
     const family = perPersonFamily(account);
@@ -1606,7 +1587,8 @@ export class AccountManager {
         category, snapshot: ch?.snapshot ?? null, countTokens: Boolean(requestInfo.isCountTokens),
       });
     }
-    requestInfo._ppPending = { caller: requestInfo.caller, account, prov, done: false };
+    const active = account.remote ? null : this.perPerson.enterActive(account, requestInfo.caller);
+    requestInfo._ppPending = { caller: requestInfo.caller, account, prov, active, done: requestInfo.caller == null };
   }
 
   /** The answer's FIRST deliverable byte (never a heartbeat, never response headers alone)
@@ -1633,6 +1615,7 @@ export class AccountManager {
    *  (and only its own share of it). */
   _perPersonReleased(lease) {
     const pending = lease?.ppPending;
+    this.perPerson.leaveActive(pending?.active);
     if (!pending || pending.done) return;
     pending.done = true;
     this.perPerson.discard(pending.prov);
@@ -1891,7 +1874,6 @@ export class AccountManager {
    */
   releaseAccount(lease, outcome = {}) {
     if (!lease?.account) return;
-    this.perPerson.leaveActive(lease.ppActive);
     this._perPersonReleased(lease);
     this.settleSessionProviderAttempt(lease);
     if (lease.comparison) {
@@ -4381,8 +4363,7 @@ export class AccountManager {
         // Someone else is working on it right now: busy, a passing state (the linked pool
         // waits or moves on and does not bench the row). A hand lock or a fixed owner:
         // ineligible, a standing fact.
-        const passing = (requestInfo._ppNoOverlap || this.perPerson.policy() === 'exclusive')
-          && !this.perPerson.lockOf(account) && this.perPerson.policy() !== 'fixed';
+        const passing = !this.perPerson.excludes(account, requestInfo, { static: true });
         requestInfo.pinRefusal ??= passing ? (requestInfo.sharingNoOverlapFirst ? 'overlap' : 'busy') : 'ineligible';
         if (passing) requestInfo.pinRefusedBusy = true;
       }

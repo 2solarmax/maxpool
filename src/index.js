@@ -2605,7 +2605,7 @@ async function perPersonCommand() {
   const arg = String(args[1] || 'status').toLowerCase();
   const policy = SHARING_POLICIES.includes(arg) ? arg : null;
   if (!['on', 'off', 'status'].includes(arg) && !policy) {
-    console.error(`Usage: maxpool per-person [on|off|${SHARING_POLICIES.join('|')}]`);
+    console.error(`Usage: maxpool per-person [on|off] or maxpool per-person <${SHARING_POLICIES.join('|')}>`);
     process.exitCode = 1;
     return;
   }
@@ -2618,7 +2618,7 @@ async function perPersonCommand() {
   const saved = perPersonSwitchOf(config.routing?.perPerson);
   console.log(`Saved:         Per-person routing ${saved ? 'on' : 'off'}`);
   const savedPolicy = sharingPolicyOf(config.routing?.perPerson);
-  console.log(`Sharing:       ${savedPolicy ? `${SHARING_LABELS[savedPolicy]} — ${SHARING_HINTS[savedPolicy]}` : 'no policy set (earlier per-person rules)'}`);
+  if (savedPolicy) console.log(`Sharing:       ${SHARING_LABELS[savedPolicy]} — ${SHARING_HINTS[savedPolicy]}`);
   // The running pool reads the config at its next sync; wait one interval and a margin.
   const waitMs = arg === 'status' ? 0 : (config.sync?.accountsIntervalMs ?? 15_000) + 5_000;
   const deadline = Date.now() + waitMs;

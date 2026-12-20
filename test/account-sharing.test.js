@@ -153,8 +153,8 @@ test('fixed assignments: an idle account of another person stays theirs; nobody 
 });
 
 test('fixed: a teammate with no account gets one at the daily re-size', () => {
-  const { m } = pool([claude('a1'), claude('a2')], { ...P('fixed'), people: ['p', 'q', 'new'] });
-  hold(m, 'a1', 'p'); hold(m, 'a2', 'q');
+  const { m } = pool([claude('a1'), claude('a2'), claude('a3')], { ...P('fixed'), people: ['p', 'q', 'new'] });
+  hold(m, 'a1', 'p', { lastUse: Date.now() - 1000 }); hold(m, 'a2', 'q'); hold(m, 'a3', 'p');
   assert.equal(turn(m, ri('new', 'n0')).name, null, 'no account of their own yet');
   // The re-size: everyone on the roster has a share, with or without served use.
   m.perPerson.lastSweepAt = 0; m.perPerson.lastResizeAt = 0;
@@ -168,9 +168,10 @@ test('fixed: an account someone is working on is not moved by the re-size', () =
   hold(m, 'a1', 'p'); hold(m, 'a2', 'p'); hold(m, 'a3', 'q');
   const onA1 = turn(m, ri('p', 'w1'), { keep: true, excluded: new Set([byName(m, 'a2').index, byName(m, 'a3').index]) });
   assert.equal(onA1.name, 'a1');
-  const before = new Map(m.perPerson.assignments);
   m.perPerson.resize(Date.now() + 1000, m.perPerson.config());
-  assert.deepEqual(m.perPerson.assignments, before, 'nothing moved while a request runs');
+  assert.equal(m.perPerson.ownerOf('a1'), 'p', 'the busy account stays assigned');
+  assert.equal(m.perPerson.ownerOf('a2'), null, 'the idle account can still be released');
+  assert.equal(turn(m, ri('new', 'w2')).name, 'a2');
   release(m, onA1);
 });
 
@@ -198,32 +199,34 @@ test('fixed: an account a departed person left busy is released once that work e
   assert.equal(m.perPerson.ownerOf('a1'), null, 'released at the next re-size');
 });
 
-test('a lock reassigned while work runs on the account: the request in flight finishes, the next turn waits', () => {
-  const { m, cfg } = pool([claude('a1'), claude('a2')], { settings: { a1: LOCK('q') } });
-  const flying = turn(m, ri('q', 'w1'), { keep: true, excluded: new Set([byName(m, 'a2').index]) });
-  assert.equal(flying.name, 'a1');
-  // The terminal reassigns a1 from Q to P while Q's request is still running on it.
-  cfg.settings.a1 = LOCK('p');
-  assert.equal(turn(m, ri('p', 'p1')).name, null, 'P waits: the account is not clear');
-  assert.equal(turn(m, ri('q', 'w2'), { keep: true, excluded: new Set([byName(m, 'a2').index]) }).name, null, 'Q cannot start more work there');
-  assert.equal(m.perPerson.activeOthers(byName(m, 'a1'), 'p'), 1, 'Q\'s request is still in flight on the reassigned account');
-  release(m, flying);
-  assert.equal(turn(m, ri('p', 'p2'), { excluded: new Set([byName(m, 'a2').index]) }).name, 'a1', 'P uses it once Q\'s request ended');
+test('reassignment changes access immediately without interrupting existing work', () => {
+  for (const policy of [undefined, 'exclusive', 'last-resort']) {
+    const { m, cfg } = pool([claude('a1')], { ...P(policy), settings: { a1: LOCK('q') } });
+    const flying = turn(m, ri('q', 'w1'), { keep: true });
+    assert.equal(flying.name, 'a1');
+    cfg.settings.a1 = LOCK('p');
+    assert.equal(turn(m, ri('q', 'w2')).name, null, 'the previous owner cannot start more work');
+    assert.equal(turn(m, ri('p', 'p1')).name, policy === 'exclusive' ? null : 'a1', 'only exclusive forbids overlap');
+    assert.equal(m.perPerson.activeCount(byName(m, 'a1'), 'q'), 1, 'the old request is still running');
+    release(m, flying);
+    assert.equal(turn(m, ri('p', 'p2')).name, 'a1');
+  }
 });
 
 test('one person at a time: a request with no idle account waits in the server hold and is served when one frees', async () => {
   // The real proxy: its wait loop asks hasAvailableRoute on every tick. Under this policy
   // that call must stop after one step (it recursed without end before this test).
   const oauth = n => ({ name: n, type: 'oauth', accountUuid: `U-${n}`, accessToken: `tok-${n}`, refreshToken: 'r', expiresAt: Date.now() + 36e5 });
-  const gates = new Map();   // account token → its held answers
+  const stop = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+  let held;
   const seen = [];
   const upstream = http.createServer((req, res) => {
     const tok = String(req.headers.authorization || req.headers['x-api-key'] || '').replace('Bearer ', '');
     seen.push(tok);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\n');
-    const list = gates.get(tok) || [];
-    list.push(res); gates.set(tok, list);
+    if (seen.length === 1) held = res;
+    else res.end(stop);
   });
   const upPort = await listen(upstream);
   const am = new AccountManager([oauth('a1')], 0.9, { routingMode: 'balance' });
@@ -241,20 +244,21 @@ test('one person at a time: a request with no idle account waits in the server h
   try {
     await captureLog(async () => {
       const first = post('mp-q', 'sess-q');                       // takes a1; its answer is held open
-      await until(() => (gates.get('tok-a1') || []).length === 1, 'the first request reached the account');
+      await until(() => held, 'the first request reached the account');
       const waiter = post('mp-p', 'sess-p').then(r => ({ ...r, tag: 'served' }), e => ({ status: 0, text: String(e), tag: 'error' }));
-      await new Promise(r => setTimeout(r, 400));                  // long enough for several wait ticks
+      await until(() => am.queueState.waiting.some(t => t.requestInfo.caller === 'p'), 'P entered the server queue');
       assert.equal(am.perPerson.activeCount(byName(am, 'a1'), 'q'), 1, 'Q still holds the only account');
       assert.equal(am.hasAvailableRoute({ caller: 'p', sessionKey: 's-p', profile: 'all' }), false, 'the wait loop\'s route check answers (no stack overflow) and finds no route');
       assert.equal(seen.length, 1, 'P\'s request has not reached any account: it is waiting, not refused');
-      for (const res of gates.get('tok-a1') || []) res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      held.end(stop);
       assert.equal((await first).status, 200);
       const got = await waiter;
       assert.equal(got.status, 200, `the waiting request is served once the account frees: ${got.text}`);
-      assert.ok(seen.includes('tok-a1'), 'it went to the account that freed');
+      assert.deepEqual(seen, ['tok-a1', 'tok-a1'], 'the second request also reached the upstream');
+      assert.equal(am.queueState.waiting.length, 0);
     });
   } finally {
-    for (const list of gates.values()) for (const res of list) res.end();
+    if (held && !held.writableEnded) held.end(stop);
     await close(proxy); await close(upstream);
   }
 });
@@ -262,25 +266,27 @@ test('one person at a time: a request with no idle account waits in the server h
 test('the earlier rules, with no policy set: an unused account lapses even while a request runs on it', () => {
   // Under a policy an account in use is never lapsed; with none the earlier rule stands.
   const { m } = pool([claude('a1'), claude('a2')], { perPerson: { enabled: true } });
-  hold(m, 'a1', 'q', { lastUse: Date.now() - 30 * 24 * 3600_000 });
+  hold(m, 'a1', 'q');
   const onA1 = turn(m, ri('q', 'old'), { keep: true, excluded: new Set([byName(m, 'a2').index]) });
   assert.equal(onA1.name, 'a1');
-  m.perPerson.maintain(Date.now() + 1000, m.perPerson.config());
+  m.perPerson.maintain(Date.now() + 8 * 86400_000, m.perPerson.config());
   assert.equal(m.perPerson.ownerOf('a1'), null, 'lapsed under the earlier rule, request in flight or not');
   release(m, onA1);
 });
 
 test('the earlier rules, with no policy set: a holder above its target gives back an account, even one in use', () => {
   const { m } = pool([claude('a1'), claude('a2'), claude('a3')], { perPerson: { enabled: true }, people: ['p', 'q'] });
-  hold(m, 'a1', 'p', { lastUse: 3 }); hold(m, 'a2', 'p', { lastUse: 2 }); hold(m, 'a3', 'p', { lastUse: 1 });
+  const now = Date.now();
+  for (const i of [1, 2, 3]) hold(m, `a${i}`, 'p', { lastUse: now - i * 1000 });
   // No served use: every target is 1, so p (holding 3) gives back its two least recently used.
   // The least recent, a3, has a request running: under a policy it would be left alone.
-  const onA3 = turn(m, ri('p', 'busy'), { keep: true, excluded: new Set([byName(m, 'a1').index, byName(m, 'a2').index]) });
-  assert.equal(onA3.name, 'a3');
+  // Acquire without delivering the first byte: lastUse must not have been refreshed.
+  const lease = m.acquireAccount(ri('p', 'busy'), new Set([byName(m, 'a1').index, byName(m, 'a2').index]));
+  assert.equal(lease.account.name, 'a3');
   m.perPerson.resize(Date.now() + 1000, m.perPerson.config());
   assert.deepEqual([m.perPerson.ownerOf('a1'), m.perPerson.ownerOf('a2'), m.perPerson.ownerOf('a3')], ['p', null, null],
     'the earlier re-size moves an account in use too');
-  release(m, onA3);
+  m.releaseAccount(lease);
 });
 
 test('the earlier rules, with no policy set: only served use earns a share, so a newcomer gets none', () => {
@@ -288,9 +294,8 @@ test('the earlier rules, with no policy set: only served use earns a share, so a
   hold(m, 'a1', 'p'); hold(m, 'a2', 'q'); hold(m, 'a3', 'q', { lastUse: 1 });
   m.perPerson.use.set('p', { anthropic: { [new Date().toISOString().slice(0, 10)]: 10 } });
   m.perPerson.resize(Date.now() + 1000, m.perPerson.config());
-  // p: all the use, 1 of 3 accounts; q: none, 2 accounts. Under `fixed` q's least recent would
-  // go to p and `new` would be seated; with no policy nobody with use lacks an account, so nothing moves.
-  assert.deepEqual([m.perPerson.ownerOf('a1'), m.perPerson.ownerOf('a2'), m.perPerson.ownerOf('a3')], ['p', 'q', 'q']);
+  assert.deepEqual(m.perPerson.targets.anthropic, { p: 3, q: 1 }, 'no target for an unserved newcomer');
+  assert.deepEqual([m.perPerson.ownerOf('a1'), m.perPerson.ownerOf('a2'), m.perPerson.ownerOf('a3')], ['p', 'q', null]);
 });
 
 test('the earlier rules, with no policy set, still borrow (an upgrade changes nothing by itself)', () => {
@@ -313,7 +318,8 @@ test('balance: no per-person preference, no claim, no assignment', () => {
   assert.equal(m.perPerson.ownerOf('a1'), null, 'no learned assignment either');
   // The same pool under a policy that does learn: the guard removed, this would book one.
   const learning = pool([claude('a1')], P('exclusive')).m;
-  assert.equal(turn(learning, ri('q', 'c1')).info?.kind, 'own', 'a policy that books placements does so here');
+  assert.equal(turn(learning, ri('q', 'c1')).info?.kind, 'handoff');
+  assert.equal(learning.perPerson.ownerOf('a1'), 'q');
 });
 
 test('an assigned account serves only its person in every policy, switch on or off, and is never handed off', () => {
@@ -441,7 +447,7 @@ test('x on the routing screen cycles the sharing policy, saves only that, and ro
   }
   assert.deepEqual(saved[0], { perPerson: { policy: 'fixed' } }, 'one field, nothing else');
   assert.equal(config.routing.perPerson.policy, 'fixed');
-  const line = frameAt(tui, 80).find(l => l.includes('Account sharing')) || '';
+  const line = frameAt(tui, 80).find(l => l.includes('x Account sharing')) || '';
   assert.match(line, /x Account sharing\s+Fixed assignments/);
   assert.ok(__tuiTest.cellWidth(line) <= 80, 'the line fits 80 columns');
 });
