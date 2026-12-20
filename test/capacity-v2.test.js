@@ -164,7 +164,7 @@ test('V10: plan config → monthly price; Anthropic with no plan defaults to mon
   assert.equal(am.monthlyPriceFor(am.accounts[0]), 250, 'configured plan overrides the default');
   const codex = new AccountManager([{ name: 'c', type: 'oauth', provider: 'codex', accessToken: 't' }], 0.9);
   assert.equal(codex.monthlyPriceFor(codex.accounts[0]), null, 'Codex has no implicit Claude subscription price');
-  assert.deepEqual(capacityBilling({}, codex, codex.capacityRows([0])), { plan: '--' }, 'Codex has no implicit plan');
+  assert.deepEqual(capacityBilling({}, codex, codex.capacityRows([0])[0]), { plan: '--' }, 'Codex has no implicit plan');
   const g = new AccountManager([{ name: 'g', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'] }], 0.9);
   assert.equal(g.monthlyPriceFor(g.accounts[0]), null, 'no default for GLM');
   g.accounts[0].plan = sanitizePlan({ tier: 'GLM Coding Max', cadence: 'quarterly', priceUsd: 403.2, billingMonths: 3 });

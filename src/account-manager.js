@@ -6822,13 +6822,13 @@ export class AccountManager {
    *  accrual is far behind now) means maxpool was down for part of that cycle, so the
    *  cycle is no longer a truthful capacity observation — flag it partial (B2/SC6).
    *  It still displays; it is excluded from averages. */
-  restoreCapacityState(payload, now = Date.now(), downtimeMs = null) {
+  restoreCapacityState(payload, now = Date.now(), downtimeMs = null, { pendingNames = null } = {}) {
     // Preserve the test seam across the ledger swap (fromSerialized returns a fresh
     // instance; without this the zero-floor harness override dies on any restore).
     const floorOverride = this.capacity?._readFloorOverride ?? null;
     this.capacity = CapacityLedger.fromSerialized(payload);
     this.capacity._readFloorOverride = floorOverride;
-    this._bindCapacityIdentity();
+    this._bindCapacityIdentity({ pendingNames });
     // Partial is keyed on MAXPOOL'S OWN downtime, NEVER on the account's last request:
     // an account parked >10min mid-cycle is normal fleet rotation, and keying on its
     // last request discarded valid observations on every reload (red-team F3). The
@@ -6968,21 +6968,35 @@ export class AccountManager {
   capacityOwnedBy(account, cycle, name = account.name) {
     const keys = new Set(this._capacityIdentityKeys(account));
     if (!keys.size) return false;
-    if (cycle.owner === undefined) return this._capacityAccountIdentities(account).includes(this.capacity.identityOf(name));
+    if (cycle.owner === undefined) {
+      // A name left unbound at boot is bound once its holder's identity is known.
+      if (this.capacity.identityOf(name) == null) {
+        const holder = this.accounts.find(x => !x.remote && x.name === name);
+        const id = holder && this._capacityAccountIdentities(holder)[0];
+        if (id) this.capacity.bindIdentity(name, id);
+      }
+      return this._capacityAccountIdentities(account).includes(this.capacity.identityOf(name));
+    }
     return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
   }
 
   /** History saved before owner stamps belongs to the account configured under each
    *  name when it is first bound. A name reused before that boot cannot be detected. */
-  _bindCapacityIdentity() {
+  _bindCapacityIdentity({ pendingNames = null } = {}) {
+    const holder = name => this.accounts.find(x => !x.remote && x.name === name);
     const identityFor = name => {
-      const a = this.accounts.find(x => !x.remote && x.name === name);
+      const a = holder(name);
       return a ? this._capacityAccountIdentities(a)[0] ?? null : null;
     };
     this.capacity.identityFor = identityFor;
-    // A record whose name no identified account holds now stays unattributed for good,
-    // so a later account with that name cannot inherit its windows.
-    for (const name of this.capacity.accounts()) this.capacity.bindIdentity(name, identityFor(name) || 'unattributed');
+    // A record whose name nobody holds now stays unattributed for good, so a later
+    // account with that name cannot inherit its windows. A name held by an account
+    // whose identity is not known yet (a key that did not resolve at boot, a login
+    // without its account id), or configured but not loaded, waits for that identity.
+    for (const name of this.capacity.accounts()) {
+      const held = holder(name) || pendingNames?.has(name);
+      this.capacity.bindIdentity(name, identityFor(name) || (held ? null : 'unattributed'));
+    }
   }
 
   /** The account itself, not a cache key form. The first entry is bound. An entry

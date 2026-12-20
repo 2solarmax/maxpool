@@ -306,6 +306,9 @@ export function mergeCycles(localCycles, remoteCycles) {
       spansRefill: Boolean(l.spansRefill || r.spansRefill),
       resetAt: l.resetAt ?? r.resetAt,
       merged: true, sources: 2, axis: l.axis ?? r.axis,
+      // The later refill ends the usable readings; it is report-only, like the samples.
+      ...(l.refillReading || r.refillReading ? { refillReading: [l.refillReading, r.refillReading].filter(Boolean)
+        .sort((x, y) => x.t - y.t).at(-1) } : {}),
       ...(utils.length ? { finalUtilization: Math.max(...utils) } : {}),
       ...(starts.length ? { windowStartedAt: Math.min(...starts) } : {}),
       ...((l.partialReason || r.partialReason) ? { partialReason: l.partialReason || r.partialReason } : {}),

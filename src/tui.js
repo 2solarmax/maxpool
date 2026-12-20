@@ -1201,8 +1201,9 @@ function capacityTable(rows, W, cost) {
     return '  ' + pad(row ? row[c] : c, widths.get(c));
   }).join('');
   return [dimUnderline(fitLine(line(null), W)), ...rows.map(row => {
-    const note = W - width() >= 27 ? '  5h only · no weekly limit' : '  5h only';
-    return line(row) + (row.note ? dim(note) : '');
+    // Below about 44 columns even the short note no longer fits: leave it off.
+    const note = W - width() >= 27 ? '  5h only · no weekly limit' : width() + 9 <= W ? '  5h only' : '';
+    return line(row) + (row.note && note ? dim(note) : '');
   })];
 }
 

@@ -840,7 +840,11 @@ async function serverWorkerCommand() {
   // name, so every source of accounts (config OAuth, runtime and config providers)
   // must be loaded first. Nothing above reads or writes the ledger.
   if (savedState?.capacity) {
-    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs);
+    // Configured or saved providers that did not load this boot keep their history
+    // waiting instead of losing it to "unattributed".
+    const pendingNames = new Set([...(config.providers || []), ...(savedState.runtimeProviders || [])]
+      .map(p => p?.name).filter(Boolean));
+    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs, { pendingNames });
   }
   accountManager.restoreEfficiencyHours(savedState?.efficiencyHours);
   accountManager.restoreAccountCacheHours(savedState?.efficiencyHours);
@@ -1775,11 +1779,13 @@ async function serverWorkerCommand() {
     // The old worker could serve a first turn or evict an old conversation after
     // our headless boot. Adopt its final ownership maps before serving any socket.
     const finalState = await loadState();
+    const pendingNames = new Set([...(config.providers || []), ...(finalState?.runtimeProviders || [])]
+      .map(p => p?.name).filter(Boolean));
     accountManager.restoreProbeRetryDeadlines(finalState?.quota);
     accountManager.routingService.restoreState(finalState?.routingService);
     accountManager.routingCapacity.restore(finalState?.routingCapacity);
     if (finalState?.capacity) {
-      accountManager.restoreCapacityState(finalState.capacity);
+      accountManager.restoreCapacityState(finalState.capacity, Date.now(), null, { pendingNames });
       accountManager.restoreAccountCacheHours(finalState.efficiencyHours);
     }
     accountManager.restoreSessionProviders(finalState?.sessionProviders);

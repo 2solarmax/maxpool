@@ -5,16 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
 import { AccountManager } from '../src/account-manager.js';
-import { CapacityLedger } from '../src/capacity-ledger.js';
+import { CapacityLedger, afterRefill } from '../src/capacity-ledger.js';
 import { TUI } from '../src/tui.js';
 
 const week = 7 * 86400e3, now = Date.now();
 const cycle = { axis: 'all', startedAt: now - week, endedAt: now, complete: true, tokens: 4e9, finalUtilization: 1 };
-function mirror(weekly, open, accounts = []) {
+function mirror(weekly, open, accounts = [], sesOpen = null) {
   const am = new AccountManager(accounts, 0.9);
   am.syncRemoteMirrors({ name: 'link', lastOkAt: now, status: { accounts: [{
     type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'other', enabled: true,
-    quota: { unified7d: 0.5 }, cycles: { wk: weekly.map(c => ({ owned: true, ...c })) }, open: { wk: open && { disabledDuring: false, peakReset: false, owned: true, ...open } },
+    quota: { unified7d: 0.5 }, cycles: { wk: weekly.map(c => ({ owned: true, ...c })) }, open: { wk: open && { disabledDuring: false, peakReset: false, owned: true, ...open },
+      ...(sesOpen ? { ses: { disabledDuring: false, peakReset: false, owned: true, ...sesOpen } } : {}) },
   }] } });
   return am;
 }
@@ -345,7 +346,12 @@ test('a linked window ends at its quota reset even when it started late', () => 
   live.accounts[0].quota.unified7dReset = now - 60e3;
   const row = codex(page(live));
   assert.doesNotMatch(row, /1\.0B|@50%|live/, row);
-  assert.doesNotMatch(codex(page(live, {}, 180, 'ses')), /1\.0B/);
+  // The 5h view: a session window that started late also ends at its own reset.
+  const session = mirror([], null, [], open);
+  session.accounts[0].quota.unified5h = 0.5;
+  assert.match(codex(page(session, {}, 180, 'ses')), /1\.0B\s+@50%/, 'precondition: the session window counts before its reset');
+  session.accounts[0].quota.unified5hReset = now - 60e3;
+  assert.doesNotMatch(codex(page(session, {}, 180, 'ses')), /1\.0B/);
 });
 
 test('a small refill survives sample thinning in the report and the link export', () => {
@@ -365,7 +371,7 @@ test('a small refill survives sample thinning in the report and the link export'
   am.capacity.closeCycle('thin', 'wk', now, { finalUtilization: 0.63 });
   const closed = am.capacity.closedCycles('thin', 'wk').at(-1);
   assert.equal(closed.spansRefill, undefined, 'precondition: below the 10-point placement refill');
-  assert.ok(!closed.samples.some(s => s.util === 0.26), 'precondition: thinning dropped the refill reading');
+  assert.equal(afterRefill(closed.samples).refill, false, 'precondition: thinning dropped the refill reading');
   assert.match(page(am).find(l => l.includes('thin ')), /10\.0B\s+10\.0B\s+10\.0B\s+1/);
   const [exported] = am.capacity.exportCycles('thin', 'wk', 1, () => true);
   assert.equal(exported.refillReading.util, 0.26);
@@ -386,6 +392,14 @@ test('the page keeps its price at 80 columns and explains every marker in full',
     assert.match(header, /\$\/1M/, `${view}: the price column stays at 80 columns`);
     for (const line of lines) assert.ok(line.length <= 80, `${view}: ${line.length} cells: ${line}`);
   }
+  // Between 62 and 70 columns the summary columns go first and the price stays.
+  const h70 = page(anon, {}, 70).find(l => l.includes('Account') && l.includes('Current'));
+  assert.match(h70, /\$\/1M/, 'the price outlives the summary columns');
+  assert.doesNotMatch(h70, /Med-3/, 'Med-3 is dropped before the price');
+  // At 40 columns a projected row with its 5h percentage still fits.
+  am.accounts[0].quota.providerSes = 1;
+  for (const line of page(am, {}, 40)) assert.ok(line.length <= 40 || !line.startsWith('  '), `${line.length} cells: ${line}`);
+  assert.ok(page(am, {}, 40).find(l => l.includes('short')).length <= 40);
   const legend = page(am, {}, 80, 'ses').join('\n');
   assert.match(legend, /Account \? = identity unknown\. Plan \? = no terms/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
@@ -393,4 +407,29 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /\$\/1M = monthly plan price/, 'the legend names the header the table shows');
   // Two 100M sessions: the weekly projection is the median × 33.6.
   assert.match(page(am, {}, 120).find(l => l.includes('short ')), /3\.4B proj/);
+});
+
+test('history waits for an identity that was not known at boot', () => {
+  const saved = new CapacityLedger();
+  saved.accrue('glm', { input: 4e9 }, now - week, ['wk']);
+  saved.closeCycle('glm', 'wk', now, { finalUtilization: 1 });
+  const payload = saved.serialize();
+  // The provider's key did not resolve at boot, so it has no identity yet.
+  const am = new AccountManager([], 0.9);
+  am.loadConfigProviders([{ name: 'glm', provider: 'zai', token: null, profiles: ['all'] }]);
+  am.restoreCapacityState(payload);
+  assert.equal(am.capacity.identityOf('glm'), null, 'a held name waits instead of becoming unattributed');
+  am.accounts[0].credential = 'fixture-key';
+  am.accounts[0].authToken = 'fixture-key';
+  assert.match(page(am).find(l => l.includes('glm')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the history follows once the key resolves');
+  // A configured provider that did not load at all also waits.
+  const pending = new AccountManager([], 0.9);
+  pending.restoreCapacityState(payload, now, null, { pendingNames: new Set(['glm']) });
+  assert.equal(pending.capacity.identityOf('glm'), null);
+  pending.loadConfigProviders([{ name: 'glm', provider: 'zai', token: 'fixture-key', profiles: ['all'] }]);
+  assert.match(page(pending).find(l => l.includes('glm')), /4\.0B\s+4\.0B\s+4\.0B\s+1/);
+  // A name nobody holds or expects stays unattributed for good.
+  const orphan = new AccountManager([], 0.9);
+  orphan.restoreCapacityState(payload);
+  assert.equal(orphan.capacity.identityOf('glm'), 'unattributed');
 });

@@ -22,6 +22,9 @@ Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.
 A worker restores its capacity ledger after every account source has loaded,
 so weeks saved before identity stamps stay with the provider that measured them.
+A name held by an account whose identity is not known yet, or by a configured
+provider that did not load, keeps its history waiting; it is bound when that
+identity arrives.
 A linked window ends at its quota reset even when it started late. The first
 reading after a small refill is kept on the cycle, because sample thinning can
 drop it and pair two tanks. At 80 columns the price column outlives the summary
