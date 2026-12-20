@@ -39,6 +39,11 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings } from './routing-settings.js';
+import {
+  sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
+  latencyHold, trialDueAt, exportLimit, importLimit, limitGated,
+  ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES, LIMIT_DEFAULTS,
+} from './adaptive-limit.js';
 
 // Bounded re-poll hold for an account blocked ONLY by a transient, self-clearing
 // condition whose exact recovery time is unknown: (a) a weekly-critical account
@@ -48,7 +53,7 @@ import { describeRoutingSettings } from './routing-settings.js';
 // waitForAvailableRoute's poll loop re-check real availability — never collapse to
 // an Infinity session-kill / error-fast.
 const BOUNDED_REPOLL_HOLD_MS = 60_000;
-// A provider row held down only by its learned concurrency limit frees a slot the moment a
+// An account held down only by its learned concurrency limit frees a slot the moment a
 // sibling request finishes, so a waiter re-checks at the queue's own poll interval.
 const PROVIDER_CAP_REPOLL_HOLD_MS = 1_000;
 
@@ -567,6 +572,9 @@ const COLD_HOLD_MIN_BYTES = 150_000;
  *  family — z.ai's cache is shared across that provider's accounts, so a zai→zai hop
  *  re-writes ~nothing while a Claude↔provider hop re-writes the whole prompt. */
 const accountFamily = (a) => (isClaudeAccount(a) ? 'claude' : String(a?.provider || 'provider'));
+// Only actual Messages and native Responses requests can use an extra slot. Search,
+// compaction, metadata and token counts are not evidence of model capacity.
+const isInference = info => info?.modelRequest === true && info._service && !info.isCountTokens;
 const cacheProvider = account => isClaudeAccount(account) ? 'claude' : account.provider === 'zai' ? 'glm' : account.provider;
 const cacheOwnerKey = account => JSON.stringify([cacheProvider(account),
   nativeCodexOwnerIdentity(account) || accountIdentity(account) || (account.type === 'apikey' && credentialFp(account.credential)) || account.name]);
@@ -580,11 +588,15 @@ const IDENTITY_RECOVER_RATE = 0.7;
 const PROVIDER_429_MIN_BENCH_SEC = 60;
 const PROVIDER_429_MAX_BENCH_SEC = 15 * 60;
 const PROVIDER_429_STREAK_FORGET_MS = 60 * 60 * 1000;
-// A provider 429 beside N running requests teaches the row a concurrency limit of N
-// (never below 1), so a reopened row is not hit by every waiter at once. It is forgotten
-// an hour after the last refusal, which lets the row prove a deeper limit again.
+// routing.limits.mode 'off' only (the code before the adaptive limit, adaptive-limit.js):
+// a z.ai 429 beside N running requests teaches the row a concurrency limit of N (never
+// below 1), forgotten an hour after the last refusal.
 const PROVIDER_CAP_FORGET_MS = 60 * 60 * 1000;
-
+// How long a parsed routing.limits block is reused before the live config is read again.
+const LIMITS_CONFIG_TTL_MS = 1_000;
+// How long ambiguous 429s with the same fingerprint match across accounts (and how long a
+// deferred Claude refusal waits before it may be learned).
+const AMBIGUOUS_RATE_LIMIT_WINDOW_MS = 30_000;
 function clampRetryAfterSeconds(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 60;
@@ -871,6 +883,18 @@ export class AccountManager {
     // PER-PERSON ROUTING (owner 2026-12-10): account → person assignments learned from use.
     // Its config, the per-account hand settings and the client names are wired by the
     // server (setPerPersonSource); until then no caller is a person, so nothing changes.
+    // ADAPTIVE PER-ACCOUNT LIMIT (2026-12-20, adaptive-limit.js): routing.limits, read
+    // live from the server's config once wired (setLimitsSource), else from the scheduler
+    // options (`limits`). Saved limits wait here, by account name, until the row exists.
+    this._limitsSource = null;
+    this._limitsCache = null;
+    this._savedLimits = new Map();
+    this._leaseSeq = 0;
+    // The one trial in flight per limit family (claude / zai / kimi / codex): family → lease.
+    this._limitTrials = new Map();
+    this._scheduleObservation = dependencies.scheduleObservation ?? setTimeout;
+    this._pendingRefusals = new Map(); // one in-memory observation and timer per Claude account
+    this._claudePressureAt = -Infinity;
     this.perPerson = new PerPersonRouter({
       getAccounts: () => this.accounts,
       seedUse: () => new Map([...this.callerWindowStats()].map(([n, w]) => [n, w?.d7?.req || 0])),
@@ -1032,6 +1056,7 @@ export class AccountManager {
    * single-use refresh token — that's the lease holder's job).
    */
   setWriterLease(held) {
+    if (this.writerLease !== Boolean(held)) this._cancelPendingRefusals();
     this.writerLease = Boolean(held);
   }
 
@@ -1321,7 +1346,26 @@ export class AccountManager {
     const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
-    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt };
+    // seq orders leases against a limit decrease (once per burst); depthAtStart is the
+    // depth this request made, which says whether it used the account's whole limit.
+    const lease = { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt,
+      seq: ++this._leaseSeq, depthAtStart: account.inFlight };
+    if (isClaudeAccount(account) && !account.remote) {
+      account.lastAdaptiveLeaseSeq = lease.seq;
+      this._cancelPendingRefusal(account);
+    }
+    // Selection and booking are synchronous: the trial pass names its pick, and the trial
+    // and its family's slot are booked here in the same step. Start the clock on real traffic.
+    const limit = this.accountLimit(account);
+    const trialPick = requestInfo._limitTrialPick === account.name;
+    requestInfo._limitTrialPick = null;
+    if (limit != null && isInference(requestInfo)) {
+      if (trialPick && account.inFlight > limit) {
+        requestInfo._limitTrialUsed = true;
+        this._limitTrialStart(account, lease);
+      } else if (limit < this._limitBounds(account).ceiling) this._limitState(account);
+    }
+    return lease;
   }
 
   /** Fail-safe: snap a session's binding back to the pre-migration issuing account
@@ -1379,10 +1423,12 @@ export class AccountManager {
   }
 
   /** ROOM: fewer requests in flight than the measured hold limit (6; 4 on a reserve or
-   *  unlocked-critical account), from routing.perPerson.room. */
+   *  unlocked-critical account), from routing.perPerson.room. With adaptive limits those are
+   *  the values at the start limit and move with it: the limit, and on a reserve
+   *  ceil(limit x 2/3) — rounded up, so a limit of 2 keeps room for 2 (design 2026-12-20). */
   _perPersonRoom(account, critUnlock, cfg) {
-    const limit = this._reserveTightening(account, critUnlock) < 1 ? cfg.room.reserveInFlight : cfg.room.inFlight;
-    return (account.inFlight || 0) < limit;
+    const base = this._reserveTightening(account, critUnlock) < 1 ? cfg.room.reserveInFlight : cfg.room.inFlight;
+    return (account.inFlight || 0) < this._scaledByLimitCeil(account, base);
   }
 
   /** The separate step after the selection loop: re-order its accepted candidates by
@@ -1827,6 +1873,8 @@ export class AccountManager {
       }
     }
     const account = lease.account;
+    if (outcome.error === 'request_shape_refused') this._cancelPendingRefusal(account);
+    this._limitTrialEnd(account, lease);
 
     const depthBefore = account.activeWeight;
     account.inFlight = Math.max(0, account.inFlight - 1);
@@ -1898,6 +1946,13 @@ export class AccountManager {
       account.requestFaultEscalated = false;
       account.softCooldownUntil = null;
       account.providerRateLimitStreak = 0;
+      if (!account.remote && isClaudeAccount(account) && this._isRealInference(lease, outcome)) {
+        const now = Date.now();
+        for (const [other, pending] of this._pendingRefusals) {
+          if (other !== account && now >= pending.at && now < pending.deadline) pending.siblingServed = true;
+        }
+      }
+      this._limitNoteSuccess(account, lease, outcome);
       account.lastStatus = outcome.status || account.lastStatus;
       account.lastResponseMs = Date.now() - lease.startedAt;
       if (account.provisionalUpstreamFingerprint) {
@@ -2424,9 +2479,8 @@ export class AccountManager {
 
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount) return false;
     // `ignoreProviderCap` lets a pinned request ask whether the row is otherwise usable, so a
-    // cap-full row answers 'busy' (a slot frees in seconds) rather than 'unavailable'.
-    const providerCap = options.peek ? this._effectiveProviderCap(account, now) : account.providerCap;
-    if (!options.ignoreProviderCap && providerCap && account.inFlight >= providerCap) return false;
+    // limit-full row answers 'busy' (a slot frees in seconds) rather than 'unavailable'.
+    if (!options.ignoreProviderCap && this._capFull(account, now)) return false;
     if (this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) return false;
     if (account.status === 'exhausted' || account.status === 'error') return false;
     // `now` is threaded deliberately: under a DYNAMIC cap the bench threshold moves with
@@ -2474,6 +2528,7 @@ export class AccountManager {
     this.upstreamThrottle.count++;
     this.upstreamThrottle.lastAt = Date.now();
     console.log(`[Maxpool] Anthropic upstream temporarily limiting requests for ${retryAfter}s; pausing Claude routes`);
+    this._noteSharedPressure(this.upstreamThrottle.lastAt);
   }
 
   clearUpstreamThrottle(reason = 'recovered') {
@@ -2522,13 +2577,14 @@ export class AccountManager {
     this.upstreamThrottle.reason = reason;
     this.upstreamThrottle.probeInFlight = false;
     this.upstreamThrottle.lastAt = Date.now();
+    this._noteSharedPressure(this.upstreamThrottle.lastAt);
     console.log(`[Maxpool] Anthropic recovery probe failed (${this.upstreamThrottle.failedProbes}/${MAX_FAILED_PROBES}); retrying in ${retryAfter}s (${reason})`);
   }
 
   noteAmbiguousRateLimit(accountIndex, fingerprint, _retryAfterSeconds) {
     if (!fingerprint) return false;
     const now = Date.now();
-    const windowMs = 30_000;
+    const windowMs = AMBIGUOUS_RATE_LIMIT_WINDOW_MS;
     for (const [key, incident] of this.ambiguousRateLimits) {
       if (now - incident.lastAt > windowMs) this.ambiguousRateLimits.delete(key);
     }
@@ -2537,10 +2593,15 @@ export class AccountManager {
       accounts: new Set(),
       firstAt: now,
       lastAt: now,
+      replies: 0,
     };
     incident.accounts.add(accountIndex);
     incident.lastAt = now;
+    incident.replies++;
     this.ambiguousRateLimits.set(fingerprint, incident);
+    for (const [account, pending] of this._pendingRefusals) {
+      if (pending.incident !== incident) this._cancelPendingRefusal(account);
+    }
     if (incident.accounts.size < 2) return false;
 
     for (const index of incident.accounts) {
@@ -2556,6 +2617,9 @@ export class AccountManager {
       account.lastErrorAt = null;
       account.provisionalRateLimitFingerprint = null;
     }
+    // The same fingerprint on two accounts is the provider refusing, not either account:
+    // nothing a deferred observation on either may learn from.
+    this._noteSharedPressure(now);
     this.ambiguousRateLimits.delete(fingerprint);
     return true;
   }
@@ -3574,12 +3638,11 @@ export class AccountManager {
     // self-clearing block (a sibling completing frees a slot in seconds). HOLD a
     // bounded re-poll rather than error-fasting (Infinity): the symmetric case to a
     // concurrency-capped weekly-critical account, which already holds finite above.
-    const providerCap = this._effectiveProviderCap(account, now);
-    const capFull = providerCap != null && account.inFlight >= providerCap;
+    const capFull = this._capFull(account, now);
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount
         || capFull
         || this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) {
-      // Held only by the provider's learned limit (not the safety or global ceilings)?
+      // Held only by the account's learned limit (not the safety or global ceilings)?
       const providerCapOnly = capFull
         && account.inFlight < this.scheduler.safetyMaxActivePerAccount
         && this.getGlobalInFlight() < this.scheduler.safetyMaxGlobalActive;
@@ -3695,6 +3758,7 @@ export class AccountManager {
     let bestPriority = Infinity;
     const profile = requestInfo.profile || 'claude';
     const scoringCtx = this._scoringContext();
+    requestInfo._limitTrialPick = null;   // set only by the trial pass below, read once by acquireAccount
     // Per-person link protocol: which accounts a negotiated pin may use on THIS selection
     // (null = a plain pin, today's behaviour; always null with the switch off).
     if (requestInfo.pinEligible) requestInfo.pinSetActive = this._linkPinSet(requestInfo, excludedIndexes, now);
@@ -3988,6 +4052,38 @@ export class AccountManager {
       }
     }
 
+    // ADAPTIVE LIMIT, TRIAL (owner 2026-12-20): nothing had room, so there is real demand
+    // and nowhere to put it. One account that sits exactly at its limit, is otherwise
+    // available, and is due a trial takes ONE request beyond it (the lowest score wins, as
+    // in the loop). Never a pinned request (a linked pool moves instead), never while
+    // another trial runs, never before its due time. The lease is booked in acquireAccount.
+    if (this._limitsAdaptive() && isInference(requestInfo) && !requestInfo._limitTrialUsed && !requestInfo.pinAccount && !requestInfo.pinnedAccountName) {
+      let trialBest = null;
+      let trialScore = Infinity;
+      let trialPriority = Infinity;
+      for (const account of this.accounts) {
+        if (excludedIndexes.has(account.index) || !this._matchesRequest(account, profile, requestInfo)) continue;
+        const limit = this.accountLimit(account, now);
+        if (limit == null || (account.inFlight || 0) !== limit || !this._limitTrialOpen(account, now)) continue;
+        // A trial is optional: never on a weekly-critical account.
+        if (!this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: false, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo), now })) continue;
+        const critUnlock = this._criticalUnlock(account, requestInfo, excludedIndexes, null, now);
+        const priority = this._effectivePriority(account, requestInfo, now);
+        const score = this._scoreAccount(account, requestInfo, scoringCtx, critUnlock);
+        if (priority < trialPriority || (priority === trialPriority && score < trialScore)) {
+          trialPriority = priority;
+          trialScore = score;
+          trialBest = account;
+        }
+      }
+      if (trialBest) {
+        this.nextIndex = (trialBest.index + 1) % this.accounts.length;
+        this.currentIndex = trialBest.index;
+        requestInfo._limitTrialPick = trialBest.name;
+        return trialBest;
+      }
+    }
+
     // All accounts unavailable — find the one that resets soonest
     let soonestAccount = null;
     let soonestTime = Infinity;
@@ -3995,9 +4091,11 @@ export class AccountManager {
     for (const account of this.accounts) {
       if (!this._matchesRequest(account, profile, requestInfo)) continue;
       if (!account.enabled) continue;
-      // A row at its learned provider limit has no free slot, whatever its reset says.
+      // A row at its learned limit has no free slot, whatever its reset says.
       this._forgetStaleProviderCap(account);
-      if (account.providerCap && account.inFlight >= account.providerCap) continue;
+      if (this._capFull(account) || excludedIndexes.has(account.index)
+        || account.inFlight >= this.scheduler.safetyMaxActivePerAccount
+        || this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) continue;
       const resetTime = account.rateLimitedUntil
         || account.quota.unified5hReset
         || account.quota.unified7dReset
@@ -4162,6 +4260,10 @@ export class AccountManager {
       if (!account.remote) this.routingCapacity.markUnavailable(this._localCacheKeys(account)[0]);
     }
     account.enabled = Boolean(enabled);
+    if (!enabled) {
+      this._cancelPendingRefusal(account);
+      account.lastAdaptiveLeaseSeq = null;
+    }
     if (!enabled && account.name === this.preferredAccountName) {
       this.setRoutingMode('automatic');
     }
@@ -4174,13 +4276,387 @@ export class AccountManager {
   }
 
   /** The in-flight depth at which a PINNED request is refused busy (the cloud's only
-   *  hard per-account cap for pinned traffic). One helper for the gate and the export. */
-  _pinBusyLimit(_account) {
-    return 2 * this.scheduler.perAccountConcurrencyTarget;
+   *  hard per-account cap for pinned traffic), before a learned 'off'-mode z.ai cap. With
+   *  adaptive limits it is the account's limit (2x the soft target at the start value). */
+  _pinBusyLimit(account, now = Date.now()) {
+    return this.accountLimit(account, now) ?? 2 * this.scheduler.perAccountConcurrencyTarget;
   }
 
   pinDepthLimit(account, now = Date.now()) {
-    return Math.min(this._pinBusyLimit(account), this._effectiveProviderCap(account, now) ?? Infinity);
+    const pin = this._pinBusyLimit(account, now);
+    return this._limitsAdaptive() ? pin : Math.min(pin, this._effectiveProviderCap(account, now) ?? Infinity);
+  }
+
+  // ── ADAPTIVE PER-ACCOUNT LIMIT (2026-12-20, adaptive-limit.js) ───────────────────
+  /** Wire the live config: `getConfig()` → routing.limits, read again at most once a second. */
+  setLimitsSource(getConfig) {
+    this._limitsSource = typeof getConfig === 'function' ? getConfig : null;
+    this._limitsCache = null;
+  }
+
+  _limitsConfig(now = Date.now()) {
+    const c = this._limitsCache;
+    if (c && now - c.at < LIMITS_CONFIG_TTL_MS && now >= c.at) return c.cfg;
+    const live = this._limitsSource?.();
+    const cfg = sanitizeLimitsConfig(live ?? this.scheduler.limits);
+    this._limitsCache = { at: now, cfg };
+    if (cfg.mode !== 'adaptive') this._cancelPendingRefusals();
+    return cfg;
+  }
+
+  /** routing.limits.mode: 'adaptive' (default) or 'off' (the code before 2026-12-20). */
+  _limitsAdaptive() {
+    return this._limitsConfig().mode === 'adaptive';
+  }
+
+  /** Both Anthropic OAuth and API keys use providers.claude. */
+  _limitFamily(account) {
+    return accountFamily(account);
+  }
+
+  _limitBounds(account) {
+    return limitBounds(this._limitsConfig(), this._limitFamily(account), account.name,
+      this.scheduler.safetyMaxActivePerAccount, this._legacyPinDepth());
+  }
+
+  _limitState(account) {
+    return account.adaptiveLimit ??= newLimitState(Date.now());
+  }
+
+  /** The account's adaptive limit now, or null when it has none (mode off, or a cloud row:
+   *  the cloud owns its rows' limits and exports them as pinBusyAt). Time alone moves
+   *  nothing learned: an untaught row is at its start value, a taught one at its learned
+   *  limit while that is a gate (a refusal in the last hour). Once the gate has lifted the
+   *  limit in force is never under the start value, so the pin depth, warm hold, per-person
+   *  room and soft target are back to what they were before the refusal. */
+  accountLimit(account, now = Date.now()) {
+    if (!account || account.remote || !this._limitsAdaptive()) return null;
+    const b = this._limitBounds(account);
+    const learned = currentLimit(account.adaptiveLimit, b);
+    return this._limitGated(account, now) ? learned : Math.max(learned, b.start);
+  }
+
+  /** A recent refusal or an outstanding failed trial makes the learned depth binding. */
+  _limitGated(account, now = Date.now()) {
+    return limitGated(account?.adaptiveLimit, now);
+  }
+
+  // Legacy targets change pin depth, not the independent warm-hold and room knobs.
+  // Scale those knobs and the soft target only relative to the configured pin depth.
+  _legacyPinDepth() {
+    const depth = 2 * this.scheduler.perAccountConcurrencyTarget;
+    return Number.isFinite(depth) && depth >= 1 ? Math.ceil(depth) : LIMIT_DEFAULTS.start;
+  }
+
+  _limitScale(account) {
+    const limit = this.accountLimit(account);
+    if (limit == null) return 1;
+    return limit / this._legacyPinDepth();
+  }
+
+  /** A number that is `base` at the legacy pin depth and moves in proportion to the limit
+   *  (pin depth, warm-hold ceiling, soft target), nearest integer. Never below 1. */
+  _scaledByLimit(account, base) {
+    const scale = this._limitScale(account);
+    return scale === 1 ? base : Math.max(1, Math.round(base * scale));
+  }
+
+  /** A number that is `base` at the legacy pin depth and moves with the limit, rounded UP:
+   *  the per-person room and the warm hold on a reserve account keep the design's
+   *  ceil(limit x 2/3), where nearest-integer rounding would give 1 at limit 2. */
+  _scaledByLimitCeil(account, base) {
+    const scale = this._limitScale(account);
+    return scale === 1 ? Math.max(1, Math.ceil(base)) : Math.max(1, Math.ceil(base * scale));
+  }
+
+  // Hold the learned depth during recovery or a refused trial’s backoff. Otherwise
+  // only an explicit ceiling constrains admission below the safety caps.
+  _capFull(account, now = Date.now()) {
+    if (this._limitsAdaptive()) {
+      const limit = this.accountLimit(account, now);
+      if (limit == null) return false;
+      if (this._limitGated(account, now)) return (account.inFlight || 0) >= limit;
+      const b = this._limitBounds(account);
+      return b.capped && (account.inFlight || 0) >= b.ceiling;
+    }
+    const cap = this._effectiveProviderCap(account, now);
+    return Boolean(cap && account.inFlight >= cap);
+  }
+
+  /** Is this refusal a "too many at once" signal for the account? One rule for every
+   *  family: the server says so explicitly (`limitSignal`), having read what the provider's
+   *  refusal means (a quota wall, a request-shape rejection and an explicit shared throttle
+   *  are not the account's depth). A direct caller is read from the z.ai code / Kimi type. */
+  _limitSignalOf(account, options = {}) {
+    if (typeof options.limitSignal === 'boolean') return options.limitSignal;
+    if (account.type !== 'provider' || (options.status || 429) !== 429 || options.zaiSessionDeadline != null) return false;
+    if (account.provider === 'zai') return ZAI_LIMIT_CODES.has(String(options.providerCode ?? ''));
+    if (account.provider === 'kimi') return KIMI_LIMIT_TYPES.has(String(options.providerErrorType ?? ''));
+    return false;
+  }
+
+  /** A refusal of `account` that may lower its limit (called before the refused lease is
+   *  released, so inFlight still counts it). Once per burst: the refused request was sent
+   *  before the last decrease (lease seq), or, with no lease, the row is still on the
+   *  bench a counted refusal put it on. A trial's own refusal counts a trial failure and
+   *  leaves the limit where it is. */
+  _limitNoteRefusal(account, options, now = Date.now()) {
+    if (account.remote || !this._limitsAdaptive()) return false;
+    if (!this._limitSignalOf(account, options)) return false;
+    const cfg = this._limitsConfig(now);
+    const b = this._limitBounds(account);
+    const prior = account.adaptiveLimit;
+    const gated = limitGated(prior, now);
+    const s = this._limitState(account);
+    const seq = options.lease?.seq;
+    // No lease: the bench a counted refusal set marks its burst (the bench runs on real time).
+    const benchNow = Date.now();
+    const sameBurst = seq != null
+      ? seq <= s.decreaseSeq
+      : Boolean(s.burstUntil && s.burstUntil > benchNow && account.status === 'throttled' && account.rateLimitedUntil > benchNow);
+    if (options.lease?.trial) s.lastTrialAt = options.lease.startedAt;
+    const r = applyRefusal(s, b, {
+      inFlight: account.inFlight, factor: cfg.decreaseFactor, now, sameBurst, seq: this._leaseSeq, trial: Boolean(options.lease?.trial), gated,
+    });
+    const code = options.providerCode != null && /^\d{1,8}$/.test(String(options.providerCode)) ? ` code ${options.providerCode}` : '';
+    if (r.trialFailed) {
+      console.log(`[Maxpool] Account "${account.name}" limit ${r.from} (trial beyond it refused; next trial in ${Math.round((trialDueAt(s, account.name) - now) / 60_000)} min)`);
+    } else if (r.decreased) {
+      console.log(`[Maxpool] Account "${account.name}" limit ${r.from} → ${r.to} (refused at ${account.inFlight} in flight${code})`);
+    }
+    return true;
+  }
+
+  _isRealInference(lease, outcome) {
+    if (!isInference(lease.requestInfo)) return false;
+    const trace = lease.requestInfo?._service;
+    return Boolean(trace.answer && !trace.rejected && trace.terminal === 'completed' && !trace.denied
+      && !outcome.refusal && !outcome.error && outcome.status >= 200 && outcome.status < 300);
+  }
+
+  _cancelPendingRefusal(account) {
+    const pending = this._pendingRefusals.get(account);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this._pendingRefusals.delete(account);
+  }
+
+  _cancelPendingRefusals() {
+    for (const account of this._pendingRefusals.keys()) this._cancelPendingRefusal(account);
+  }
+
+  _noteSharedPressure(now) {
+    this._claudePressureAt = now;
+    this._cancelPendingRefusals();
+  }
+
+  /** Observe before releasing the lease. The incident log still owns cooldown and
+   * promotion. This path retains only scalar lease observations, never a request. */
+  _observeClaudeRefusal(account, options, now = Date.now()) {
+    if (account.remote || !isClaudeAccount(account)) return;
+    const { fingerprint, deferLearning: observed, lease } = options;
+    const incident = this.ambiguousRateLimits.get(fingerprint);
+    if (!observed || incident?.replies !== 1 || lease?.account !== account || !isInference(lease.requestInfo)
+      || !account.enabled || !this.writerLease || !this._limitsAdaptive()
+      || now - this._claudePressureAt <= AMBIGUOUS_RATE_LIMIT_WINDOW_MS || this.upstreamThrottle.until) {
+      this._cancelPendingRefusal(account);
+      return;
+    }
+    // A competing ambiguous incident makes either explanation unsafe to learn from.
+    for (const other of this.ambiguousRateLimits.values()) {
+      if (other !== incident && now - other.lastAt <= AMBIGUOUS_RATE_LIMIT_WINDOW_MS) {
+        this._cancelPendingRefusals();
+        return;
+      }
+    }
+    const state = account.adaptiveLimit;
+    if (observed.depth < 2 || !Number.isInteger(observed.seq) || observed.seq !== account.lastAdaptiveLeaseSeq
+      || lease.seq > observed.seq || lease.seq <= (state?.decreaseSeq ?? 0)) return;
+    const observation = { incident, at: now, deadline: now + AMBIGUOUS_RATE_LIMIT_WINDOW_MS,
+      depth: observed.depth, seq: observed.seq, state, decreaseSeq: state?.decreaseSeq, siblingServed: false,
+      trialStartedAt: lease.trial ? lease.startedAt : null };
+    observation.timer = this._scheduleObservation(() => this._resolvePendingRefusal(account, observation), AMBIGUOUS_RATE_LIMIT_WINDOW_MS);
+    observation.timer.unref?.();
+    this._pendingRefusals.set(account, observation);
+  }
+
+  _resolvePendingRefusal(account, observation) {
+    if (this._pendingRefusals.get(account) !== observation) return;
+    this._pendingRefusals.delete(account);
+    const now = Date.now();
+    const { incident, at, deadline, depth, seq, state, decreaseSeq, siblingServed, trialStartedAt } = observation;
+    if (now < deadline || !siblingServed || !this._limitsAdaptive() || !account.enabled || account.remote
+      || !isClaudeAccount(account) || this.accounts[account.index] !== account || account.status === 'error'
+      || account.lastAdaptiveLeaseSeq !== seq || account.adaptiveLimit !== state || state?.decreaseSeq !== decreaseSeq
+      || incident.replies !== 1 || this._claudePressureAt >= at) return;
+    const s = this._limitState(account);
+    if (trialStartedAt != null) s.lastTrialAt = trialStartedAt;
+    const r = applyRefusal(s, this._limitBounds(account), { inFlight: depth, factor: this._limitsConfig(now).decreaseFactor,
+      now: at, sameBurst: false, seq, trial: trialStartedAt != null, gated: limitGated(s, at) });
+    console.log(`[Maxpool] Account "${account.name}" limit ${r.from} → ${r.to} (refused at ${depth} in flight; isolated 429)`);
+  }
+
+  /** A served request: one step of growth after `limit` requests that used the limit, once
+   *  15 clean minutes have passed (owner 2026-12-20: never on time alone). A trial that
+   *  completed promotes, unless the limit was cut again while it ran (then it is void).
+   *  Only a real model answer counts: the request's service trace says the inference
+   *  completed (message_stop / a final message / response.completed). An error frame on a
+   *  200 stream, a rerouted refusal, count_tokens, metadata (no trace) and a cancelled or
+   *  cut-off stream never grow a limit or promote a trial. */
+  _limitNoteSuccess(account, lease, outcome = {}) {
+    if (account.remote || !this._limitsAdaptive()) return;
+    if (!account.adaptiveLimit || !this._isRealInference(lease, outcome)) return;
+    if (lease.trial) account.adaptiveLimit.lastTrialAt = lease.startedAt;
+    const grew = applySuccess(account.adaptiveLimit, this._limitBounds(account), lease, Date.now(), this._limitsConfig().latencyHoldRatio);
+    if (grew != null) console.log(`[Maxpool] Account "${account.name}" limit ${grew - 1} → ${grew} (${lease.trial ? 'trial served' : 'used in full'})`);
+  }
+
+  // At most one trial in flight per family across the pool. A reservation whose account
+  // holds no lease (removed row, nothing in flight) cannot be live and is dropped.
+  _limitTrialSlotFree(account) {
+    const family = this._limitFamily(account);
+    const held = this._limitTrials.get(family);
+    if (!held) return true;
+    if (this.accounts[held.account.index] === held.account && (held.account.inFlight || 0) > 0) return false;
+    this._limitTrials.delete(family);
+    return true;
+  }
+
+  _limitTrialOpen(account, now = Date.now()) {
+    const s = account.adaptiveLimit;
+    if (!s || account.remote || this._pendingRefusals.has(account) || !limitGated(s, now) || !this._limitTrialSlotFree(account)) return false;
+    const b = this._limitBounds(account);
+    const limit = currentLimit(s, b);
+    return limit < b.ceiling && limit >= Math.max(b.start, provenLimitOf(s, b))
+      && now >= trialDueAt(s, account.name) && !latencyHold(s, this._limitsConfig().latencyHoldRatio, now);
+  }
+
+  /** Book a trial lease on `account` (the request goes beyond the limit), reserving its
+   *  family's one trial slot in the same synchronous step as the selection. */
+  _limitTrialStart(account, lease) {
+    const s = this._limitState(account);
+    const b = this._limitBounds(account);
+    this._limitTrials.set(this._limitFamily(account), { account, lease });
+    // Only a completed answer or a real concurrency refusal spends the opportunity.
+    // An interrupted trial (including a restart) has no durable outcome.
+    lease.trial = { base: currentLimit(s, b), seq: s.decreaseSeq };
+    console.log(`[Maxpool] Account "${account.name}" limit ${lease.trial.base}: one trial request beyond it (real demand, no account with room)`);
+  }
+
+  /** The trial lease ended (any outcome): free its family's slot. */
+  _limitTrialEnd(account, lease) {
+    if (!lease?.trial) return;
+    const family = this._limitFamily(account);
+    if (this._limitTrials.get(family)?.lease === lease) this._limitTrials.delete(family);
+  }
+
+  /** The status view of an account's limit (null with mode off and on cloud rows). */
+  limitStatus(account, now = Date.now()) {
+    const limit = this.accountLimit(account, now);
+    if (limit == null) return null;
+    const b = this._limitBounds(account);
+    const s = account.adaptiveLimit;
+    const learned = currentLimit(s, b);
+    const trialHeld = this._limitTrials.get(this._limitFamily(account));
+    return { value: limit, learned, gated: this._limitGated(account, now), start: b.start, floor: b.floor, ceiling: b.ceiling,
+      full: this._capFull(account, now, true),
+      provenLimit: provenLimitOf(s, b), lastRefusalAt: s?.lastRefusalAt ?? null, lastDecreaseAt: s?.lastDecreaseAt ?? null,
+      lastTrialAt: s?.lastTrialAt ?? null, trialFailures: s?.trialFailures ?? 0, trialInFlight: trialHeld?.account === account ? 1 : 0,
+      trialDueAt: !s || learned >= b.ceiling ? null : trialDueAt(s, account.name) };
+  }
+
+  exportLimitState() {
+    if (!this._limitsAdaptive()) return {};
+    const out = Object.fromEntries(this._savedLimits);
+    for (const a of this.accounts) {
+      if (a.remote || !a.adaptiveLimit) continue;
+      const state = a.adaptiveLimit;
+      const entry = exportLimit(state, this._limitBounds(a));
+      // Preserve the doubling streak with its own timestamp whether or not a bench is still
+      // running (a restart after the bench ended must not forget it), and the actual bench
+      // deadline while it runs. A parallel quota or unknown refusal can extend that
+      // deadline without being a new concurrency signal.
+      if (a.type === 'provider') {
+        if ((a.providerRateLimitStreak || 0) > 0 && Number.isSafeInteger(a.providerRateLimitAt)) {
+          entry.streak = a.providerRateLimitStreak;
+          entry.streakAt = a.providerRateLimitAt;
+        }
+        if (state.burstUntil != null && a.status === 'throttled' && a.rateLimitedUntil > Date.now()) {
+          entry.benchUntil = a.rateLimitedUntil;
+          entry.burstUntil = state.burstUntil;
+          if (a.zaiBench) entry.zaiBench = { sessionDeadline: a.zaiBench.sessionDeadline, otherUntil: a.zaiBench.otherUntil };
+        }
+      }
+      out[a.name] = entry;
+    }
+    return out;
+  }
+
+  _restoreLimit(row, entry, now) {
+    const state = importLimit(entry, now);
+    if (!state || row.remote || row.inFlight) return;
+    this._cancelPendingRefusal(row);
+    // Boot and takeover read separate snapshots. Order cuts and provider refusals
+    // independently: a quota refusal can extend a bench without cutting the limit.
+    const live = row.adaptiveLimit;
+    const newer = Boolean(live?.lastDecreaseAt != null && (state.lastDecreaseAt == null || live.lastDecreaseAt > state.lastDecreaseAt));
+    if (row.type !== 'provider') {
+      if (!newer) row.adaptiveLimit = state;
+      return;
+    }
+    const streakAt = Number.isSafeInteger(entry.streakAt) && entry.streakAt <= now + 60_000 ? entry.streakAt : state.lastRefusalAt;
+    const keepLocal = newer && (row.providerRateLimitAt ?? live.lastRefusalAt) > (streakAt ?? -1);
+    if (!keepLocal && streakAt != null) {
+      row.providerRateLimitAt = streakAt;
+      row.providerRateLimitStreak = Math.min(64, Math.max(0, Math.floor(Number(entry.streak) || 0)));
+    }
+    if (state.lastRefusalAt != null && Number.isSafeInteger(entry.benchUntil) && entry.benchUntil > now
+      && entry.benchUntil <= now + 86400_000 && row.status !== 'error') {
+      const localBench = newer && row.status === 'throttled' ? row.rateLimitedUntil : null;
+      row.status = 'throttled';
+      row.lastError = 'rate_limited';
+      row.rateLimitedUntil = Math.max(localBench || 0, entry.benchUntil);
+      if (!newer) state.burstUntil = Number.isSafeInteger(entry.burstUntil) ? Math.min(entry.burstUntil, entry.benchUntil) : entry.benchUntil;
+      if (!keepLocal && row.provider === 'zai' && entry.zaiBench) {
+        const { sessionDeadline, otherUntil } = entry.zaiBench;
+        row.zaiBench = { sessionDeadline: Number.isSafeInteger(sessionDeadline) ? sessionDeadline : null,
+          otherUntil: Number.isSafeInteger(otherUntil) ? otherUntil : null };
+      }
+    }
+    if (newer) {
+      // This worker's own cut is the more recent one: its limit stays, its burst runs to
+      // the bench actually in force (the later of the two, when both snapshots had one).
+      if (row.status === 'throttled' && row.rateLimitedUntil > now) live.burstUntil = row.rateLimitedUntil;
+      return;
+    }
+    row.adaptiveLimit = state;
+  }
+
+  // The outgoing worker's final snapshot supersedes the boot snapshot. Rows
+  // loaded later adopt their saved state in addAccount, before first admission.
+  restoreLimitState(saved, now = Date.now()) {
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
+    for (const [name, entry] of Object.entries(saved)) {
+      const row = this.accounts.find(a => !a.remote && a.name === name);
+      if (row) this._restoreLimit(row, entry, now);
+      else if (importLimit(entry, now)) this._savedLimits.set(name, entry);
+    }
+  }
+
+  /** Sticky busy wait (Mac side, adaptive mode): wait for this busy account only when the
+   *  expected wait for a free slot (average completion time over its parallel slots) is
+   *  shorter than what moving the conversation costs (the measured move penalty plus a
+   *  re-write of the whole prompt on the new account). Unknown numbers keep today's wait. */
+  waitBeatsMove(account, requestInfo = {}) {
+    if (!account || !this._limitsAdaptive()) return true;
+    const limit = account.remote ? account._remotePinLimit : this.pinDepthLimit(account);
+    const remoteAvg = account.remote ? account._remoteLoad?.last15m?.avgMs : null;
+    const avgMs = Number.isFinite(remoteAvg) ? remoteAvg : this._loadSummary(account, 15 * 60_000).avgMs;
+    if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(avgMs)) return true;
+    const cfg = this._limitsConfig();
+    const expectedWaitMs = avgMs / limit;
+    const moveCostMs = cfg.moveBaseMs + cfg.moveColdMsPerKB * ((requestInfo.bodyBytes || 0) / 1024);
+    return expectedWaitMs < moveCostMs;
   }
 
   /** A cloud row NEW placements should skip right now: it just refused busy
@@ -4189,8 +4665,6 @@ export class AccountManager {
   _pinBusyForNew(a, now = Date.now()) {
     if (this._recentlyRefusedBusy(a, now)) return true;
     const depth = this._remoteDepthEstimate(a, now);
-    // One short of the limit, but never below one: at a limit of 1 an idle row (depth 0)
-    // must stay open to new placements, else it gets no new work at all (2026-12-20).
     return Boolean(a.remote && Number.isFinite(a._remotePinLimit) && depth != null
       && depth >= Math.max(1, a._remotePinLimit - 1));
   }
@@ -5170,9 +5644,9 @@ export class AccountManager {
     // An UNLOCKED critical account is the lowest-headroom tier of all — it gets the
     // same tight target as reserve (red team finding A: inheriting the looser
     // per-account target removed the anti-dogpile cap exactly where quota is lowest).
-    const concTarget = (weeklyState === 'reserve' || (weeklyState === 'critical' && criticalUnlock))
+    const concTarget = this._softTarget(account, (weeklyState === 'reserve' || (weeklyState === 'critical' && criticalUnlock))
       ? this.scheduler.reserveConcurrencyTarget
-      : this.scheduler.perAccountConcurrencyTarget;
+      : this.scheduler.perAccountConcurrencyTarget);
     // FAST-REFILL (2026-08-29): carries the discount for the same reason as the
     // linear term — at live weights every account sits past D, so the marginal
     // in-flight price IS capPenalty; discounting one without the other changes
@@ -5628,11 +6102,21 @@ export class AccountManager {
   }
 
   /** Warm-hold in-flight ceiling for `account`: the reserve knob when reserve/unlocked-critical
-   *  tightening applies, else the normal knob. Invalid values (non-finite, < 1) fall back to 6 / 4. */
+   *  tightening applies, else the normal knob. Invalid values (non-finite, < 1) fall back to 6 / 4.
+   *  With adaptive limits the knob is the value at the start limit and moves with the limit
+   *  (6 / 4 at the defaults: the limit, and two thirds of it on a reserve holder). */
   _warmHoldMaxInFlight(account, criticalUnlock) {
     const tight = this._reserveTightening(account, criticalUnlock) < 1;
     const v = Number(tight ? this.scheduler.claudeWarmHoldReserveMaxInFlight : this.scheduler.claudeWarmHoldMaxInFlight);
-    return Number.isFinite(v) && v >= 1 ? Math.floor(v) : (tight ? 4 : 6);
+    const base = Number.isFinite(v) && v >= 1 ? Math.floor(v) : (tight ? 4 : 6);
+    // Reserve: ceil(limit x 2/3), like per-person room (a limit of 2 holds to 2, not 1).
+    return tight ? this._scaledByLimitCeil(account, base) : this._scaledByLimit(account, base);
+  }
+
+  /** The soft per-account in-flight target D (capPenalty bites past it): `base` at the
+   *  start limit, moving with the account's adaptive limit (3 at 6: half the limit). */
+  _softTarget(account, base) {
+    return this._scaledByLimit(account, base);
   }
 
   /** Multiplier (<= 1) on the anti-dogpile depth allowance: a reserve (or unlocked-critical)
@@ -5661,7 +6145,14 @@ export class AccountManager {
     if (!this._matchesRequest(last, requestInfo.profile || 'claude', requestInfo)) return 'released:not-eligible';
     const unlock = weeklyOptions.allowWeeklyCritical ? null : this._criticalUnlock(last, requestInfo, excludedIndexes, null, now);
     const avail = { ...weeklyOptions, allowWeeklyCritical: weeklyOptions.allowWeeklyCritical || !!unlock, model: this._availabilityModel(last, requestInfo), now };
-    if (!this._isAvailable(last, avail)) return `released:unavailable(${this._unavailableCause(last, now)})`;
+    if (!this._isAvailable(last, avail)) {
+      if (this._capFull(last, now) && this._isAvailable(last, { ...avail, ignoreProviderCap: true })) {
+        const ceiling = this._warmHoldMaxInFlight(last, unlock);
+        if (isClaudeAccount(last) && last.inFlight >= ceiling) return `released:hold-ceiling(inflight=${last.inFlight + 1}/${ceiling})`;
+        return 'released:unavailable(in-flight-cap)';
+      }
+      return `released:unavailable(${this._unavailableCause(last, now)})`;
+    }
     const gate = this._affinityRelease(last, unlock);
     if (gate) return `released:${gate}`;
     if (this._effectivePriority(last, requestInfo, now) > this._effectivePriority(best, requestInfo, now)) return 'released:priority-tier';
@@ -6048,9 +6539,9 @@ export class AccountManager {
       if (excludedIndexes.has(a.index)) continue;
       if (!this._matchesRequest(a, profile, requestInfo)) continue;
       if (!this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false, model: this._availabilityModel(a, requestInfo), now })) continue;
-      const target = this._weeklyRawState(a) === 'reserve'
+      const target = this._softTarget(a, this._weeklyRawState(a) === 'reserve'
         ? this.scheduler.reserveConcurrencyTarget
-        : this.scheduler.perAccountConcurrencyTarget;
+        : this.scheduler.perAccountConcurrencyTarget);
       if (a.activeWeight + 1 > target) continue;   // at/over cap — cannot take more
       n++;
     }
@@ -7381,6 +7872,7 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account) return;
     const retryAfter = clampRetryAfterSeconds(retryAfterSeconds);
+    this._observeClaudeRefusal(account, options);
 
     // Model-scoped rate-limit: a per-model weekly cap (e.g. Fable) rejected this
     // request while the account's UNIFIED quota is healthy. Record ONLY the scoped
@@ -7421,6 +7913,9 @@ export class AccountManager {
     // Parallel responses can arrive after this very window was reset. A stale
     // refusal must neither bench the reopened account nor replace a newer block.
     if (zai && sameZaiWindow(sessionDeadline, account.quota?.zaiSessionRedeemedUntil)) return;
+    // ADAPTIVE LIMIT: a "too many at once" refusal lowers this account's
+    // limit, once per burst. Read before the bench below, which the burst test looks at.
+    const limitRefusal = this._limitNoteRefusal(account, options);
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
@@ -7428,7 +7923,7 @@ export class AccountManager {
       // fewer leases as siblings finish, not evidence of a lower concurrency limit.
       // A different cooldown (403 or quota) does not identify a refusal burst.
       const sameBurst = account.providerCapBurstUntil > now && account.rateLimitedUntil > now;
-      const learnCap = zai && sessionDeadline == null && retryAfter < 30 * 60 && !sameBurst;
+      const learnCap = !this._limitsAdaptive() && zai && sessionDeadline == null && retryAfter < 30 * 60 && !sameBurst;
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
         benchSeconds = Math.max(retryAfter, Math.ceil((account.rateLimitedUntil - now) / 1000));
       } else {
@@ -7452,6 +7947,8 @@ export class AccountManager {
     if (zai && !(account.status === 'throttled' && account.rateLimitedUntil > Date.now())) account.zaiBench = null;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (benchSeconds * 1000);
+    // A counted refusal's bench marks its burst (the burst test of a caller with no lease).
+    if (limitRefusal) account.adaptiveLimit.burstUntil = account.rateLimitedUntil;
     // Same deadline, same block: a successful in-flight reset clears the burst.
     if (zai && !sameZaiWindow(sessionDeadline, account.zaiBench?.sessionDeadline)) {
       const previous = account.zaiBench;
@@ -7547,6 +8044,9 @@ export class AccountManager {
   markProvisionalUpstreamFailure(accountIndex, status, fingerprint, retryAfterSeconds = 10) {
     const account = this.accounts[accountIndex];
     if (!account) return;
+    // A 529 (or an explicit shared 429) is the provider's overload, never one account's
+    // depth: it cools the account as before and ends every deferred observation.
+    this._noteSharedPressure(Date.now());
     const retryAfter = Math.min(clampRetryAfterSeconds(retryAfterSeconds), 30);
     account.provisionalUpstreamUntil = Math.max(
       account.provisionalUpstreamUntil || 0,
@@ -7759,6 +8259,8 @@ export class AccountManager {
     if (!account || account.type !== 'oauth') return;
 
     const target = { ...account };
+    this._cancelPendingRefusal(account);
+    account.lastAdaptiveLeaseSeq = null;
     account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
     account.expiresAt = expiresAt;
@@ -7840,6 +8342,10 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
+    if (this._savedLimits.has(acctData.name)) {
+      this._restoreLimit(this.accounts[index], this._savedLimits.get(acctData.name), Date.now());
+      this._savedLimits.delete(acctData.name);
+    }
     return index;
   }
 
@@ -7851,6 +8357,10 @@ export class AccountManager {
     const nextCredential = acctData.accessToken || acctData.authToken || acctData.apiKey || account.credential;
     const nextUpstream = acctData.upstream || account.upstream;
     const changed = nextCredential !== account.credential || nextUpstream !== account.upstream;
+    if (changed) {
+      this._cancelPendingRefusal(account);
+      account.lastAdaptiveLeaseSeq = null;
+    }
 
     account.type = acctData.type || account.type;
     account.provider = acctData.provider || account.provider;
@@ -8059,6 +8569,7 @@ export class AccountManager {
     if (index < 0 || index >= this.accounts.length) return;
     const removed = this.accounts[index];
     if (removed.inFlight > 0) return false;
+    this._cancelPendingRefusal(removed);
     const removedName = removed.name;
     // A later account under the same name must start clean (finding 10). Mirrors
     // never claimed, so only local rows carry claim state.
@@ -8903,10 +9414,12 @@ export class AccountManager {
           last1h: { ...this._loadSummary(a, 60 * 60 * 1000, now), efficiency: this.rowEfficiencySummary(a, 'last1h', now) },
         },
         // The cloud's pin limit for this row (linked pools skip it one short of this).
-        // The depth a NEW pinned request is refused at. A learned provider cap lowers it,
-        // so a pool linked to this one ranks the row "one short" while it is eased back in.
+        // The depth a NEW pinned request is refused at: the account's adaptive limit (or,
+        // with routing.limits off, 2x the soft target lowered by a learned z.ai cap), so a
+        // pool linked to this one ranks the row "one short" of what it can carry now.
         pinBusyAt: a.remote ? null : this.pinDepthLimit(a, now),
         providerCap: this._effectiveProviderCap(a, now),
+        limit: this.limitStatus(a, now),
         // A cloud row's cache figures as the SERVING pool exported them (team-wide on
         // that account); null on an older cloud or a local row.
         accountCache: a.remote ? null : this._ownerCacheWindows(a, now),

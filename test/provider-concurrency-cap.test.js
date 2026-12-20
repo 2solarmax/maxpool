@@ -19,7 +19,9 @@ const glm = (name) => ({ name, type: 'provider', provider: 'zai', authToken: 'k'
 const claude = (name) => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 });
 const ri = (extra = {}) => ({ profile: 'all', ...extra });
 // Production-like routing: a provider row is request-compatible (the default mode bars it).
-const PRODUCTION_ROUTING = { routingMode: 'balance', crossProviderFallbackPolicy: 'when-exhausted' };
+// routing.limits 'off': this file pins the learned z.ai cap that predates the adaptive
+// per-account limit, which 'off' keeps exactly (test/adaptive-limit.test.js covers adaptive).
+const PRODUCTION_ROUTING = { routingMode: 'balance', crossProviderFallbackPolicy: 'when-exhausted', limits: { mode: 'off' } };
 const manager = (accounts) => new AccountManager(accounts, 0.9, PRODUCTION_ROUTING);
 // The bench ran out: the row stays 'throttled' on paper and the next availability
 // check expires it (the production path), so nothing is re-admitted by hand.

@@ -34,7 +34,9 @@ test('queued GLM requests use one slot at a time after a 1302 refusal', { timeou
   Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: home, MAXPOOL_CONFIG: join(home, 'fixture.json') });
   const { AccountManager } = await import('../src/account-manager.js');
   const { createProxyServer } = await import('../src/server.js');
-  const am = new AccountManager([], 0.9, { routingMode: 'balance' });
+  // routing.limits 'off': the learned z.ai cap that predates the adaptive limit (which grows
+  // after a used success; test/adaptive-limit-integration.test.js covers adaptive).
+  const am = new AccountManager([], 0.9, { routingMode: 'balance', limits: { mode: 'off' } });
 
   let hits = 0;
   let refusals = 0;

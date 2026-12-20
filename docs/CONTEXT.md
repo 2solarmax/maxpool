@@ -237,6 +237,12 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-20 · #15 — Adaptive admission for Claude, Codex, GLM and Kimi
+
+Measure simultaneous requests on the serving worker. One burst of account-level throttling lowers the working limit once. Quota resets, provider cooldowns and hard ceilings still apply. For Claude, wait 30 seconds before learning from a short 429 with both quota windows healthy. Require another Claude account to complete an answer and discard the observation on conflicting evidence. The request itself does not wait for classification. A 529 never teaches an individual limit.
+
+Recover on completed answers under load after 15 clean minutes. During recovery, try one additional real request per family at a time after 30–40 minutes, never synthetic traffic. A refused trial retains the learned limit until a successful trial, spacing retries at 1, 2 and then 4 hours. Otherwise the ordinary gate expires after one hour. `routing.limits.mode: "off"` retains the previous routing behavior.
+
 ### 2026-12-17 · #14 — Make Wi-Fi name access explicit
 
 CoreWLAN can return access points with no names. A saved list alone cannot tell which are nearby. Distinguish unreadable names from a scan with no matches, ask for Location access only from the menu, and verify from Maxbar itself without joining. Never infer a saved name from an anonymous scan result.
