@@ -145,15 +145,18 @@ export function capacityBilling(config, am, row) {
     const x = get(a), y = get(b);
     return x == null || y == null || x === y;
   });
-  // One member's sources: a registry row that carries only the billing period must
-  // not hide a complete plan entered for the account itself. A complete row that
-  // agrees with the others stands for them; conflicting facts stay separate.
+  // One member's sources are one plan when every fact they share is equal. A complete row
+  // then stands for the rest (a registry row carrying only the billing period must not
+  // hide a complete plan entered for the account), and agreeing incomplete rows merge into
+  // one that shows its period with a question mark. A differing fact stays a conflict.
   const lookup = x => {
-    const currentRows = subscriptionTermsFor(config, x, { allSources: true })
+    const groups = subscriptionTermsFor(config, x, { allSources: true })
       .map(rows => rows.filter(t => !t.endsOn || t.endsOn >= today)).filter(rows => rows.length);
-    const [definite] = currentRows.filter(rows => rows.length === 1 && complete(rows[0])
-      && currentRows.every(other => other.length === 1 && agree(rows[0], other[0])));
-    return { x, terms: subscriptionTermsFor(config, x), active: definite ? definite : currentRows.flat(), sources: currentRows };
+    const rows = groups.flat();
+    const conflicts = rows.some((r, i) => rows.slice(i + 1).some(o => !agree(r, o)));
+    const active = conflicts ? rows : rows.filter(complete).length ? rows.filter(complete).slice(0, 1)
+      : rows.length ? [rows.reduce((merged, r) => Object.fromEntries(Object.keys(r).map(k => [k, merged[k] ?? r[k]])))] : [];
+    return { x, terms: subscriptionTermsFor(config, x), active, sources: groups };
   };
   const members = row.group.map(i => am.accounts[i]).filter(x => am.reportIdentityKnown(x));
   const linked = members.filter(x => x.remote).map(lookup);

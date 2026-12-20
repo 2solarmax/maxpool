@@ -7696,13 +7696,19 @@ export class AccountManager {
     };
   }
 
-  /** A mirror the link no longer reports because the same slot now arrives under another
-   *  identity (an upstream login that learned its workspace). Its last snapshot is that
-   *  account's, superseded by the enabled copy; a report reads only the copy. A link that
-   *  is down disables every mirror at once, so none counts as superseded then. */
+  /** A mirror the link no longer reports because the same login's slot now arrives with a
+   *  workspace it lacked before (an upstream login that learned its workspace). That is one
+   *  account, so the earlier copy is superseded and a report reads only the enabled one; its
+   *  stale snapshot would otherwise outvote the verified copy until a restart. It requires
+   *  the same login: a slot name reused for ANOTHER login leaves the retired account's mirror
+   *  its own last snapshot, which still counts. A link that is down disables every mirror of
+   *  that link at once, so none counts as superseded then. */
   supersededMirror(x) {
-    return Boolean(x?.remote && x.enabled === false && this.accounts.some(y => y !== x && y.remote && y.enabled !== false
-      && y.remote.linkName === x.remote.linkName && y.remote.remoteName === x.remote.remoteName && y.provider === x.provider));
+    if (!x?.remote || x.enabled !== false || x.remoteOrganizationUuid) return false;
+    const id = this.capacityIdentity(x);
+    return Boolean(id) && this.accounts.some(y => y !== x && y.remote && y.enabled !== false
+      && y.remote.linkName === x.remote.linkName && y.remote.remoteName === x.remote.remoteName
+      && y.provider === x.provider && this.capacityGroupOf(y).includes(x) && this.capacityIdentity(y) !== id);
   }
 
   // Neither local nor linked metadata can identify a workspace by elimination.

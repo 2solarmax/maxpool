@@ -1004,8 +1004,8 @@ function pricePerMTokens({ monthly, mark, renewal, est }, { weeklyTokens, livePr
 }
 
 function historyReason({ history, open, unproven, withheld }, win) {
-  if (history.some(c => c.axis === 'all')) return 'no sample';
   if (withheld) return unproven ? 'unproven' : 'withheld';
+  if (history.some(c => c.axis === 'all')) return 'no sample';
   if (history.length) return 'old count';
   if (win === 'ses') return 'first 5h';
   const start = open?.windowStartedAt;
@@ -5029,7 +5029,8 @@ export class TUI {
       'N counts measured windows. * = combined sources. † = some history withheld',
       "Withheld = a shared window lacks another pool's part or predates its history",
       'Old count = before 2026-11-06. No sample = too little to measure',
-      'Unproven = laptop or cloud owner unknown. Account ? = identity unknown',
+      "Unproven = saved before the account's workspace was known, or owner unknown",
+      'Unproven weeks never count. Account ? = identity unknown',
       'Plan -- = no terms on record. Ended = term over',
       'Multiple plans = overlapping subscriptions or conflicting terms',
       'Plan or period with ? = missing price, currency or billing period',

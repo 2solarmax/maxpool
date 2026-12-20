@@ -39,15 +39,18 @@ exporting ownership writes nothing.
 
 An upstream login that learns its workspace between polls is still one account.
 The viewer still mirrors both snapshots (mirrors feed routing, which this leaves
-alone), but a report reads only the enabled copy of a link slot and skips the
-disabled one it superseded, whose stale snapshot would otherwise outvote the
-verified copy until restart. A link that is down disables every mirror at once,
-so none counts as superseded then.
+alone), but a report reads only the enabled copy and skips the disabled one it
+superseded, whose stale snapshot would otherwise outvote the verified copy until
+restart. Supersession needs the same login: a slot name reused for another login
+leaves the first account's mirror its own last snapshot, which still counts. A
+link that is down disables every mirror at once, so none counts as superseded.
 The row's live reading comes from whichever member can prove its window, not
 the one the display order put first; a member with unproven use of the same
 window still withholds the estimate. One member's plan is read from every
 source: a registry row that carries only the billing period does not hide a
 complete plan entered for the account, and a differing fact stays a conflict.
+Two incomplete sources that agree are one plan shown with a question mark, not a
+conflict.
 
 Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.
@@ -126,7 +129,9 @@ that boot cannot be detected. A window open at upgrade stays unproven.
 Linked windows carry an owned flag computed on their own pool, never owner keys;
 reports skip flagless history from older pools, and snapshots and quota readings
 past their reset.
-Exports add report-only refill fields; placement samples and flags are unchanged. Live estimates use the tokens
+Exports add report-only refill fields; placement samples and flags are unchanged, with one exception: a
+laptop-and-cloud week that spans a refill is withheld from placement's median too, instead of dividing summed
+tokens by the post-refill quota. Live estimates use the tokens
 recorded with the latest reading. Current stays blank while another pool's window
 for that account is active. Default Claude prices are est; renewal amounts that differ
 from the paid amount are marked renews.

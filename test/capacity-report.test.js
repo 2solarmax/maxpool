@@ -479,7 +479,8 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /Plan or period with \? = missing price, currency or billing period/);
   assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
   assert.match(legend, /† = some history withheld/);
-  assert.match(legend, /Unproven = laptop or cloud owner unknown/);
+  assert.match(legend, /Unproven = saved before the account's workspace was known, or owner unknown/);
+  assert.match(legend, /Unproven weeks never count\. Account \? = identity unknown/);
   assert.match(legend, /Est = monthly estimate used only when no plan file is configured/);
   assert.match(legend, /Cost column: -- = no usable price\. No data = no weekly basis/);
   assert.match(legend, /N×5h counts windows/);
@@ -1076,6 +1077,44 @@ test('one viewer reads a verified copy of a slot it first mirrored without a wor
   const two = new AccountManager([], 0.9);
   for (const link of ['west', 'east']) two.syncRemoteMirrors({ name: link, lastOkAt: now, status: snapshot('first') });
   assert.ok(two.accounts.filter(a => a.remote).every(a => !two.supersededMirror(a)));
+  // Two different slots on one link, one of them no longer reported: the other is not its supersession.
+  const slots = new AccountManager([], 0.9);
+  slots.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot(null, [{ ...user('s', null), enabled: true, quota: {}, cycles: { wk: [] }, open: {} }]) });
+  slots.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('first') });
+  assert.deepEqual(slots.accounts.filter(a => a.remote).map(a => [a.remote.remoteName, a.enabled, slots.supersededMirror(a)]).sort(),
+    [['s', true, false], ['t', false, false]], 'a slot that left the link keeps its own last snapshot');
+});
+
+test('a slot name reused for another login does not supersede the first account\'s mirror', () => {
+  const user = (name, uuid, organizationUuid) => ({ type: 'oauth', provider: 'codex', name, accountUuid: uuid, organizationUuid });
+  const read = am => am.capacityRows(am.accounts.map(a => a.index)).map(r => { const x = capacityReport(am, r, 'wk');
+    return [r.group.map(i => am.accounts[i].remoteUuid).join('+'), x.stats?.last ?? null, x.withheld]; });
+  const snapshot = (uuid, organizationUuid) => ({ accounts: [{ ...user('s', uuid, organizationUuid), enabled: true, quota: {},
+    cycles: { wk: [1, 2].map(k => ({ ...cloudWeek(k), owned: true })) }, open: {} }] });
+  // This laptop used 4B of each week; the cloud used the other 4B of the same weeks (100% full).
+  const am = new AccountManager([user('work', 'A', 'org-a')], 0.9);
+  for (const k of [1, 2]) {
+    am.accrueCapacity(0, { input: 4e9 }, now - (4 - k) * week);
+    am.capacity.closeCycle('work', 'wk', now - (3 - k) * week, { resetAt: now - (3 - k) * week, finalUtilization: 1 });
+  }
+  am.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('A', 'org-a') });
+  assert.deepEqual(read(am), [['A+A', 8e9, false]], 'one account seen from two pools: the whole tank');
+  // The link now reports ANOTHER user under the same slot name.
+  am.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('B', 'org-b') });
+  assert.equal(am.accounts.filter(a => a.remote).length, 2, 'precondition: the first account\'s mirror stays, disabled');
+  assert.ok(am.accounts.every(a => !am.supersededMirror(a)), 'another login under the same name supersedes nothing');
+  assert.deepEqual(read(am).sort(), [['A+A', 8e9, false], ['B', 4e9, false]],
+    'the first account keeps its linked half: never shown at half size, never lost');
+  // The same login learning its workspace is still superseded (the case the rule exists for).
+  const learned = new AccountManager([user('work', 'A', 'org-a')], 0.9);
+  for (const k of [1, 2]) {
+    learned.accrueCapacity(0, { input: 4e9 }, now - (4 - k) * week);
+    learned.capacity.closeCycle('work', 'wk', now - (3 - k) * week, { resetAt: now - (3 - k) * week, finalUtilization: 1 });
+  }
+  learned.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('A', null) });
+  learned.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: snapshot('A', 'org-a') });
+  assert.equal(learned.accounts.filter(a => learned.supersededMirror(a)).length, 1, 'precondition: the stale copy is superseded');
+  assert.deepEqual(read(learned), [['A+A+A', 8e9, false]]);
 });
 
 test('a row reads its live window from a member that can prove it, in either order', () => {
@@ -1104,21 +1143,59 @@ test('a row reads its live window from a member that can prove it, in either ord
 });
 
 test('a partial registry row does not hide a complete plan entered for the account', t => {
-  const cadence = registry(t, [{ cycle: 'monthly' }], 'one');
-  const own = registry(t, [{ cycle: 'monthly' }]);
-  const am = new AccountManager([{ type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org',
-    plan: { priceUsd: 200, billingMonths: 1 } }], 0.9);
-  am.syncRemoteMirrors({ name: 'one', lastOkAt: now, status: { accounts: [{ type: 'oauth', provider: 'codex', name: 'shared',
+  const plan = { priceUsd: 200, billingMonths: 1 };
+  const local = (extra = {}) => new AccountManager([{ type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org', plan }], 0.9);
+  const mirror = (am, link = 'one') => am.syncRemoteMirrors({ name: link, lastOkAt: now, status: { accounts: [{ type: 'oauth', provider: 'codex', name: 'shared',
     accountUuid: 'user', organizationUuid: 'org', enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
-  const terms = { ui: { subscriptionRegistries: [...cadence.ui.subscriptionRegistries, ...own.ui.subscriptionRegistries] } };
-  assert.match(codex(page(am, terms)), /\$200\/mo/, 'the plan\'s own price shows beside a cadence-only registry');
-  // A registry row that names a different price is a conflict, never merged.
-  const other = registry(t, [{ cycle: 'monthly', price: 150 }], 'one');
-  const conflicting = { ui: { subscriptionRegistries: [...other.ui.subscriptionRegistries] } };
-  assert.match(codex(page(am, conflicting)), /Multiple plans/, 'a differing fact stays a conflict');
-  // A complete local registry row and the plan agree: no conflict either.
-  const same = registry(t, [{ cycle: 'monthly', price: 200, currency: 'USD' }], 'one');
-  assert.match(codex(page(am, { ui: { subscriptionRegistries: [...same.ui.subscriptionRegistries] } })), /\$200\/mo/);
+  const files = (...entries) => ({ ui: { subscriptionRegistries: entries.map(e => ({ ...e.ui.subscriptionRegistries[0] })) } });
+  const bare = (...subs) => subs.map(rows => ({ file: registry(t, rows).ui.subscriptionRegistries[0].file }));
+  const linked = (link, rows) => ({ ...registry(t, rows, link).ui.subscriptionRegistries[0] });
+  // The same LOCAL account holds a cadence-only registry row and a complete plan.
+  const own = local();
+  assert.match(codex(page(own, files(...bare([{ cycle: 'monthly' }])))), /\$200\/mo/, 'a registry row with only the billing period does not hide the plan');
+  // A linked cadence-only row beside the local plan and a local cadence-only row.
+  const both = local();
+  mirror(both);
+  assert.match(codex(page(both, files(linked('one', [{ cycle: 'monthly' }]), ...bare([{ cycle: 'monthly' }])))), /\$200\/mo/);
+  // Two incomplete rows that agree are one plan, still incomplete: never a conflict.
+  const incomplete = local({ plan: { cadence: 'monthly' } });
+  assert.match(codex(page(incomplete, files(...bare([{ cycle: 'monthly' }], [{ cycle: 'monthly' }])))), /monthly \?/,
+    'two cadence-only rows merge into one incomplete plan');
+  assert.match(codex(page(incomplete, files(...bare([{ cycle: 'monthly' }], [{ cycle: 'quarterly' }])))), /Multiple plans/,
+    'a differing billing period is a conflict');
+  // A row that names a different price is a conflict, never merged.
+  assert.match(codex(page(local(), files(...bare([{ cycle: 'monthly', price: 150 }])))), /Multiple plans/, 'a differing fact stays a conflict');
+  // A complete registry row and the plan agree: no conflict either.
+  assert.match(codex(page(local(), files(...bare([{ cycle: 'monthly', price: 200, currency: 'USD' }])))), /\$200\/mo/);
+  // The linked member alone: a cadence-only entry stays incomplete, a complete one prices the row.
+  const remote = new AccountManager([], 0.9);
+  mirror(remote);
+  assert.match(codex(page(remote, files(linked('one', [{ cycle: 'monthly' }])))), /monthly \?/);
+  assert.match(codex(page(remote, files(linked('one', [{ cycle: 'monthly', price: 100, currency: 'USD' }])))), /\$100\/mo/);
+});
+
+test('a row with withheld weeks says why, beside a measured week or an unmeasurable one', () => {
+  const make = (tokens, util) => {
+    const am = new AccountManager([{ type: 'oauth', provider: 'codex', name: 'work', accountUuid: 'user' }], 0.9);
+    am.accrueCapacity(0, { input: 3e8 }, now - 3 * week);
+    am.capacity.closeCycle('work', 'wk', now - 2 * week, { resetAt: now - 2 * week, finalUtilization: 1 });
+    // The workspace is learned now: the first week can never be credited to it.
+    am.accounts[0].organizationUuid = 'first';
+    am.accrueCapacity(0, { input: tokens }, now - week);
+    am.capacity.closeCycle('work', 'wk', now, { resetAt: now, finalUtilization: util });
+    return am;
+  };
+  const row = am => page(am).find(l => l.includes('work ')).replace(/\s+/g, ' ').trim();
+  const legend = page(make(5e8, 1)).join('\n');
+  assert.match(legend, /Unproven = saved before the account's workspace was known, or owner unknown/);
+  assert.match(legend, /Unproven weeks never count\. Account \? = identity unknown/);
+  // A measured week beside the withheld one: the value shows, the dagger marks the withholding.
+  assert.match(row(make(5e8, 1)), /-- -- 500M 500M 500M 1† --$/, 'the measured week shows with the withheld marker');
+  // A kept week too weak to measure must not hide the withholding behind "no sample".
+  const weak = make(1e8, 0.1);
+  const report = capacityReport(weak, weak.capacityRows([0])[0], 'wk');
+  assert.deepEqual([report.withheld, report.unproven, report.history.length, report.stats], [true, true, 1, null], 'precondition');
+  assert.match(row(weak), /-- -- unproven -- -- -- --$/, 'the reason is named');
 });
 
 test('an open window late in its 5h window covers only that window', () => {
