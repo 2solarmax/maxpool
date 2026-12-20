@@ -1266,7 +1266,7 @@ export class AccountManager {
           { allowWeeklyReserve: true, allowWeeklyCritical: true },
         ];
 
-    return weeklyPasses.some(options => this.accounts.some(account => {
+    const hasRoom = weeklyPasses.some(options => this.accounts.some(account => {
       if (excludedIndexes.has(account.index)) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
       // A row that JUST refused busy (pinBusyUntil, clamped 1-5 s) is no route for a NEW
@@ -1280,6 +1280,33 @@ export class AccountManager {
         && (!this._holdsRequest(account, requestInfo) || requestInfo._busyExcluded?.has(account.name))) return false;
       return this._isAvailable(account, { ...options, model: this._availabilityModel(account, requestInfo), now });
     }));
+    if (hasRoom) return true;
+    // A due trial can wake a queued request even while every ordinary slot is full.
+    // The queue poll still calls canAdmitQueuedRequest before resuming the waiter.
+    return Boolean(requestInfo.queueTicket && this._canRunLimitTrial(requestInfo)
+      && this.accounts.some(account => this._trialEligible(account, profile, requestInfo, excludedIndexes, now)));
+  }
+
+  /** Request-side trial gates, shared by the queue poll and selection. */
+  _canRunLimitTrial(requestInfo) {
+    const pinned = requestInfo.pinAccount != null;
+    return this._limitsAdaptive() && isInference(requestInfo) && !requestInfo._limitTrialUsed
+      && !requestInfo.pinnedAccountName && (!pinned || (requestInfo.pinHop === '1' && !requestInfo.codexReplayUsed));
+  }
+
+  /** Account-side trial gates, shared by the queue poll and selection. */
+  _trialEligible(account, profile, requestInfo, excludedIndexes, now) {
+    const pinned = requestInfo.pinAccount != null;
+    if (excludedIndexes.has(account.index) || account.remote || account.poolBenchedBy) return false;
+    // A pin recovers only on the row the linked pool named, never a set sibling.
+    if (pinned && account.name !== requestInfo.pinAccount) return false;
+    const b = this._limitBounds(account);
+    const limit = currentLimit(account.adaptiveLimit, b);
+    if ((account.inFlight || 0) !== limit || (pinned && !limitRecovering(account.adaptiveLimit, b))
+      || !this._matchesRequest(account, profile, requestInfo, { trial: true })
+      || !this._limitTrialOpen(account, now)) return false;
+    // A trial is optional: never on a weekly-critical account.
+    return this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: false, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo), now });
   }
 
   /** OUTSIDE-USAGE (2026-10-27): count every request the pool sends on a provider
@@ -4056,22 +4083,12 @@ export class AccountManager {
     // A one-hop pin can recover on the serving worker but cannot expand its eligible
     // set or start a speculative trial. A client pin cannot run a trial.
     const pinned = requestInfo.pinAccount != null;
-    if (this._limitsAdaptive() && isInference(requestInfo) && !requestInfo._limitTrialUsed
-      && !requestInfo.pinnedAccountName && (!pinned || (requestInfo.pinHop === '1' && !requestInfo.codexReplayUsed))) {
+    if (this._canRunLimitTrial(requestInfo)) {
       let trialBest = null;
       let trialScore = Infinity;
       let trialPriority = Infinity;
       for (const account of this.accounts) {
-        if (excludedIndexes.has(account.index) || account.remote || account.poolBenchedBy) continue;
-        // A pin recovers only on the row the linked pool named, never a set sibling.
-        if (pinned && account.name !== requestInfo.pinAccount) continue;
-        const b = this._limitBounds(account);
-        const limit = currentLimit(account.adaptiveLimit, b);
-        if ((account.inFlight || 0) !== limit || (pinned && !limitRecovering(account.adaptiveLimit, b))
-          || !this._matchesRequest(account, profile, requestInfo, { trial: true })
-          || !this._limitTrialOpen(account, now)) continue;
-        // A trial is optional: never on a weekly-critical account.
-        if (!this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: false, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo), now })) continue;
+        if (!this._trialEligible(account, profile, requestInfo, excludedIndexes, now)) continue;
         const critUnlock = this._criticalUnlock(account, requestInfo, excludedIndexes, null, now);
         const priority = this._effectivePriority(account, requestInfo, now);
         const score = this._scoreAccount(account, requestInfo, scoringCtx, critUnlock);

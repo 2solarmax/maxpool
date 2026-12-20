@@ -6,7 +6,7 @@
 // a limit or promotes a trial.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { AccountManager } from '../src/account-manager.js';
 import { __serverTest, createProxyServer } from '../src/server.js';
 import { sanitizePerPersonConfig, routingFromDisk, applyTerminalSave, perPersonSwitchOf } from '../src/per-person-routing.js';
@@ -355,6 +355,62 @@ test('an explicit Claude concurrency refusal lowers the limit by the same rule, 
   assert.equal(concurrentNow(am, 12), 4, 'an hour after it: three baseline leases plus one due trial');
   assert.equal(st(am).learned, 3, 'and the learned number stays');
   assert.notEqual(a.status, 'error');
+});
+
+test('the FIFO head can run a due Claude trial while the only ordinary slot is occupied', async () => {
+  const { am, clock } = manager([claude('claude-a')]);
+  const [account] = am.accounts;
+  am.restoreLimitState({ 'claude-a': { limit: 1, provenLimit: 6, lastRefusalAt: clock.now } });
+  const due = st(am).trialDueAt;
+  clock.now = due - 1;
+  let baseline = lease(am, 1)[0];
+  assert.equal(st(am).value, 1);
+
+  const queue = () => {
+    const request = ri({ profile: 'claude' });
+    assert.ok(am.registerQueuedRequest(request));
+    return request;
+  };
+  // The production waiter performs one final poll at the deadline, with no sleep.
+  const poll = request => __serverTest.waitForAvailableRoute(new EventEmitter(), new EventEmitter(), am, request, {}, 0);
+  const head = queue();
+  let follower = queue();
+  assert.equal(await poll(head), false, 'no extra admission one millisecond before the trial is due');
+  clock.now = due;
+  const newcomer = ri({ profile: 'claude' });
+  assert.equal(am.hasAvailableRoute(newcomer), false, 'the due trial is not a route for a ticketless request');
+  assert.equal(am.acquireAccount(newcomer), null, 'a newcomer cannot take the trial from the queue');
+  assert.equal(await poll(follower), false, 'a fresh follower cannot take the trial from the head');
+  assert.equal(await poll(head), true, 'the head is admitted on a single poll while the baseline is still running');
+  const trial = am.acquireAccount(head);
+  assert.equal(trial?.account, account);
+  assert.equal(trial?.trial?.base, 1);
+  assert.equal(account.inFlight, 2);
+  assert.equal(await poll(follower), false, 'only one extra admission while the trial is in flight');
+
+  refuse(am, account.index, trial, { limitSignal: true });
+  const retryAt = due + HOUR;
+  assert.deepEqual([st(am).value, st(am).trialFailures, st(am).trialDueAt], [1, 1, retryAt]);
+  readmit(account);
+  for (const at of [clock.now, due + 30 * MIN, retryAt - 1]) {
+    clock.now = at;
+    assert.equal(await poll(follower), false, 'backoff bars only the extra slot');
+    const next = queue();
+    ok(am, baseline);
+    assert.equal(await poll(follower), true, 'the oldest waiter uses the freed baseline slot');
+    baseline = am.acquireAccount(follower);
+    assert.equal(baseline?.account, account);
+    assert.equal(baseline.trial, undefined);
+    follower = next;
+  }
+  clock.now = retryAt;
+  assert.equal(await poll(follower), true, 'the queue can use the trial again at the one-hour boundary');
+  const retry = am.acquireAccount(follower);
+  assert.equal(retry?.account, account);
+  assert.equal(retry?.trial?.base, 1);
+  assert.equal(account.inFlight, 2);
+  ok(am, retry);
+  ok(am, baseline);
 });
 
 test('every Anthropic account is in the Claude family: an API-key account gets providers.claude and the same ceiling rule', () => {
