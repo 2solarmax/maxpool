@@ -1333,8 +1333,9 @@ test('network failures return connection unavailable instead of quota exhaustion
   const proxyPort = await listen(proxy);
 
   try {
+    // The network hold is bounded by design (up to 45 s here); its honest 503 follows.
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(70_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
