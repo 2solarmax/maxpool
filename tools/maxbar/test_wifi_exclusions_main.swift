@@ -617,7 +617,6 @@ do {
     // A discarded poll never restarts a timed-out trial's clock, except the poll that first finds the target.
     check(trialClockMayRestart(fromTimeout: false), "a discarded poll restarts the trial of a join that went through")
     check(!trialClockMayRestart(fromTimeout: true), "a timed-out join's trial clock is not pushed forward")
-    check(trialClockMayRestart(fromTimeout: true, justReached: true), "a timed-out join's internet trial starts when the Mac is first seen on the target")
 
     // Right before each join route: the user's live choice decides.
     check(joinGate(cancelled: false, excluded: false, onTarget: false, linkStop: nil) == .go, "nothing changed: the join goes ahead")
@@ -636,7 +635,7 @@ do {
         return (outcome, stop, calls, pauses)
     }
     let cancelled = stoppedRun(JoinAnswer(nil, stop: .notWanted))
-    check(cancelled.1 == .notWanted && cancelled.0.error == nil && cancelled.calls == 1 && cancelled.pauses == 0,
+    check(cancelled.1 == .notWanted && cancelled.0.error == nil && cancelled.0.tries == 0 && cancelled.calls == 1 && cancelled.pauses == 0,
           "a join cancelled after its rescan stops at once and is never retried")
     let movedAfterDirect = stoppedRun(JoinAnswer(tmpErr, stop: .movedAway))
     check(movedAfterDirect.1 == .movedAway && movedAfterDirect.0.error == tmpErr && movedAfterDirect.0.transient
@@ -644,11 +643,24 @@ do {
           "a link change after a refused direct try keeps the refusal, so the network is benched")
 
     // Back to the phone only from no link or the very Wi-Fi Maxbar left it for.
-    check(returnToPhoneMayDial(associated: false, current: nil, leftFor: home), "with no link after leaving the phone, go back to it")
-    check(returnToPhoneMayDial(associated: true, current: home, leftFor: home), "on the Wi-Fi we left the phone for, with no internet, go back")
-    check(!returnToPhoneMayDial(associated: true, current: car, leftFor: home),
-          "the phone is not re-dialed over a network someone picked after a failed join")
-    check(!returnToPhoneMayDial(associated: true, current: nil, leftFor: home), "an unreadable network name is not taken as ours")
+    check(returnToPhoneMayDial(associated: false, onLeftFor: false), "with no link after leaving the phone, go back to it")
+    check(returnToPhoneMayDial(associated: true, onLeftFor: true), "on the proven Wi-Fi we left the phone for, with no internet, go back")
+    check(!returnToPhoneMayDial(associated: true, onLeftFor: false),
+          "the phone is not re-dialed over a network someone picked after a failed join (another, unreadable or look-alike link)")
+
+    // A refusal is kept when the next try is stopped before anything is sent.
+    var answers = [JoinAnswer(tmpErr), JoinAnswer(nil, stop: .movedAway)].makeIterator()
+    var rescanPauses = 0
+    let (rescanOutcome, rescanStop) = joinRetryingTransient(attempt: { answers.next()! }, pause: { rescanPauses += 1 }, stillWanted: { nil })
+    check(rescanStop == .movedAway && rescanOutcome.error == tmpErr && rescanOutcome.tries == 1 && rescanPauses == 1,
+          "a refusal is kept when the next try is stopped by a link change during its rescan")
+
+    // Several saved profiles with one name: the strictest kind wins.
+    check(strictestSavedAuth([.open, .secured]) == .secured && strictestSavedAuth([.secured, .open]) == .secured,
+          "a saved open profile with a secured network's name never weakens it, in either order")
+    check(strictestSavedAuth([.open, .owe]) == .owe && strictestSavedAuth([.open]) == .open && strictestSavedAuth([]) == nil,
+          "one kind is that kind; no profile is no kind")
+    check(strictestSavedAuth([.secured, .unknown]) == .unknown, "an unreadable profile with the name makes the kind unknown")
 }
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")

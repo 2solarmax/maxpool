@@ -384,11 +384,12 @@ func rawSecurity(_ kind: WiFiSecurityKind) -> CWSecurity {
     }
 }
 
-/// The saved security of a network, read from the saved profile of that name. nil when
-/// the saved profiles cannot be read, or there is none for the name.
+/// The saved security of a network, read from every saved profile of that name (the
+/// strictest wins: strictestSavedAuth). nil when the saved profiles cannot be read, or
+/// there is none for the name.
 func savedSecurity(of ssid: String, profiles: [CWNetworkProfile]?) -> SavedWiFiAuth? {
-    guard let profile = profiles?.first(where: { $0.ssid == ssid }) else { return nil }
-    return savedWiFiAuth(securityKind(profile.security))
+    guard let profiles else { return nil }
+    return strictestSavedAuth(profiles.filter { $0.ssid == ssid }.map { savedWiFiAuth(securityKind($0.security)) })
 }
 
 /// The Wi-Fi interface's saved profile list. nil when it cannot be read.
@@ -674,7 +675,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     // Just joined, or a join that timed out and may still complete: must show internet.
     // `fromTimeout` lets a timed-out join wait out its trial before it is judged;
     // `reached` is set once the Mac is first seen on the target, where its trial starts;
-    // `began` fixes when it began, so polls that cannot judge it cannot stretch it for ever.
+    // `began` fixes when it began, so polls that cannot judge it cannot stretch it for ever
+    // while it has not reached the target (once reached, the next poll that can judges it).
     private var trialWiFi: (ssid: String, at: Date, fromPhone: Bool, fromTimeout: Bool, reached: Bool, began: Date)?
     private var renderedExclusions: [String]?               // list the exclusion submenu was built from
     private var addingExclusion = false                     // "Add network…" is loading names or showing its dialog
@@ -1171,7 +1173,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     /// Join the best remembered Wi-Fi in range, trying each candidate in order.
     /// true = joined; the join then gets a trial period before the watchdog trusts it.
     @discardableResult
-    private func tryKnownWiFi(reason: String, fromPhone: Bool, benchCurrent: Bool = false, lookStarted: Date = Date(),
+    private func tryKnownWiFi(reason: String, fromPhone: Bool, benchCurrent: Bool = false, lookStarted: Date,
                               path: WiFiPath) async -> Bool {
         let authorized = canReadWiFiNames
         let survey = await offMain { surveyKnownWiFi(authorized: authorized) }
@@ -1182,8 +1184,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             outage = OutageGate()
             return false
         }
-        // A failed search for alternatives doesn't clear the current network's outage.
-        if benchCurrent, let current = path.networkName, benches.benched(current, now: Date()) == nil {
+        // A failed search for alternatives doesn't clear the current network's outage. Only the
+        // saved network itself is benched (name and saved security), never a look-alike's name.
+        if benchCurrent, let current = path.networkName, benches.benched(current, now: Date()) == nil,
+           await offMain({ onSavedNetwork(current) }) {
             bench(current, now: Date())
         }
         discoveryProblem = survey.problem
@@ -1285,7 +1289,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 // .movedAway is any change of the link: another network, a new address, a VPN.
                 let why = stop == .movedAway ? "the Wi-Fi link changed" : "the Wi-Fi link could not be read"
                 log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) stopped after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(why)\(result.error.map { " (\($0.prefix(400)))" } ?? "")")
-                bench(ssid, now: lookStarted, why: "was refused for now", kind: .refused)
+                bench(ssid, now: result.transient ? lookStarted : Date(), why: result.transient ? "was refused for now" : "didn't join",
+                      kind: result.transient ? .refused : .failed)
                 // A failed join can knock the Mac off the phone. When we came from the
                 // phone and the Mac is not on some other network now, make sure it gets
                 // back. On another network by someone's choice: leave that alone.
@@ -1442,10 +1447,12 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         if onHotspot || online { returningToPhone = nil }
         // Back to the phone only from no link or the very Wi-Fi we left it for: on any other
         // network (picked by hand, or by macOS) the ordinary outage rules decide.
-        if let leftFor = returningToPhone,
-           !returnToPhoneMayDial(associated: path.associated, current: path.networkName, leftFor: leftFor) {
-            log("Not returning to the phone: the Mac is on another network now")
-            returningToPhone = nil
+        if let leftFor = returningToPhone {
+            let onLeftFor = path.networkName == leftFor ? await offMain { onSavedNetwork(leftFor) } : false
+            if !returnToPhoneMayDial(associated: path.associated, onLeftFor: onLeftFor) {
+                log("Not returning to the phone: the Mac is on another network now")
+                returningToPhone = nil
+            }
         }
         let now = Date()
         benches.expire(now: now)
@@ -1509,9 +1516,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 case .noInternet:
                     bench(trial.ssid, now: now)
                     trialWiFi = nil
-                    if trial.fromPhone {
+                    if trial.fromPhone, returnToPhoneMayDial(associated: path.associated, onLeftFor: onTarget) {
                         // We left a working phone for it: go back, whatever the mode,
-                        // and keep trying until we're on it (one dial can fail).
+                        // and keep trying until we're on it (one dial can fail). Only from no
+                        // link or the proven target: an unreadable link may be someone's choice.
                         returningToPhone = trial.ssid
                         if autoJoin, !manualJoining { await dialPhone(path: path) }
                         renderMenu()

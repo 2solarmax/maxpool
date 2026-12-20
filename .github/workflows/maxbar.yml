@@ -140,8 +140,8 @@ jobs:
             'let provenTarget = currentName == target' \
             'a timed-out join that ends on an open look-alike with the name did not reach the target'
           run_mutant timed-out-trial-clock-restarts "$H" \
-            '!fromTimeout || justReached' \
-            'true' \
+            'func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }' \
+            'func trialClockMayRestart(fromTimeout: Bool) -> Bool { true }' \
             'a timed-out join'"'"'s trial clock is not pushed forward'
           run_mutant expired-bench-still-blocks "$H" \
             'Set(until.filter { $0.value > now }.keys)' \
@@ -163,9 +163,13 @@ jobs:
             'offeredWiFiAuth { _ in true }' \
             'a link with a known type offers exactly that type'
           run_mutant cancelled-join-retried "$H" \
-            'if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }' \
+            'if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: error, tries: tries - 1), stop) }' \
             '_ = answer.stop' \
             'a join cancelled after its rescan stops at once and is never retried'
+          run_mutant stop-after-refusal-retried "$H" \
+            'if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }' \
+            '_ = answer.stop' \
+            'a link change after a refused direct try keeps the refusal'
           run_mutant timed-out-trial-pending-for-ever "$H" \
             'elapsed < timeoutTrialDeadline(trialSeconds: trialSeconds)' \
             'true' \
@@ -188,8 +192,17 @@ jobs:
             'if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }' \
             'if let stop = answer.stop { return (JoinOutcome(error: nil, tries: tries), stop) }' \
             'a link change after a refused direct try keeps the refusal'
+          run_mutant refusal-lost-on-rescan-stop "$H" \
+            'if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: error, tries: tries - 1), stop) }' \
+            'if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: nil, tries: tries - 1), stop) }' \
+            'a refusal is kept when the next try is stopped by a link change during its rescan'
+          # An open profile saved with a secured network's name must not weaken it.
+          run_mutant first-profile-decides "$H" \
+            'for kind in [SavedWiFiAuth.unknown, .secured, .owe, .open] where kinds.contains(kind) { return kind }' \
+            'if let kind = kinds.first { return kind }' \
+            'a saved open profile with a secured network'"'"'s name never weakens it'
           run_mutant return-over-hand-picked-network "$H" \
-            '!associated || current == leftFor' \
+            '!associated || onLeftFor' \
             'true' \
             'the phone is not re-dialed over a network someone picked after a failed join'
           run_mutant other-network-passes "$H" \

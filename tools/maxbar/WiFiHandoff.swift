@@ -162,6 +162,16 @@ enum SavedWiFiAuth: Equatable, Sendable {
     case unknown    // could not be read
 }
 
+/// The saved kind of a network that has several saved profiles with its name (macOS can
+/// keep, say, an open one from a café and a secured one from home): the strictest wins,
+/// unknown first, then secured, Enhanced Open, open. A weaker profile never lets an open
+/// twin of the secured network be joined directly or count as that network. nil when there
+/// is no profile with the name.
+func strictestSavedAuth(_ kinds: [SavedWiFiAuth]) -> SavedWiFiAuth? {
+    for kind in [SavedWiFiAuth.unknown, .secured, .owe, .open] where kinds.contains(kind) { return kind }
+    return nil
+}
+
 /// What a scanned access point offers (which security types it supports).
 struct OfferedWiFiAuth: Equatable, Sendable {
     var open = false
@@ -395,6 +405,8 @@ func joinRetryingTransient(attempts: Int = 3, attempt: () -> JoinAnswer, pause: 
     while tries < attempts {
         tries += 1
         let answer = attempt()
+        // Stopped before anything was sent this time: the previous try's answer stands.
+        if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: error, tries: tries - 1), stop) }
         error = answer.error
         if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }
         guard let err = error, isTransientJoinError(err), tries < attempts else { break }
@@ -576,11 +588,9 @@ func trialReached(link: TrialLink) -> Bool { link == .target }
 /// restarts the trial clock of a Wi-Fi whose link is still worth judging: one Maxbar
 /// did join. A timed-out join that has not reached the Wi-Fi has no such link, and
 /// pushing its clock forward would defer its verdict for as long as those polls last.
-/// The one exception is the first poll that finds the Mac on the target: the internet
-/// trial starts then, because the time before it was spent waiting for the switch.
-func trialClockMayRestart(fromTimeout: Bool, justReached: Bool = false) -> Bool {
-    !fromTimeout || justReached
-}
+/// (The first poll that finds the Mac on the target starts a timed-out join's internet
+/// trial; the controller does that when it sees the target.)
+func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }
 
 /// How long a timed-out join may stay pending in all, counting polls that could not judge
 /// it (route changed during the probe, VPN holding): twice its trial.
@@ -602,11 +612,12 @@ func timedOutTrialRetires(reached: Bool, sinceBegan: TimeInterval, trialSeconds:
     !reached && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds)
 }
 
-/// Whether "back to the phone" may still dial, after Maxbar left the phone for `leftFor`
-/// and that did not work. Only with no link, or on that very network: any other network
-/// is someone's choice (or macOS's), and the ordinary outage rules decide there.
-func returnToPhoneMayDial(associated: Bool, current: String?, leftFor: String) -> Bool {
-    !associated || current == leftFor
+/// Whether "back to the phone" may dial, after Maxbar left the phone for a saved Wi-Fi
+/// and that did not work. Only with no link, or on that very saved network, proven by name
+/// and saved security (onSavedNetwork): any other link, an unreadable or look-alike one
+/// included, may be someone's choice, and the ordinary outage rules decide there.
+func returnToPhoneMayDial(associated: Bool, onLeftFor: Bool) -> Bool {
+    !associated || onLeftFor
 }
 
 /// Tries per look at one saved network: three while macOS has not refused it yet, one
