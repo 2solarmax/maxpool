@@ -163,8 +163,8 @@ jobs:
             'offeredWiFiAuth { _ in true }' \
             'a link with a known type offers exactly that type'
           run_mutant cancelled-join-retried "$H" \
-            'if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: error, tries: tries - 1), stop) }' \
-            '_ = answer.stop' \
+            'if let stop = answer.stop, answer.error == nil {' \
+            'if let stop = answer.stop, answer.error == nil, false {' \
             'a join cancelled after its rescan stops at once and is never retried'
           run_mutant stop-after-refusal-retried "$H" \
             'if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }' \
@@ -193,8 +193,8 @@ jobs:
             'if let stop = answer.stop { return (JoinOutcome(error: nil, tries: tries), stop) }' \
             'a link change after a refused direct try keeps the refusal'
           run_mutant refusal-lost-on-rescan-stop "$H" \
-            'if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: error, tries: tries - 1), stop) }' \
-            'if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: nil, tries: tries - 1), stop) }' \
+            'return (JoinOutcome(error: error, tries: tries - 1), late ? .joined : stop)' \
+            'return (JoinOutcome(error: nil, tries: tries - 1), late ? .joined : stop)' \
             'a refusal is kept when the next try is stopped by a link change during its rescan'
           # An open profile saved with a secured network's name must not weaken it.
           run_mutant first-profile-decides "$H" \
@@ -246,6 +246,18 @@ jobs:
             'func trialPhoneName(_ path: WiFiPath) -> String? { path.isPhone ? path.phoneName : nil }' \
             'func trialPhoneName(_ path: WiFiPath) -> String? { nil }' \
             'another phone'"'"'s own name reaches the classifier'
+          run_mutant late-success-not-sent "$H" \
+            'return (JoinOutcome(error: error, tries: tries - 1), late ? .joined : stop)' \
+            'return (JoinOutcome(error: error, tries: tries - 1), stop)' \
+            'on the target after a sent try is a late success'
+          run_mutant recovery-ignored "$H" \
+            'if recovered { return .stop(.recovered) }' \
+            '_ = recovered' \
+            'an outage search sends nothing more once the current link works again'
+          run_mutant late-success-owns-return "$H" \
+            'func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget && ownJoin }' \
+            'func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget }' \
+            'a late success after a refusal may be someone'"'"'s pick'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \

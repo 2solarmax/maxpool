@@ -679,6 +679,22 @@ do {
     check(noInternetReturn(provenTarget: false, ssid: home) == ReturnToPhone(leftFor: nil),
           "judged on no link yet: the way back starts only from no link")
 
+    // Already on the target after a sent try: a late success, with the refusal kept.
+    var lateAnswers = [JoinAnswer(tmpErr), JoinAnswer(nil, stop: .alreadyOn)].makeIterator()
+    let (lateOutcome, lateStop) = joinRetryingTransient(attempt: { lateAnswers.next()! }, pause: {}, stillWanted: { nil })
+    check(lateStop == .joined && lateOutcome.error == tmpErr && lateOutcome.tries == 1,
+          "on the target after a sent try is a late success, not a join that was never sent")
+
+    // An outage search stops when internet comes back on the current link.
+    check(joinGate(cancelled: false, excluded: false, recovered: true, onTarget: false, linkStop: nil) == .stop(.recovered),
+          "an outage search sends nothing more once the current link works again")
+
+    // The way back from the network a trial ended on: proven there, and Maxbar's own join.
+    check(returnFromTrialNetwork(provenTarget: true, ownJoin: true), "Maxbar's own join, proven: the way back may start from that network")
+    check(!returnFromTrialNetwork(provenTarget: true, ownJoin: false),
+          "a late success after a refusal may be someone's pick: no way back from that network")
+    check(!returnFromTrialNetwork(provenTarget: false, ownJoin: true), "an unproven link never owns the way back")
+
     // Already on the target before anything was sent: not Maxbar's join, no try counted.
     let alreadyOn = stoppedRun(JoinAnswer(nil, stop: .alreadyOn))
     check(alreadyOn.1 == .alreadyOn && alreadyOn.0.tries == 0 && alreadyOn.0.error == nil, "a join that finds the Mac already on the network sends and counts nothing")

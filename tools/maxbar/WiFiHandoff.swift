@@ -269,8 +269,9 @@ enum JoinGate: Equatable, Sendable {
 /// the by-name fallback): a join is never sent over a newer choice. The reason travels
 /// with the stop, so a refusal the direct route already got is still benched when the
 /// link changes before the by-name route, and only an exclusion is logged as one.
-func joinGate(cancelled: Bool, excluded: Bool, onTarget: Bool, linkStop: JoinStop?) -> JoinGate {
+func joinGate(cancelled: Bool, excluded: Bool, recovered: Bool = false, onTarget: Bool, linkStop: JoinStop?) -> JoinGate {
     if cancelled || excluded { return .stop(.notWanted) }
+    if recovered { return .stop(.recovered) }
     if onTarget { return .alreadyJoined }
     if let linkStop { return .stop(linkStop) }
     return .go
@@ -415,6 +416,7 @@ enum JoinStop: Equatable, Sendable {
     case movedAway          // the Mac is on a different associated link
     case linkUnreadable     // the link could not be read just now
     case alreadyOn          // the Mac was on the target before anything was sent: not Maxbar's join
+    case recovered          // an outage search: internet came back on the current link
 }
 
 /// `attempt` is called up to `attempts` times. After a transient refusal, and only
@@ -428,8 +430,13 @@ func joinRetryingTransient(attempts: Int = 3, attempt: () -> JoinAnswer, pause: 
     while tries < attempts {
         tries += 1
         let answer = attempt()
-        // Stopped before anything was sent this time: the previous try's answer stands.
-        if let stop = answer.stop, answer.error == nil { return (JoinOutcome(error: error, tries: tries - 1), stop) }
+        // Stopped before anything was sent this time: the previous try's answer stands. On the
+        // target already after a try was sent: macOS finished that try late (or it was picked
+        // meanwhile), so it is a late success, not "nothing sent".
+        if let stop = answer.stop, answer.error == nil {
+            let late = stop == .alreadyOn && tries > 1
+            return (JoinOutcome(error: error, tries: tries - 1), late ? .joined : stop)
+        }
         error = answer.error
         if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }
         guard let err = error, isTransientJoinError(err), tries < attempts else { break }
@@ -674,6 +681,11 @@ struct ReturnToPhone: Equatable, Sendable {
 func noInternetReturn(provenTarget: Bool, ssid: String) -> ReturnToPhone {
     ReturnToPhone(leftFor: provenTarget ? ssid : nil)
 }
+
+/// Whether the Mac may dial from the network a trial ended on: the Mac proven on it, and the
+/// join Maxbar's own (it answered success, or timed out). A late success after a refusal may
+/// be someone's pick of that network, so it never owns the way back from it.
+func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget && ownJoin }
 
 /// Whether the outage bench applies to the network the Mac is on. It is skipped only for a
 /// confirmed look-alike: the saved security and the link's security are both known and do
