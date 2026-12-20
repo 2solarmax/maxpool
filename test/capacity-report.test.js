@@ -1269,21 +1269,35 @@ test('merged plan rows keep their renewal-quote mark', t => {
     return pool ? { ...entry, pool } : entry;
   };
   const files = (...entries) => ({ ui: { subscriptionRegistries: entries } });
+  const plan = (price, currency) => ({ cycle: 'monthly', price, ...(currency ? { currency } : {}) });
   const quote = (price, currency) => ({ cycle: 'monthly', price, renew_price: 150, ...(currency ? { currency } : {}) });
+  const cell = (am, entries) => codex(page(am, files(...entries)));
+  const aliases = () => new AccountManager([user('a'), user('b')], 0.9);
   // Two local aliases of one identity: one holds two incomplete quote rows, the other a complete one.
-  const aliases = new AccountManager([user('a'), user('b')], 0.9);
-  const merged = codex(page(aliases, files(file('a', [quote(80)]), file('a', [quote(90)]), file('b', [quote(100, 'USD')]))));
+  const merged = cell(aliases(), [file('a', [quote(80)]), file('a', [quote(90)]), file('b', [quote(100, 'USD')])]);
   assert.match(merged, /renews \$150\/mo/, 'the merged quote rows and the complete one are one plan');
   assert.doesNotMatch(merged, /Multiple plans/, 'a renewal quote is not a conflict with its own terms');
   // The same through a link: the mirror's two incomplete quote rows beside a local complete quote.
   const linked = new AccountManager([user('shared')], 0.9);
   linked.syncRemoteMirrors({ name: 'one', lastOkAt: now, status: { accounts: [{ ...user('shared'), enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
-  assert.match(codex(page(linked, files(file('shared', [quote(80)], 'one'), file('shared', [quote(90)], 'one'), file('shared', [quote(100, 'USD')])))),
+  assert.match(cell(linked, [file('shared', [quote(80)], 'one'), file('shared', [quote(90)], 'one'), file('shared', [quote(100, 'USD')])]),
     /renews \$150\/mo/, 'one plan across the link');
-  // A plain price beside the quotes is a real difference, and still reads as one.
-  const plain = new AccountManager([user('a'), user('b')], 0.9);
-  assert.match(codex(page(plain, files(file('a', [quote(80)]), file('a', [quote(90)]), file('b', [{ cycle: 'monthly', price: 150, currency: 'USD' }])))),
-    /Multiple plans/, 'a renewal amount and the price paid are two different facts');
+  // The amounts decide. A renewal that equals the price paid is one plan, shown at the paid
+  // price; a renewal that differs from it is two different facts.
+  assert.match(cell(aliases(), [file('a', [quote(80)]), file('b', [plan(150, 'USD')])]), /\$150\/mo/,
+    'a renewal equal to the price paid is not a second plan');
+  assert.doesNotMatch(cell(aliases(), [file('a', [quote(80)]), file('b', [plan(150, 'USD')])]), /Multiple plans/);
+  assert.match(cell(aliases(), [file('a', [quote(80)]), file('b', [plan(100, 'USD')])]), /Multiple plans/,
+    'a renewal that differs from the price paid is');
+  // The same facts read the same on one account and split across a laptop account and its mirror.
+  const local = { ...user('shared'), plan: { priceUsd: 150, billingMonths: 1 } };
+  const alone = new AccountManager([local], 0.9);
+  const split = new AccountManager([local], 0.9);
+  split.syncRemoteMirrors({ name: 'one', lastOkAt: now, status: { accounts: [{ ...local, plan: undefined, enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  assert.match(cell(alone, [file('shared', [quote(80)])]), /\$150\/mo/, 'one account: the plan prices the row');
+  assert.match(cell(split, [file('shared', [quote(80)], 'one')]), /\$150\/mo/,
+    'split: an incomplete linked quote still falls back to the plan, instead of a conflict');
+  assert.match(cell(split, [file('shared', [plan(100, 'USD')], 'one')]), /\$100\/mo/, 'a complete linked term still wins over the plan');
   // The mark is not a fact of the term: rows compare equal to plain ones and never serialize it.
   const rows = subscriptionTermsFor(files(file('shared', [quote(100, 'USD')])), linked.accounts[0]);
   assert.deepEqual(rows, [{ price: 150, currency: 'USD', cadence: 'monthly', nextRenewal: null }]);

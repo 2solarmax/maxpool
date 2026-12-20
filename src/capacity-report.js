@@ -187,9 +187,11 @@ export function capacityBilling(config, am, row) {
   if (current.some(m => m.active.length > 1)) return { plan: 'Multiple plans' };
   if (current.length) {
     const terms = current.map(m => m.active[0]);
-    // Compare known facts only. Never assemble a price from two incomplete terms.
-    const facts = [t => t.price, t => t.currency, months, t => t.endsOn, t => t.nextRenewal,
-      t => t.price == null ? null : isRenewalQuote(t)];
+    // Compare known facts only. Never assemble a price from two incomplete terms. Whether
+    // an amount is the next renewal or the price paid describes that amount; it is a
+    // second plan only when the two amounts differ, which the price comparison above
+    // already reports.
+    const facts = [t => t.price, t => t.currency, months, t => t.endsOn, t => t.nextRenewal];
     if (facts.some(get => new Set(terms.map(get).filter(v => v != null)).size > 1)) return { plan: 'Multiple plans' };
     const chosen = terms.find(complete);
     if (!chosen) return { plan: (terms.find(t => t.cadence)?.cadence || 'Plan') + ' ?' };

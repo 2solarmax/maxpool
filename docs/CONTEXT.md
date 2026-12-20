@@ -50,7 +50,13 @@ window still withholds the estimate. One member's plan is read from every
 source: a registry row that carries only the billing period does not hide a
 complete plan entered for the account, and a differing fact stays a conflict.
 Two incomplete sources that agree are one plan shown with a question mark, not a
-conflict.
+conflict. The amounts decide everywhere, on one account and across a laptop
+account and its mirror: equal amounts are one plan (labelled renews when a
+complete renewal quote supplies the price), different amounts are Multiple
+plans. Whether an amount is the next renewal or the price paid describes that
+amount and is not a second plan by itself. A renewal quote with no currency is
+incomplete, so it falls back to the plan or linked term instead of conflicting
+with it (2026-12-21).
 
 Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.
