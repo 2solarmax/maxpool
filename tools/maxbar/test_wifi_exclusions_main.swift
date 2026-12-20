@@ -646,7 +646,7 @@ do {
     // A phone-subnet link is the trial's only when it is the configured hotspot, the target, or unnamed.
     check(trialPhoneLink(onPhone: true, currentName: phone, target: home, hotspot: phone), "the configured hotspot is a phone link")
     check(trialPhoneLink(onPhone: true, currentName: home, target: home, hotspot: phone), "a target that is someone's iPhone is a phone link")
-    check(trialPhoneLink(onPhone: true, currentName: nil, target: home, hotspot: phone), "an unnamed phone link is a phone link, as before")
+    check(!trialPhoneLink(onPhone: true, currentName: nil, target: home, hotspot: phone), "an unnamed phone link is not proven to be the trial's phone")
     check(!trialPhoneLink(onPhone: true, currentName: car, target: home, hotspot: phone),
           "another phone picked by hand is another link, never a reason to dial the configured phone")
     check(!trialPhoneLink(onPhone: false, currentName: phone, target: home, hotspot: phone), "off the phone subnet is not a phone link")
@@ -660,13 +660,28 @@ do {
     plainWiFi.phoneName = car
     check(trialPhoneName(plainWiFi) == nil, "a name is a phone name only on a phone link")
 
-    // A failed join owes the way back to the phone only when the link is gone after it.
-    check(failedJoinArmsReturn(fromPhone: true, linkAfter: WiFiPath(associated: false, router: nil, route: nil)),
-          "a failed join that dropped the link owes the way back")
-    check(!failedJoinArmsReturn(fromPhone: true, linkAfter: WiFiPath(associated: true, router: "172.20.10.1", route: "en0")),
-          "a refusal that left the phone link in place owes no way back")
-    check(!failedJoinArmsReturn(fromPhone: true, linkAfter: nil) && !failedJoinArmsReturn(fromPhone: false, linkAfter: WiFiPath(associated: false, router: nil, route: nil)),
-          "an unreadable link, or a join not from the phone, owes no way back")
+    // The names wifiPath() sets, through the function it calls.
+    var builtPhone = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    applyLinkNames(&builtPhone, associatedName: car)
+    check(builtPhone.networkName == nil && builtPhone.phoneName == car && !trialOwnPhone(builtPhone, target: home, hotspot: phone),
+          "a phone link built as wifiPath() builds it carries its own name, so another phone is another link")
+    var builtWiFi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
+    applyLinkNames(&builtWiFi, associatedName: home)
+    check(builtWiFi.networkName == home && builtWiFi.phoneName == nil, "a plain link carries its network name and no phone name")
+    var ownBuilt = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    applyLinkNames(&ownBuilt, associatedName: phone)
+    check(trialOwnPhone(ownBuilt, target: home, hotspot: phone), "the configured hotspot, built as wifiPath() builds it, is the trial's phone")
+    var renamed = builtPhone; renamed.phoneName = nil
+    check(renamed == builtPhone, "a phone's own name never makes two readings of one link unequal")
+
+    // A join that ends with no internet owes the way back from its network only when the Mac was proven on it.
+    check(noInternetReturn(provenTarget: true, ssid: home) == ReturnToPhone(leftFor: home), "proven on the network: the way back may start from it")
+    check(noInternetReturn(provenTarget: false, ssid: home) == ReturnToPhone(leftFor: nil),
+          "judged on no link yet: the way back starts only from no link")
+
+    // Already on the target before anything was sent: not Maxbar's join, no try counted.
+    let alreadyOn = stoppedRun(JoinAnswer(nil, stop: .alreadyOn))
+    check(alreadyOn.1 == .alreadyOn && alreadyOn.0.tries == 0 && alreadyOn.0.error == nil, "a join that finds the Mac already on the network sends and counts nothing")
 
     // The outage bench is skipped only for a confirmed look-alike.
     check(outageBenchApplies(saved: .secured, linkSecurity: .wpa2Personal), "the saved network itself is benched at an outage")

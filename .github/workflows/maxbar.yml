@@ -211,9 +211,25 @@ jobs:
             'guard let currentName else { return .target }' \
             'an associated link whose name cannot be read is not proven to be the target'
           run_mutant other-phone-dials "$H" \
-            'onPhone && (currentName == nil || currentName == target || currentName == hotspot)' \
-            'onPhone' \
+            'onPhone && (currentName == target || currentName == hotspot)' \
+            'onPhone && currentName != target' \
             'another phone picked by hand is another link'
+          run_mutant unnamed-phone-owned "$H" \
+            'onPhone && (currentName == target || currentName == hotspot)' \
+            'onPhone && (currentName == nil || currentName == target || currentName == hotspot)' \
+            'an unnamed phone link is not proven to be the trial'"'"'s phone'
+          run_mutant link-names-drop-phone "$H" \
+            'path.phoneName = path.isPhone && associatedName?.isEmpty == false ? associatedName : nil' \
+            'path.phoneName = nil' \
+            'a phone link built as wifiPath() builds it carries its own name'
+          run_mutant grace-owns-return "$H" \
+            'ReturnToPhone(leftFor: provenTarget ? ssid : nil)' \
+            'ReturnToPhone(leftFor: ssid)' \
+            'judged on no link yet: the way back starts only from no link'
+          run_mutant phone-name-in-equality "$H" \
+            '&& a.vpnServiceActive == b.vpnServiceActive && a.networkName == b.networkName' \
+            '&& a.vpnServiceActive == b.vpnServiceActive && a.networkName == b.networkName && a.phoneName == b.phoneName' \
+            'a phone'"'"'s own name never makes two readings of one link unequal'
           run_mutant uncertain-outage-not-benched "$H" \
             'guard let saved, saved != .unknown, linkSecurity != .unknown else { return true }' \
             'guard let saved, saved != .unknown, linkSecurity != .unknown else { return false }' \
@@ -230,10 +246,6 @@ jobs:
             'func trialPhoneName(_ path: WiFiPath) -> String? { path.isPhone ? path.phoneName : nil }' \
             'func trialPhoneName(_ path: WiFiPath) -> String? { nil }' \
             'another phone'"'"'s own name reaches the classifier'
-          run_mutant refusal-arms-return "$H" \
-            'fromPhone && linkAfter?.associated == false' \
-            'fromPhone' \
-            'a refusal that left the phone link in place owes no way back'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \

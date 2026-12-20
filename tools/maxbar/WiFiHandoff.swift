@@ -16,6 +16,14 @@ struct WiFiPath: Equatable, Sendable {
     var vpnServiceActive = false
     var phoneName: String? = nil   // a phone link's own name (networkName stays nil there, so no phone is benched)
 
+    /// Equal links: the phone's own name is left out, so a name read that flickers on a phone
+    /// link never discards a poll or resets an outage count; only the trial reads it.
+    static func == (a: WiFiPath, b: WiFiPath) -> Bool {
+        a.associated == b.associated && a.router == b.router && a.route == b.route
+            && a.wifiAddresses == b.wifiAddresses && a.nextHop == b.nextHop && a.channel == b.channel
+            && a.vpnServiceActive == b.vpnServiceActive && a.networkName == b.networkName
+    }
+
     // An enabled split-tunnel service need not own the route to a given IP.
     static func activeVPN(in listing: String, status: Int32 = 0) -> Bool? {
         guard status == 0, !listing.isEmpty else { return nil }
@@ -105,6 +113,14 @@ func discoveryBlock(servicesEnabled: Bool, authorized: Bool) -> String? {
 func currentWiFiName(onPhone: Bool, associatedName: String?) -> String? {
     guard !onPhone, let associatedName, !associatedName.isEmpty else { return nil }
     return associatedName
+}
+
+/// Set both names of an associated path from the interface's name: the network name off the
+/// phone (nil on it, so no phone is benched), and the phone's own name on a phone link (only
+/// the trial reads it, to tell the configured hotspot from another phone). wifiPath() calls this.
+func applyLinkNames(_ path: inout WiFiPath, associatedName: String?) {
+    path.networkName = currentWiFiName(onPhone: path.isPhone, associatedName: associatedName)
+    path.phoneName = path.isPhone && associatedName?.isEmpty == false ? associatedName : nil
 }
 
 /// An anonymous access point is not evidence that a specific saved network is nearby.
@@ -398,6 +414,7 @@ enum JoinStop: Equatable, Sendable {
     case notWanted          // cancelled, or the user's selection changed
     case movedAway          // the Mac is on a different associated link
     case linkUnreadable     // the link could not be read just now
+    case alreadyOn          // the Mac was on the target before anything was sent: not Maxbar's join
 }
 
 /// `attempt` is called up to `attempts` times. After a transient refusal, and only
@@ -628,16 +645,21 @@ func returnToPhoneMayDial(associated: Bool, onLeftFor: Bool) -> Bool {
 }
 
 /// Whether a phone-subnet link during a trial is a phone this trial owns: the configured
-/// hotspot, the target itself (a saved "Wi-Fi" that is someone's iPhone), or a phone whose
-/// name cannot be read. Another phone with a readable name was picked by someone: it is
-/// another link, never a reason to dial the configured phone.
+/// hotspot, or the target itself (a saved "Wi-Fi" that is someone's iPhone). Another phone,
+/// or one whose name cannot be read, may have been picked by someone: it is another link,
+/// never a reason to dial the configured phone.
 func trialPhoneLink(onPhone: Bool, currentName: String?, target: String, hotspot: String) -> Bool {
-    onPhone && (currentName == nil || currentName == target || currentName == hotspot)
+    onPhone && (currentName == target || currentName == hotspot)
 }
 
 /// The name trialPhoneLink judges a phone link by: the phone's own name, read separately
 /// because the path's networkName is nil on every phone link.
 func trialPhoneName(_ path: WiFiPath) -> String? { path.isPhone ? path.phoneName : nil }
+
+/// The controller's question during a trial: is this link the trial's own phone?
+func trialOwnPhone(_ path: WiFiPath, target: String, hotspot: String) -> Bool {
+    trialPhoneLink(onPhone: path.isPhone, currentName: trialPhoneName(path), target: target, hotspot: hotspot)
+}
 
 /// The way back to the phone Maxbar owes after leaving it. `leftFor` is set only when
 /// Maxbar's own join reached that saved network and it had no internet: the Mac may then
@@ -646,11 +668,11 @@ struct ReturnToPhone: Equatable, Sendable {
     let leftFor: String?
 }
 
-/// Whether a failed join from the phone owes the way back: only when the link is gone
-/// after it. A refusal that left the phone link in place owes nothing, and a link someone
-/// picked meanwhile is theirs.
-func failedJoinArmsReturn(fromPhone: Bool, linkAfter: WiFiPath?) -> Bool {
-    fromPhone && linkAfter?.associated == false
+/// The way back owed when a join Maxbar made from the phone ends with no internet. It may
+/// dial from the network itself only when the Mac was proven on it (name and saved security);
+/// a trial judged on "no link yet" proves nothing, so then only from no link.
+func noInternetReturn(provenTarget: Bool, ssid: String) -> ReturnToPhone {
+    ReturnToPhone(leftFor: provenTarget ? ssid : nil)
 }
 
 /// Whether the outage bench applies to the network the Mac is on. It is skipped only for a
