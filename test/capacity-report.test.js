@@ -27,11 +27,11 @@ function page(am, config = {}, width = 180, window = 'wk') {
   tui.capacityWindow = window;
   return tui._renderCapacityPage(width).map(strip);
 }
-function registry(t, subscriptions, pool = 'link') {
+function registry(t, subscriptions, pool = 'link', account = 'shared') {
   const dir = mkdtempSync(join(tmpdir(), 'capacity-report-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'terms.json');
-  writeFileSync(file, JSON.stringify([{ vendor: 'codex', account: 'shared', subscriptions }]), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify([{ vendor: 'codex', account, subscriptions }]), { mode: 0o600 });
   return { ui: { subscriptionRegistries: [{ file, pool }] } };
 }
 const codex = lines => lines.find(line => line.includes('Codex'));
@@ -1256,25 +1256,38 @@ test('a row with withheld weeks says why, beside a measured week or an unmeasura
   }
 });
 
-// A renewal-quote mark is not a fact of the term, so it must survive the plan merge.
+// A renewal-quote mark is not a fact of the term, so it must survive the plan merge. It
+// only matters where one member has nothing but incomplete quote rows and another member
+// of the same row holds a complete quote at the same price: without the mark the two read
+// as a conflict.
 test('merged plan rows keep their renewal-quote mark', t => {
-  const account = { type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org' };
-  // A private registry file that a local account reads (no pool).
-  const file = subs => ({ file: registry(t, subs).ui.subscriptionRegistries[0].file });
+  const user = name => ({ type: 'oauth', provider: 'codex', name, accountUuid: 'user', organizationUuid: 'org' });
+  // A private registry file for one account, without a pool unless one is given. (The shared
+  // `registry` helper defaults to a link pool, which a local account never reads.)
+  const file = (account, subscriptions, pool) => {
+    const entry = { file: registry(t, subscriptions, pool, account).ui.subscriptionRegistries[0].file };
+    return pool ? { ...entry, pool } : entry;
+  };
   const files = (...entries) => ({ ui: { subscriptionRegistries: entries } });
-  // Two currency-less quote rows in two files beside a local plan at the same price.
-  const am = new AccountManager([{ ...account, plan: { priceUsd: 150, billingMonths: 1 } }], 0.9);
-  const line = codex(page(am, files(file([{ cycle: 'monthly', price: 80, renew_price: 150 }]), file([{ cycle: 'monthly', price: 90, renew_price: 150 }]))));
-  assert.match(line, /\$150\/mo/, 'one plan at the renewal price');
-  assert.doesNotMatch(line, /Multiple plans/, 'not a conflict between a quote and its plan');
-  // Two complete quote rows that agree are one renewal price.
-  const both = new AccountManager([account], 0.9);
-  assert.match(codex(page(both, files(file([{ cycle: 'monthly', price: 80, renew_price: 150, currency: 'USD' }]), file([{ cycle: 'monthly', price: 90, renew_price: 150, currency: 'USD' }])))),
-    /renews \$150\/mo/, 'the merged row is still a renewal quote');
-  // The mark is not a fact of the term: rows compare equal to plain ones and never serialize.
-  const rows = subscriptionTermsFor(files(file([{ cycle: 'monthly', price: 80, renew_price: 150, currency: 'USD' }])), both.accounts[0]);
+  const quote = (price, currency) => ({ cycle: 'monthly', price, renew_price: 150, ...(currency ? { currency } : {}) });
+  // Two local aliases of one identity: one holds two incomplete quote rows, the other a complete one.
+  const aliases = new AccountManager([user('a'), user('b')], 0.9);
+  const merged = codex(page(aliases, files(file('a', [quote(80)]), file('a', [quote(90)]), file('b', [quote(100, 'USD')]))));
+  assert.match(merged, /renews \$150\/mo/, 'the merged quote rows and the complete one are one plan');
+  assert.doesNotMatch(merged, /Multiple plans/, 'a renewal quote is not a conflict with its own terms');
+  // The same through a link: the mirror's two incomplete quote rows beside a local complete quote.
+  const linked = new AccountManager([user('shared')], 0.9);
+  linked.syncRemoteMirrors({ name: 'one', lastOkAt: now, status: { accounts: [{ ...user('shared'), enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  assert.match(codex(page(linked, files(file('shared', [quote(80)], 'one'), file('shared', [quote(90)], 'one'), file('shared', [quote(100, 'USD')])))),
+    /renews \$150\/mo/, 'one plan across the link');
+  // A plain price beside the quotes is a real difference, and still reads as one.
+  const plain = new AccountManager([user('a'), user('b')], 0.9);
+  assert.match(codex(page(plain, files(file('a', [quote(80)]), file('a', [quote(90)]), file('b', [{ cycle: 'monthly', price: 150, currency: 'USD' }])))),
+    /Multiple plans/, 'a renewal amount and the price paid are two different facts');
+  // The mark is not a fact of the term: rows compare equal to plain ones and never serialize it.
+  const rows = subscriptionTermsFor(files(file('shared', [quote(100, 'USD')])), linked.accounts[0]);
   assert.deepEqual(rows, [{ price: 150, currency: 'USD', cadence: 'monthly', nextRenewal: null }]);
-  assert.ok(isRenewalQuote(rows[0]), 'and the reader still knows it is a quote');
+  assert.ok(isRenewalQuote(rows[0]), 'and the reader knows it is a quote');
   assert.equal(JSON.stringify(rows).includes('renewalQuote'), false, 'the mark never travels with data');
 });
 
