@@ -156,6 +156,18 @@ test('a bench from another cause is not the same burst: a later refusal still lo
   assert.ok(a.providerCapAt > Date.now() - 1000, 'and the limit is dated now');
 });
 
+test('a new burst after the first bench has run out lowers the limit again', () => {
+  const am = manager([glm('g1')]);
+  const a = am.accounts[0];
+  settle(am, refuse(am, 4));
+  assert.equal(a.providerCap, 4);
+  a.rateLimitedUntil = Date.now() - 1;   // the bench ran out
+  const held = [am.acquireAccount(ri()), am.acquireAccount(ri())];
+  am.releaseAccount(held[0], { status: 429, error: 'rate_limited' });
+  am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+  assert.equal(a.providerCap, 1, 'a later burst teaches the depth it saw');
+});
+
 test('a limit with no refusal for an hour is forgotten', () => {
   const am = manager([glm('g1')]);
   const [running] = refuse(am, 1);
