@@ -282,8 +282,7 @@ export function parseCodexActiveLimit(headers) {
  */
 export function codexRateLimit(headers, model, now = Date.now(), knownLimit = null) {
   const quota = parseCodexQuota(headers);
-  const sessionSpent = isSpent(quota.unified5h);
-  const weeklySpent = isSpent(quota.unified7d);
+  const { sessionSpent, weeklySpent } = refusalWindows(quota);
   const active = parseCodexActiveLimit(headers) || knownLimit;
   const matches = bucket => isSpent(bucket.utilization)
     && (active ? bucket.slug === active : bucket.slug === model || bucket.name === model);
@@ -301,10 +300,30 @@ export function codexRateLimit(headers, model, now = Date.now(), knownLimit = nu
   };
 }
 
+// Only on an actual 429: a rounded 99.9% can be a wall. If both are close,
+// prefer the session unless weekly is unequivocally spent. Passive readings
+// still require 100%; this must not trigger early reset spending.
+function refusalWindows({ unified5h, unified7d }) {
+  const sessionSpent = unified5h >= 0.999;
+  const weeklySpent = isSpent(unified7d) || (unified7d >= 0.999 && !sessionSpent);
+  return { sessionSpent, weeklySpent };
+}
+
+/** Is a Codex 429 "too many at once" for this account (the one signal that lowers its
+ *  adaptive limit)? Only an explicit rate-limit error code with no spent 5-hour or weekly
+ *  window. A plan-usage wall (`usage_limit_reached`, `…_usage_limit_exceeded`,
+ *  `insufficient_quota`) can arrive with no usage headers at all, and a 429 with no code
+ *  says nothing either way: neither lowers it. */
+export function codexConcurrencyRefusal(headers, errorCode) {
+  const code = String(errorCode ?? '').toLowerCase();
+  if (!/^rate_limit/.test(code) || /usage_limit|insufficient_quota/.test(code)) return false;
+  const { sessionSpent, weeklySpent } = refusalWindows(parseCodexQuota(headers));
+  return !sessionSpent && !weeklySpent;
+}
+
 /** Read only the refused account's shared weekly meter, never a named or session limit. */
 export function codexWeeklyRefusal(headers, limit) {
   if (!limit || limit.modelScope) return null;
-  const { unified7d, unified5h } = parseCodexQuota(headers);
-  return unified7d >= 1 || (unified7d >= 0.999 && !(unified5h >= 0.999))
-    ? { window: 'weekly', weeklyUtil: unified7d } : null;
+  const quota = parseCodexQuota(headers);
+  return refusalWindows(quota).weeklySpent ? { window: 'weekly', weeklyUtil: quota.unified7d } : null;
 }

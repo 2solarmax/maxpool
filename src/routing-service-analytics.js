@@ -517,20 +517,52 @@ export function capacityDenial(plan) {
 
 // One reference survives retry copies of requestInfo. Wire evidence wins over
 // HTTP 200, which is also used for error frames on an already-open stream.
+// A terminal envelope alone (an empty answer, a refusal, or a token count)
+// cannot prove that the account served model work. Keep only booleans per hop.
+function answerBlock(block) {
+  return Boolean(block?.text?.length) || block?.type === 'tool_use' || block?.type === 'function_call';
+}
+
+// Read Responses evidence before translation can turn refusal deltas into text.
+export function noteResponsesEvidence(trace, event) {
+  if (!trace || !event) return;
+  const response = event.response;
+  if (event.type === 'response.refusal.delta' || event.type === 'response.refusal.done'
+    || event.part?.type === 'refusal' || response?.error || response?.status === 'failed'
+    || response?.status === 'incomplete') trace.rejected = true;
+  if (event.type === 'response.output_text.delta' && event.delta?.length) trace.answer = true;
+  const output = Array.isArray(response?.output) ? response.output : [];
+  for (const item of event.item ? [event.item] : output) {
+    if (item?.type === 'function_call') trace.answer = true;
+    if (!Array.isArray(item?.content)) continue;
+    if (item.content.some(part => part?.type === 'refusal')) trace.rejected = true;
+    if (item.content.some(answerBlock)) trace.answer = true;
+  }
+}
+
 export function noteMessageEvent(info, data) {
   const trace = info?._service;
   if (!trace || !data) return;
-  if (data.type === 'message_delta' && data.delta?.stop_reason === 'max_tokens') trace.limited = true;
-  if (data.type === 'error') trace.terminal = 'failed';
+  const reason = data.delta?.stop_reason ?? data.stop_reason ?? data.message?.stop_reason;
+  if (reason === 'max_tokens' || reason === 'model_context_window_exceeded') trace.limited = true;
+  if (data.type === 'error' || data.error || reason === 'refusal') {
+    trace.rejected = true;
+    trace.terminal = 'failed';
+  }
+  if (answerBlock(data.content_block) || answerBlock(data.delta)) trace.answer = true;
   if (data.type === 'message_stop' && !trace.terminal) trace.terminal = trace.limited ? 'incomplete' : 'completed';
 }
 
 export function noteMessageBody(info, message) {
   if (!info?._service) return;
   const trace = info._service;
-  if (message?.type === 'error' || message?.error) trace.terminal = 'failed';
+  if (message?.type === 'error' || message?.error || message?.stop_reason === 'refusal') {
+    trace.rejected = true;
+    trace.terminal = 'failed';
+  }
   else if (message?.type === 'message' && typeof message.stop_reason === 'string') {
-    trace.terminal = message.stop_reason === 'max_tokens' ? 'incomplete' : 'completed';
+    trace.answer = Array.isArray(message.content) && message.content.some(answerBlock);
+    trace.terminal = ['max_tokens', 'model_context_window_exceeded'].includes(message.stop_reason) ? 'incomplete' : 'completed';
   }
 }
 

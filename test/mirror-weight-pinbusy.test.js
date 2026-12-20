@@ -48,3 +48,21 @@ test('a refusal\'s depth headers (5 of 6) make new placements skip the row; its 
   am.markPinBusy(a.index, 2000);
   assert.equal(am.hasAvailableRoute(ri('lone3'), new Set([b.index])), false, 'a just-refused row is no route for a new placement');
 });
+
+test('a cloud row whose pin limit is 1 still takes new placements while idle, and not while busy', () => {
+  const am = linked([ROW('a'), ROW('b')]);
+  const [a, b] = ['a \u2601', 'b \u2601'].map(n => am.accounts.find(x => x.name === n));
+  b.activeWeight = 3;                       // a is the natural pick
+  am.noteRemoteDepth(a.name, 0, 1);
+  assert.equal(am._pinBusyForNew(a), false, 'idle at a limit of 1: open');
+  const l = am.acquireAccount(ri('new-idle'));
+  assert.equal(l.account.name, a.name, 'a new conversation can land on the idle row'); am.releaseAccount(l);
+  am.noteRemoteDepth(a.name, 1, 1);
+  assert.equal(am._pinBusyForNew(a), true, 'one running at a limit of 1: full for new placements');
+});
+
+test('a cloud row whose pin limit is 2 still reserves the last slot for its holder', () => {
+  const am = linked([ROW('a', { inFlight: 1, pinBusyAt: 2 }), ROW('b')]);
+  const a = am.accounts.find(x => x.name === 'a ☁');
+  assert.equal(am._pinBusyForNew(a), true);
+});

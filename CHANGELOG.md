@@ -5,6 +5,89 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.151] - 2026-12-20
+
+### Added
+
+- One adaptive limit rule for every account family, Claude included
+
+### Changed
+
+- Cover saved-network join retries, bench length and join targets
+
+### Fixed
+
+- Join saved Wi-Fi through CoreWLAN and retry refused joins
+- Retry a CoreWLAN join error too; leave the phone join's rule as it was
+- Rescan before each join retry, name why a retry stopped, and fix the join checks
+- Fall back to networksetup when the direct join is refused; fix the late-join branch and the CI path
+- Hand a timed-out join to the trial; judge a two-route answer by its last route
+- Keep the no-internet backoff, judge timed-out joins after the trial, and fall back by name on any direct error
+- Join directly only an access point with the saved network's security; judge a timed-out join by whether the Mac reached it
+- Count a late or timed-out join as reached only on the saved network with its security
+- Reset a saved network's cooldown only on that network, and bound the timed-out join's trial
+- Judge trials verdict-first, never join over a newer choice, and slow repeat refusals
+- Keep refusals when the link changes, bench joins that do not hold, judge reached slow joins
+- Return to the phone only from a proven link, keep refusals across rescans, strictest saved profile decides
+- An unnamed associated link is never taken for the target after a join
+- A later join owns the way back to the phone; prove the return link before each dial
+- Judge phone links by their own name, and owe the way back only after a lost link
+- A network the Mac is already on is not Maxbar's join; owe a return from a network only when proven
+- A late success keeps its trial but not the way back; an outage search stops when the link recovers
+- A target seen before the fallback keeps the refusal; a phone is replaced only while its name holds
+- A timed-out join seen on the target keeps its own trial
+- Full-scan fallback for the direct route; bench a target lost to another phone; start a reached timeout trial at once
+- Full scan when no directed hit qualifies; VPN guard and clock restart for reached timeout trials
+- Keep operator safety caps, a takeover keeps the newer cut, and unique fixture sessions
+- Confirm isolated Claude throttling before learning and enforce trial backoff across restarts
+
+## [1.24.150] - 2026-12-20
+
+### Changed
+
+- One refusal burst is one cut, and an idle cloud row at a limit of 1 takes new work
+- A bench from another cause is not the same burst, and a burst does not renew the limit
+- A new burst after the first bench has run out lowers the limit again
+
+### Fixed
+
+- A refusal burst no longer steps a GLM row down to one request, and an idle row at a limit of 1 is not skipped
+- Only refusals from the burst that taught the limit keep it
+- The burst tag is the bench the teaching refusal leaves, not the bench it found
+- Keep expired limits out of linked placement and test independent cooldowns on one clock
+
+## [1.24.149] - 2026-12-20
+
+### Added
+
+- One adaptive per-account limit for z.ai, Kimi and Codex
+
+### Changed
+
+- The routing screen leaves the router untouched and every status cell fits
+
+### Fixed
+
+- The routing screen asks the router without changing it, and the status cell fits
+
+## [1.24.148] - 2026-12-20
+
+### Changed
+
+- A GLM row that refused a request is eased back in, not stampeded
+- A body too large to replay is still held while it waits for capacity
+- Queued requests take a reopened GLM row one slot at a time
+- The large-body hold on a plain account's short refusal
+- The bounded network hold gets a limit that outlasts its own 45 seconds
+
+### Fixed
+
+- Ease a GLM row back in after a refusal, hold large bodies, and name the busy side
+- Bound a reopened GLM row before and after a refusal, and log the provider's refusal code
+- Keep the learned GLM limit conservative, and hold an un-replayable body only while an account can free
+- A held body too large to replay waits for the account that refused it, and for no other
+- A held request with no account to wait for passes no exclusion set, and proxy tests time out instead of hanging
+
 ## [1.24.147] - 2026-12-19
 
 ### Added

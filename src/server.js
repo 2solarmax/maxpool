@@ -4,7 +4,8 @@ import { PEER_BASE, codexPeerCaller } from './codex-link.js';
 import { fetchBoundedOpenAIResponse, fromOpenAIResponse, OPENAI_RESPONSES_URL, toOpenAIRequest, UnsupportedOpenAIRequest, webSearchesInTurn } from './openai-responses.js';
 import { nativeCodexHeaders, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexModelFor, validCodexCatalog } from './codex-model-routing.js';
-import { codexRateLimit, codexWeeklyRefusal } from './codex-quota.js';
+import { codexRateLimit, codexWeeklyRefusal, codexConcurrencyRefusal } from './codex-quota.js';
+import { ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES } from './adaptive-limit.js';
 import { CLAIM_FRESH_MS, weeklyLimitReached } from './reset-policy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
@@ -519,6 +520,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // switch, its settings and each account's hand-set assignedTo / exclusive are read from
   // the live config on every use, so a TUI toggle or a synced edit applies at once.
   const perPersonClientNames = new Set(clientList.map(c => c.name).filter(n => typeof n === 'string' && n));
+  // ADAPTIVE PER-ACCOUNT LIMIT (2026-12-20): routing.limits, read live like perPerson.
+  accountManager.setLimitsSource?.(() => config.routing?.limits);
   accountManager.setPerPersonSource?.({
     getConfig: () => config.routing?.perPerson,
     getClientNames: () => perPersonClientNames,
@@ -1166,6 +1169,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           ? `${requestInfo.sessionKey || ''}:${requestInfo.conversationHash}` : null;
         if (req.method === 'POST' && /^\/v1\/messages(?:\?|$)/.test(req.url) && requestInfo.model) {
           const session = requestInfo.sessionKey || requestInfo.codexCacheThreadId;
+          requestInfo.modelRequest = true;
           requestInfo._service = accountManager.routingService?.begin({
             peer: Number(inboundHops) > 0, session: session ? JSON.stringify([requestInfo.caller, session]) : null,
           });
@@ -1508,6 +1512,7 @@ async function forwardRequest(
   if (account && requestInfo._service) {
     const trace = requestInfo._service;
     trace.terminal = null;
+    trace.answer = trace.rejected = false;
     trace.limited = false;
     trace.denied = false;
     trace.usage = null;
@@ -1552,7 +1557,8 @@ async function forwardRequest(
         res.setHeader('x-maxpool-pin-refusal', requestInfo.pinRefusal || 'unavailable');
         if (pinned) {
           res.setHeader('x-maxpool-pin-inflight', String(pinned.inFlight || 0));
-          res.setHeader('x-maxpool-pin-limit', String(accountManager._pinBusyLimit(pinned)));
+          // The account's depth limit now (same as getStatus().pinBusyAt).
+          res.setHeader('x-maxpool-pin-limit', String(accountManager.pinDepthLimit(pinned)));
         }
       } catch { /* headers sent */ }
       sendErrorResponse(res, requestInfo, 503, { type: 'error', error: {
@@ -2495,7 +2501,7 @@ async function forwardRequest(
       if (upstreamRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       codexWireStatus = upstreamRes.status;
       if (openAI) upstreamRes = await fromOpenAIResponse(upstreamRes, {
-        model: requestInfo.model, stream: requestInfo.stream, upstreamModel: openAIModel,
+        model: requestInfo.model, stream: requestInfo.stream, upstreamModel: openAIModel, trace: requestInfo._service,
         upstreamEffort: openAIRequest.body.reasoning?.effort,
         defaultEffort: (account.quota?.codexModels ?? account.codexModels)?.find(m => m.slug === openAIModel)?.defaultEffort,
         toolNames: openAIRequest.toolNames, webSearch: openAIRequest.webSearch,
@@ -2581,6 +2587,8 @@ async function forwardRequest(
     // Retry/failover can only happen before response bytes are sent. Once a
     // streaming response starts, rerouting would corrupt Claude Code's stream.
     if (upstreamRes.status === 429) {
+      const refusalDepth = account.inFlight;
+      const observedLeaseSeq = account.lastAdaptiveLeaseSeq;
       const errorBody = await readErrorBody(upstreamRes);
       let retryAfter = parseRetryAfter(upstreamRes.headers.get('retry-after'))
         || parseProviderRetryAfter(errorBody, account.provider);
@@ -2742,10 +2750,16 @@ async function forwardRequest(
       accountManager.markRateLimited(account.index, retryAfter, {
         zaiSessionDeadline: resetAtMs,
         status: 429,
+        providerCode: providerErrorCode(errorBody),
         recordFailure: false,
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
         modelScope: rateLimit.modelScope || null,
         modelWindow: nativeLimit?.modelWindow,
+        // Claude can learn from an isolated refusal only after the incident window.
+        limitSignal: concurrencyRefusal(account, rateLimitHeaders, errorBody, rateLimit, resetAtMs),
+        deferLearning: rateLimit.deferLearning && retryAfter < 30 * 60 && refusalDepth >= 2
+          ? { depth: refusalDepth, seq: observedLeaseSeq } : null,
+        lease,
       });
       // C2 REACTIVE CLAIM (2026-11-10): a 429 on the serving lease claims a held
       // reset AT ONCE, not after a full prober sweep. Only on the lease's LOCAL
@@ -2813,8 +2827,8 @@ async function forwardRequest(
       const queued = await queueAndRetry(
         `all routes failed after 429 from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'quota',
-        { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`] },
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'quota',
+        { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`], holdFor: account },
       );
       if (queued) return;
 
@@ -2993,8 +3007,8 @@ async function forwardRequest(
       const queued = await queueAndRetry(
         `all routes failed after ${upstreamRes.status} from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'capacity',
-        { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'] },
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
+        { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'], holdFor: account },
       );
       if (queued) return;
 
@@ -3826,8 +3840,8 @@ async function forwardRequest(
       const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
-        { attempt: [account.name, transientKind, 'transient; no other route'] },
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'network',
+        { attempt: [account.name, transientKind, 'transient; no other route'], holdFor: account },
       );
       if (queued) return;
       // F3: a request with a deadline that ran out of routes on a first-byte timeout answers the request-scoped
@@ -3871,8 +3885,8 @@ async function forwardRequest(
     const queued = await queueAndRetry(
       `all routes failed after proxy error from "${account.name}"`,
       req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-      retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'proxy',
-      { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`] },
+      retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'proxy',
+      { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`], holdFor: account },
     );
     if (queued) return;
     ctx.status = 502;
@@ -3967,6 +3981,8 @@ function stickyBusyWaitEligible(account, requestInfo, res, queueConfig, accountM
   if (!requestInfo.stream && (requestInfo.deadlineAt == null
     || nonStreamRemainingMs(requestInfo) - waitMs < deadlineKnobs().NONSTREAM_MIN_MOVE_MS)) return false;
   if (!accountManager.holdsWarmConversation?.(account, requestInfo)) return false;
+  // Adaptive limits: wait only when a slot is expected sooner than a move would cost.
+  if (accountManager.waitBeatsMove && !accountManager.waitBeatsMove(account, requestInfo)) return false;
   const ceilingMs = clientWaitCeilingMs(requestInfo, queueConfig);
   if (ceilingMs != null && Date.now() - (requestInfo.startedAt || Date.now()) + waitMs > ceilingMs) return false;
   return true;
@@ -4252,7 +4268,71 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
     return `No account can take this request right now — ${what}, not out of quota${offNote}. Retry in ~${formatRetryDuration(retryAfter)}; it clears on its own.${providersBarredHint}`;
   }
 
+  // Which side is actually holding the request up? The one-line summary said "all N
+  // Claude accounts and the GLM/Kimi providers are … at their limit" whenever ANY route
+  // was missing, so a GLM-only slowdown read as a Claude problem and sent the reader to
+  // the Claude rows. Classify each enabled row by the retry oracle's cause: when every
+  // provider is blocked SHORT (a rate-limit bench or its learned concurrency limit,
+  // seconds to minutes) while the Claude rows are blocked LONG (out of quota, or
+  // off), the provider accounts are the momentary part and the Claude rows are out of
+  // quota — say both, never "momentarily" about the Claude rows.
+  {
+    const split = providerVersusClaudeBlock(accountManager, requestInfo);
+    if (split) {
+      const label = providerLabel(split.providers);
+      const claudePart = split.claude === 'quota'
+        ? `the ${split.claudeCount} Claude account${split.claudeCount === 1 ? ' is' : 's are'} out of quota`
+        : 'no Claude account is enabled';
+      return `No account can take this request right now — the ${label} account${split.providers.length === 1 ? ' is' : 's are'} ${waitLong ? 'at their limit' : 'momentarily at their limit'}; ${claudePart}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+    }
+  }
   return `No account can take this request right now — all ${claudeCount} Claude account${claudeCount === 1 ? '' : 's'}${providersClause} are ${waitLong ? 'at their limit' : 'momentarily at their limit'}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+}
+
+function enabledProviders(accountManager) {
+  return accountManager.accounts.filter(a => a.type === 'provider' && a.enabled !== false);
+}
+
+const PROVIDER_SHORT_CAUSES = new Set(['rate_limited', 'concurrency_cap']);
+const CLAUDE_LONG_CAUSES = new Set(['weekly_exhausted', 'session_exhausted', 'disabled']);
+
+/** Classify the enabled rows for unavailableMessage. Returns null (caller keeps its
+ *  generic sentence) unless the manager exposes the oracle, at least one enabled
+ *  provider row is blocked for a SHORT cause, every enabled provider row is blocked
+ *  short with a recovery inside SHORT_RECOVERY_MS, and every Claude row is blocked
+ *  LONG (out of quota) or none is enabled. */
+function providerVersusClaudeBlock(accountManager, requestInfo = {}) {
+  const isAvailable = accountManager._isAvailable;
+  const retryInfo = accountManager._retryInfo;
+  if (typeof isAvailable !== 'function' || typeof retryInfo !== 'function') return null;
+  const now = Date.now();
+  const SHORT_RECOVERY_MS = 15 * 60 * 1000;
+  const providers = enabledProviders(accountManager);
+  if (!providers.length) return null;
+  // Every provider row: blocked, by a short cause, recovering within the window.
+  for (const a of providers) {
+    if (isAvailable.call(accountManager, a, { allowWeeklyReserve: true, allowWeeklyCritical: true, now })) return null;
+    const { cause, retryAt } = retryInfo.call(accountManager, a, null, now);
+    if (!PROVIDER_SHORT_CAUSES.has(cause)) return null;
+    if (Number.isFinite(retryAt) && retryAt - now > SHORT_RECOVERY_MS) return null;
+  }
+  // Every Claude row: disabled, or blocked by a long (quota) cause.
+  const claudeRows = accountManager.accounts.filter(a => a.type !== 'provider');
+  const claudeEnabled = claudeRows.filter(a => a.enabled !== false);
+  if (!claudeRows.every(a => {
+    if (a.enabled === false) return true;
+    const opts = { allowWeeklyReserve: true, allowWeeklyCritical: true, now };
+    const model = accountManager._availabilityModel?.(a, requestInfo);
+    if (model) opts.model = model;
+    if (isAvailable.call(accountManager, a, opts)) return false;
+    return CLAUDE_LONG_CAUSES.has(retryInfo.call(accountManager, a, null, now).cause);
+  })) return null;
+  return { providers, claude: claudeEnabled.length ? 'quota' : 'none', claudeCount: claudeEnabled.length };
+}
+
+function providerLabel(providers) {
+  const names = [...new Set(providers.map(a => (a.provider === 'zai' ? 'GLM' : a.provider === 'kimi' ? 'Kimi' : 'GLM/Kimi')))];
+  return names.join(' and ') || 'GLM/Kimi';
 }
 
 // A provider (GLM/Kimi) rejecting a request whose token count exceeds its context
@@ -4295,7 +4375,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { replaceUnreadableImages, isUnreadableImageRejection, decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { replaceUnreadableImages, isUnreadableImageRejection, decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, concurrencyRefusal, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';
@@ -4331,6 +4411,15 @@ function zaiResetAtMs(message) {
   if (!stamp || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(stamp)) return null;
   const zoned = /Z$|[+-]\d{2}:?\d{2}$/i.test(stamp);
   return Date.parse(stamp.replace(' ', 'T') + (zoned ? '' : '+08:00'));
+}
+
+/** The provider's numeric error code from a 429 body (JSON `code`, or `error.code`):
+ *  digits only, so nothing else from the body can reach a log line. */
+function providerErrorCode(body) {
+  const parsed = parseJsonError(body);
+  const raw = parsed?.code ?? parsed?.error?.code;
+  const text = String(raw ?? '');
+  return /^\d{1,8}$/.test(text) ? text : null;
 }
 
 function fiveHourRefusalAt(account, body) {
@@ -4416,6 +4505,22 @@ function isRequestShapeRefusal(headers, errorBody, requestBody) {
 // round a full window to 0.999. Shared by classifyRateLimit and weeklyRefusalOf.
 const RATE_LIMIT_EXHAUSTION_FLOOR = 0.999;
 
+/** Immediate concurrency evidence. Claude quota, overload and ambiguous refusals
+ * never qualify; eligible ambiguous 429s take the deferred path instead. */
+function concurrencyRefusal(account, headers, errorBody, rateLimit, zaiDeadline) {
+  if (account.remote || rateLimit?.modelScope) return false;
+  if (account.type === 'provider') {
+    if (account.provider === 'zai') return zaiDeadline == null && ZAI_LIMIT_CODES.has(providerErrorCode(errorBody) || '');
+    if (account.provider === 'kimi') return KIMI_LIMIT_TYPES.has(String(parseJsonError(errorBody)?.type || ''));
+    return false;
+  }
+  if (account.provider === 'codex') {
+    const code = headerValue(headers || {}, 'x-maxpool-openai-error-code') || parseJsonError(errorBody)?.code;
+    return codexConcurrencyRefusal(headers, code);
+  }
+  return false;
+}
+
 /** Is this 429 the provider refusing the account for its WEEKLY limit? Returns
  *  `{ window: 'weekly', weeklyUtil }` (the reading the refusal carried, null when none)
  *  or null for any other refusal: a per-model sub-limit, a five-hour limit, a shared
@@ -4496,24 +4601,25 @@ function classifyRateLimit(account, headers, body, opts = {}) {
     (fam && haveUnifiedEvidence && unifiedNotExhausted && Number.isFinite(retryAfter) && retryAfter >= 30 * 60)
       ? fam : null;
 
+  const explicitSharedThrottle =
+    message.includes('not your usage limit')
+    || message.includes('temporarily limiting requests')
+    || message.includes('server is temporarily limiting')
+    || type === 'overloaded_error';
+
   const quotaHeaderExhaustion =
     unifiedStatus === 'rejected'
     || (Number.isFinite(fiveHour) && fiveHour >= EXHAUSTION_FLOOR)
     || (Number.isFinite(weekly) && weekly >= EXHAUSTION_FLOOR)
     || (headers['anthropic-ratelimit-tokens-remaining'] != null && tokensRemaining <= 0)
     || (headers['anthropic-ratelimit-requests-remaining'] != null && requestsRemaining <= 0);
-  if (quotaHeaderExhaustion) return { scope: 'account', fingerprint: null, modelScope };
+  if (quotaHeaderExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope: explicitSharedThrottle ? null : modelScope };
 
   const quotaBodyExhaustion =
     /\b(account|plan|session|weekly|quota)\b.{0,40}\b(exhausted|limit|exceeded|reached)\b/i.test(message)
     || /\busage\b.{0,40}\b(exhausted|exceeded|reached)\b/i.test(message);
-  if (quotaBodyExhaustion) return { scope: 'account', fingerprint: null, modelScope };
+  if (quotaBodyExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope: explicitSharedThrottle ? null : modelScope };
 
-  const explicitSharedThrottle =
-    message.includes('not your usage limit')
-    || message.includes('temporarily limiting requests')
-    || message.includes('server is temporarily limiting')
-    || type === 'overloaded_error';
   const normalized = `${type}:${message}`
     .replace(/\b[0-9a-f]{8,}\b/gi, '#')
     .replace(/\b\d+\b/g, '#')
@@ -4521,7 +4627,14 @@ function classifyRateLimit(account, headers, body, opts = {}) {
     .trim()
     .slice(0, 240);
   if (explicitSharedThrottle) return { scope: 'upstream', fingerprint: normalized || 'explicit_429' };
-  return { scope: 'unknown', fingerprint: normalized || 'unknown_429' };
+  if (modelScope) return { scope: 'account', fingerprint: null, modelScope };
+  const healthyWindow = (key, utilization) => Boolean(String(headers[key] ?? '').trim())
+    && utilization >= 0 && utilization < EXHAUSTION_FLOOR;
+  const deferLearning = unifiedStatus === 'allowed' && type === 'rate_limit_error'
+    && !message.includes('usage limit')
+    && healthyWindow('anthropic-ratelimit-unified-5h-utilization', fiveHour)
+    && healthyWindow('anthropic-ratelimit-unified-7d-utilization', weekly);
+  return { scope: 'unknown', fingerprint: normalized || 'unknown_429', deferLearning };
 }
 
 function overloadFingerprint(errorBody, requestBody) {
@@ -5188,6 +5301,8 @@ async function queueAndRetry(...args) {
   if (!desc || !Array.isArray(desc.attempt)) return queueAndRetryInner(...args, null, null);
   const inner = args.slice(0, -1);
   const [acct, kind, detail] = desc.attempt;
+  // A body too large to replay may wait for the account that refused it, and for no other.
+  const holdFor = desc.holdFor || null;
   let held = false;
   let finalized = false;
   const onHold = () => {
@@ -5201,7 +5316,7 @@ async function queueAndRetry(...args) {
     if (held) console.log(`[Maxpool] hold gave up for the (${kind}) attempt on "${acct}" → surfaced`);
     else logFailedAttempt(acct, kind, `${detail}; not held`, 'surfaced');
   };
-  const result = await queueAndRetryInner(...inner, onGiveUp, onHold);
+  const result = await queueAndRetryInner(...inner, onGiveUp, onHold, holdFor);
   if (!result) onGiveUp();
   return result;
 }
@@ -5209,7 +5324,7 @@ async function queueAndRetry(...args) {
 async function queueAndRetryInner(
   reason, req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
   retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody = canRetryBufferedBody, cause = 'quota',
-  onGiveUp = null, onHold = null,
+  onGiveUp = null, onHold = null, holdFor = null,
 ) {
   const giveUp = (msg) => { onGiveUp?.(); return finishQueuedStreamIfNeeded(res, requestInfo, msg); };
   if (!queueConfig.enabled || !canQueueBufferedBody || (res.headersSent && !requestInfo.queueHeartbeatActive) || res.destroyed || res.closed) {
@@ -5233,6 +5348,14 @@ async function queueAndRetryInner(
   // the next-best account instead of parking the request on one busy account.
   if (requestInfo.pinAccount != null) return false;
   if (cause === 'network' && !canQueueBufferedBody) return false;
+  // A body too large to replay across accounts may hold only for the ONE account that
+  // refused it: every other row is excluded from the wait and from the resumed send, so the
+  // limit on replaying a large body is kept and the request still waits instead of failing.
+  // If that account can never recover inside the window, the hold below declines as usual.
+  const holdExcluded = holdFor && !canRetryBufferedBody
+    ? new Set(accountManager.accounts.filter(a => a !== holdFor).map(a => a.index))
+    : null;
+  if (holdExcluded && holdExcluded.size >= accountManager.accounts.length) return false;
   // NETWORK SOAK, hard-bounded. A brief connectivity blip should not throw away a turn —
   // but an unbounded soak is worse than a fast error (it presents as a hang, which is the
   // failure mode the user explicitly fears). Bound the SUM of time actually HELD (never the
@@ -5287,7 +5410,9 @@ async function queueAndRetryInner(
   const countTokensMaxWaitMs = queueConfig.countTokensMaxWaitMs == null
     ? 8000
     : Math.max(0, Number(queueConfig.countTokensMaxWaitMs) || 0);
-  const retryPlan = accountManager.nextRetryForRequest?.(requestInfo, new Set()) || {
+  // A held large body may only return to the account that refused it: judge recovery on that
+  // account alone (an idle sibling is no recovery for a body that must not be replayed).
+  const retryPlan = accountManager.nextRetryForRequest?.(requestInfo, holdExcluded || new Set()) || {
     retryAfterMs: Infinity,
     cause: 'unavailable',
   };
@@ -5416,7 +5541,7 @@ async function queueAndRetryInner(
   requestInfo._service?.wait();
   let available;
   try {
-    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now());
+    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now(), holdExcluded);
   } finally {
     // Charge exactly the time this hold lasted, once — ended by a route, expiry or the client leaving.
     if (cause === 'network') requestInfo.networkHeldMs = (requestInfo.networkHeldMs ?? 0) + Math.max(0, Date.now() - holdStartedAt);
@@ -5440,7 +5565,7 @@ async function queueAndRetryInner(
   // re-holdability on a post-resume failover.
   return forwardRequest(
     req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir,
-    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, new Set(),
+    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, holdExcluded || new Set(),
   ).then(() => true);
 }
 
@@ -5553,7 +5678,9 @@ function finishQueuedStreamIfNeeded(res, requestInfo, message) {
   return true;
 }
 
-async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs) {
+async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs, excludedIndexes = new Set()) {
+  // A caller may pass null for "no exclusions"; the default above only covers undefined.
+  const skip = excludedIndexes || new Set();
   const startedAt = Date.now();
   const pollMs = Math.max(100, Number(queueConfig.pollMs) || 1000);
   let closed = false;
@@ -5565,7 +5692,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
     while (Date.now() - startedAt < maxWaitMs) {
       if (closed || res.destroyed) return false;
       if (
-        accountManager.hasAvailableRoute(requestInfo, new Set())
+        accountManager.hasAvailableRoute(requestInfo, skip)
         && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false
       ) return true;
 
@@ -5588,7 +5715,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
       await sleep(Math.min(jittered, remaining));
     }
 
-    return accountManager.hasAvailableRoute(requestInfo, new Set())
+    return accountManager.hasAvailableRoute(requestInfo, skip)
       && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false;
   } finally {
     if (closed || res.destroyed) {
@@ -6753,11 +6880,11 @@ function captureThreadReply(requestInfo, id) {
 }
 
 function parseSSEEvent(event, accountIndex, accountManager, requestInfo = {}) {
-  const dataLine = event.split('\n').find(l => l.startsWith('data: '));
+  const dataLine = event.split('\n').find(l => l.startsWith('data:'));
   if (!dataLine) return;
 
   try {
-    const data = JSON.parse(dataLine.slice(6));
+    const data = JSON.parse(dataLine.slice(5));
     noteMessageEvent(requestInfo, data);
     // THREAD OWNERSHIP: message_start carries the reply's own id — the id the client
     // will continue from (previous_message_id). Capture it on the SERVING account so

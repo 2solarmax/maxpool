@@ -4,10 +4,10 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { nativeCodexHeaders, nativeCodexOwnerIdentity, normalizeNativeCodexModel, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
-import { codexRateLimit, codexWeeklyRefusal } from './codex-quota.js';
+import { codexRateLimit, codexWeeklyRefusal, codexConcurrencyRefusal } from './codex-quota.js';
 import { HOP_HEADER } from './pool-link.js';
 import { PEER_BASE, LINKED_BASE, codexLinks, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
-import { finishInference, capacityDenial, noteRoutingUsage } from './routing-service-analytics.js';
+import { finishInference, capacityDenial, noteRoutingUsage, noteResponsesEvidence } from './routing-service-analytics.js';
 
 export const CODEX_CLIENT_BASE_PATH = '/maxpool/codex/v1';
 const NATIVE_MODELS_URL = new URL('models', NATIVE_CODEX_RESPONSES_URL);
@@ -338,7 +338,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     }
     if (key && !owner) pendingThreads.add(key);
 
-    const info = { nativeCodexClient: true, onlyProvider: 'codex', profile: 'codex', codexCompatible: true,
+    const info = { nativeCodexClient: true, modelRequest: path === '/responses', onlyProvider: 'codex', profile: 'codex', codexCompatible: true,
       model: data.model, openAIModel: data.model, reasoningEffort: data.reasoning?.effort,
       path: CODEX_CLIENT_BASE_PATH + path, sessionKey: key, affinityKey: key, caller: ctx.caller,
       stream: streaming, _service: ctx.service, identifiedSession, nativeCodexOwner: owner, nativeCodexCatalog: account => currentCatalog(account)?.normalized,
@@ -374,6 +374,8 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
         const { account } = lease;
         if (ctx.service) {
           ctx.service.route(account.name);
+          ctx.service.answer = ctx.service.rejected = false;
+          ctx.service.terminal = null;
           ctx.service.denied = false;
           ctx.service.usage = null;
         }
@@ -420,13 +422,22 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
               upstream = await send();
             }
           }
+          // The first-byte time of the attempt that answered (the adaptive limit's latency
+          // hold reads it, as on the translated route): send start to response headers.
+          // Its own size field: `bodyBytes` would also change this route's cache-affinity scoring.
+          info._upstreamForwardStartAt = sentAt;
+          info._firstUpstreamByteAt = Date.now();
+          info._latencyBodyBytes = body.length;
           if (sameAttemptGrant()) manager.applyCodexQuotaHeaders(account.index, upstream.headers, sentAt, data.model);
           if (!upstream.ok) {
             const buffer = await boundedBody(upstream, controller);
             const error = withJsonBody(buffer);
             const limit = upstream.status === 429 ? codexRateLimit(upstream.headers, data.model, Date.now(), account.quota.codexLimitByModel?.[data.model]) : null;
             const retry = limit ? retryAfter(upstream, limit.retryAfter) : null;
-            if (sameAttemptGrant() && limit) manager.markRateLimited(account.index, retry, { recordFailure: false, modelScope: limit.modelScope, modelWindow: limit.modelWindow });
+            // Adaptive limit: the same "too many at once" signal as the translated route, so
+            // this route lowers the limit as well as growing it (lease: once per burst).
+            if (sameAttemptGrant() && limit) manager.markRateLimited(account.index, retry, { recordFailure: false, modelScope: limit.modelScope, modelWindow: limit.modelWindow,
+              limitSignal: !limit.modelScope && codexConcurrencyRefusal(upstream.headers, error?.error?.code), lease });
             else if (sameAttemptGrant() && upstream.status === 401) manager.markAuthFailed(account.index, 401, 'native_codex_unauthorized');
             if (!draining && sameAttemptGrant() && limit) {
               const refused = codexWeeklyRefusal(upstream.headers, limit);
@@ -474,6 +485,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
           if (streaming && upstream.body) {
             await consumeStream(upstream, res, controller, event => {
               if (terminal) return;
+              noteResponsesEvidence(ctx.service, event);
               if (['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(event.type)) {
                 terminal = event.type;
                 if (ctx.service) ctx.service.terminal = terminal === 'response.completed' ? 'completed'
@@ -491,6 +503,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
             const buffer = await boundedBody(upstream, controller);
             const result = withJsonBody(buffer);
             if (ctx.service) {
+              noteResponsesEvidence(ctx.service, { response: result });
               const compacted = path === '/responses/compact' && Array.isArray(result?.output)
                 && result.output.some(item => item?.type === 'compaction');
               ctx.service.terminal = result?.error || result?.status === 'failed' ? 'failed'
