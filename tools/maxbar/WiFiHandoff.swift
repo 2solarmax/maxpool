@@ -230,6 +230,22 @@ func benchMayReset(onlineOverWiFi: Bool, name: String?, isSavedNetwork: Bool, un
     onlineOverWiFi && !underTrial && name != nil && isSavedNetwork
 }
 
+/// What to do right before a join route is sent to macOS.
+enum JoinGate: Equatable, Sendable {
+    case go
+    case cancel           // cancelled, excluded meanwhile, or the Mac is on a link someone else chose
+    case alreadyJoined    // the Mac is on the target already (verified): send nothing
+}
+
+/// Read the user's live choice right before each join route (after a rescan, and before
+/// the by-name fallback): a join is never sent over a newer choice.
+func joinGate(cancelled: Bool, excluded: Bool, onTarget: Bool, linkStop: JoinStop?) -> JoinGate {
+    if cancelled || excluded { return .cancel }
+    if onTarget { return .alreadyJoined }
+    if let linkStop, linkStop != .joined { return .cancel }
+    return .go
+}
+
 /// The marker a cancelled attempt returns (the user's choice changed after the rescan).
 /// It is not a join error: it is never retried and never benched.
 let kJoinCancelled = "\u{0}cancelled"
@@ -250,11 +266,15 @@ let kHotspotLookbackChecks = 4          // on the phone: look for remembered Wi-
 let kWiFiCooldownSeconds = 600.0        // a Wi-Fi with no internet sits out 10 min, doubling
 let kWiFiCooldownMaxSeconds = 7200.0    // per repeat failure, capped at 2 h (car Wi-Fi etc.)
 /// How long a saved network sits out after macOS refused to join it for now: at most
-/// the gap between two looks while on the phone, so the next look finds the network
-/// eligible instead of "cooling down". The looks fall kHotspotLookbackChecks polls
-/// apart and the cooldown is dropped at the start of a poll, so the gap to respect
-/// is one poll less. Pinned by a check against those two constants.
-let kWiFiRefusedCooldownSeconds = 45.0
+/// one look gap, so the next look finds it eligible again (the common case is one
+/// transient refusal). The looks fall kHotspotLookbackChecks polls apart. Pinned by a
+/// check against those two constants.
+let kWiFiRefusedCooldownSeconds = Double(kHotspotLookbackChecks - 1) * kPollSeconds
+/// Repeat refusals back off four times as fast as other failures: a refused try can
+/// knock the Mac off the phone, so a network macOS keeps refusing must not be tried at
+/// every look (45 s doubling gave 8 tries in the first hour; this gives 6, against 5
+/// before saved-network retries existed). Pinned with the tries-per-hour check.
+let kWiFiRefusedBackoffFactor = 4.0
 let kJoinRetryPauseSeconds = 4.0        // between tries of one join (phone or saved Wi-Fi)
 
 /// CoreWLAN error codes a saved-network join treats specially.
@@ -395,7 +415,8 @@ extension WiFiPath {
 /// capped at 2 h.
 func benchSeconds(failures: Int, transientJoin: Bool) -> TimeInterval {
     let base = transientJoin ? kWiFiRefusedCooldownSeconds : kWiFiCooldownSeconds
-    return min(base * pow(2, Double(max(failures, 1) - 1)), kWiFiCooldownMaxSeconds)
+    let factor = transientJoin ? kWiFiRefusedBackoffFactor : 2
+    return min(base * pow(factor, Double(max(failures, 1) - 1)), kWiFiCooldownMaxSeconds)
 }
 
 /// The pause length for the log, in the unit that reads right: minutes from two
@@ -479,23 +500,31 @@ enum TrialVerdict: Equatable, Sendable {
     case refused        // a timed-out join never reached the Wi-Fi: it was refused for now
     case fellToPhone    // after a join that went through, a phone answers instead of the Wi-Fi
     case noInternet     // the Wi-Fi was reached and the trial ran out with no internet
+    case inconclusive   // the trial cannot be judged (deadline passed, or another network answers): no bench, no dial
 }
 
 /// Decide about a Wi-Fi under trial: joined by Maxbar, or a join that timed out and may
-/// still complete. `link` is where the Mac is now (trialLink).
+/// still complete. `link` is where the Mac is now (trialLink); `elapsed` counts from the
+/// start of the internet trial, `sinceBegan` from when the trial began.
+/// - Another network answering is never a verdict on the target: inconclusive.
 /// - A timed-out join gets the whole trial before any verdict but a pass: until then the
-///   association may still be finishing, on any link the Mac is on meanwhile.
-/// - A timed-out join that has not reached the Wi-Fi is a refusal wherever the Mac is
-///   (still on the phone, on another network, or with no link): short pause. The network
-///   was never joined, so it is not "no internet". A link that is not proven to be the
-///   target never counts as reached.
+///   association may still be finishing. Not on the target by then is a refusal wherever
+///   the Mac is (still on the phone, or with no link): short pause. The network was never
+///   joined, so it is not "no internet". A trial still undecided at its deadline is
+///   inconclusive; a conclusive observation at or past the deadline still counts.
 /// - A join that went through and ends on a phone means the Wi-Fi led back to the phone.
-func trialDecision(link: TrialLink, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
-                   fromTimeout: Bool) -> TrialVerdict {
+func trialDecision(link: TrialLink, online: Bool, elapsed: TimeInterval, sinceBegan: TimeInterval,
+                   trialSeconds: TimeInterval, fromTimeout: Bool) -> TrialVerdict {
+    if link == .otherLink { return fromTimeout && elapsed >= trialSeconds ? .refused : (fromTimeout ? .watching : .inconclusive) }
     if online && trialReached(link: link) { return .passed }
-    if fromTimeout && elapsed < trialSeconds { return .watching }
-    if !trialReached(link: link) { return fromTimeout ? .refused : .fellToPhone }
-    return elapsed >= trialSeconds ? .noInternet : .watching
+    let verdict: TrialVerdict
+    if fromTimeout && elapsed < trialSeconds { verdict = .watching }
+    else if !trialReached(link: link) { verdict = fromTimeout ? .refused : .fellToPhone }
+    else { verdict = elapsed >= trialSeconds ? .noInternet : .watching }
+    if verdict == .watching && fromTimeout && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds) {
+        return .inconclusive
+    }
+    return verdict
 }
 
 /// Where the Mac is while a Wi-Fi join is under trial.
@@ -507,18 +536,24 @@ enum TrialLink: Equatable, Sendable {
 }
 
 /// Classify the link for a Wi-Fi under trial.
-/// - After a join that went through, any associated link off the phone counts as the
-///   target, as before this change: the name can be unreadable, and Maxbar just asked
-///   for that network.
-/// - After a join that timed out, only the target itself counts: it needs the name and
-///   the saved security (`onSavedNetwork`). An open look-alike with the name, another
-///   network the user picked, and no link all mean the switch has not happened.
+/// - On a phone hotspot: `.phone`.
+/// - After a join that went through: off the phone counts as the target, with or without
+///   a link, as before this change (the name can be unreadable, and Maxbar just asked for
+///   that network); only a readable name that is NOT the target, or the target's name
+///   without its saved security, is another network.
+/// - After a join that timed out: only the target itself counts, proven by its name and
+///   saved security (`onSavedNetwork`). No link is `.none`; anything else, an unreadable
+///   name included, is another link.
 func trialLink(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: String?, target: String,
                onSavedNetwork: Bool) -> TrialLink {
     if onPhone { return .phone }
+    if !fromTimeout {
+        guard associated, let currentName else { return .target }
+        return currentName == target && onSavedNetwork ? .target : .otherLink
+    }
     if !associated { return .none }
-    if !fromTimeout { return .target }
-    return currentName == target && onSavedNetwork ? .target : .otherLink
+    let provenTarget = currentName == target && onSavedNetwork   // a timed-out join counts only on the proven target
+    return provenTarget ? .target : .otherLink
 }
 
 /// Whether the Mac is on the Wi-Fi under trial (trialLink).

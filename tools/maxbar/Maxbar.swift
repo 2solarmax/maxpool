@@ -279,8 +279,14 @@ func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
 /// try took and, when it fails, its answer(s). The network object comes from a scan for this name
 /// taken right before the try (rescanWiFi: only an access point that offers the saved
 /// network's security), and is used only while it still names it.
-func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String) -> String? {
+func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String,
+              gate: () -> JoinGate = { .go }) -> String? {
     var direct: String?
+    switch gate() {
+    case .cancel: route = "cancelled"; return kJoinCancelled
+    case .alreadyJoined: route = "already on it"; return nil
+    case .go: break
+    }
     if let network, network.ssid == ssid, let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) {
         do {
             try iface.associate(to: network, password: nil)
@@ -290,6 +296,14 @@ func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String) -> St
             let e = error as NSError
             direct = joinErrorText(e.code, e.localizedDescription)
             guard e.code != CWJoinError.timeout.rawValue else { route = "direct"; return direct }
+        }
+    }
+    // The direct try took a moment: read the user's choice again before the by-name route.
+    if direct != nil {
+        switch gate() {
+        case .cancel: route = "direct, then cancelled"; return kJoinCancelled
+        case .alreadyJoined: route = "direct, then already on it"; return nil
+        case .go: break
         }
     }
     route = direct == nil ? "by name" : "direct, then by name"
@@ -1209,11 +1223,13 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 var result = joinRetryingTransient(
                     attempts: attempts,
                     attempt: {
-                        // The rescan takes a moment, so the user's choice is read AFTER it,
-                        // right before anything is sent to macOS.
+                        // The rescan takes a moment, so the user's choice is read AFTER it, and
+                        // again before the by-name route: right before anything goes to macOS.
                         let network = rescanWiFi(named: ssid)
-                        guard !Task.isCancelled, !WiFiExclusionStore().contains(ssid) else { return kJoinCancelled }
-                        return joinWiFi(network: network, name: ssid, route: &route)
+                        return joinWiFi(network: network, name: ssid, route: &route, gate: {
+                            joinGate(cancelled: Task.isCancelled, excluded: WiFiExclusionStore().contains(ssid),
+                                     onTarget: onSavedNetwork(ssid), linkStop: path.retryStop(on: wifiPath()))
+                        })
                     },
                     pause: { Thread.sleep(forTimeInterval: kJoinRetryPauseSeconds) },
                     stillWanted: {
@@ -1260,7 +1276,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             if result.error != nil, let stop {
                 // .movedAway is any change of the link: another network, a new address, a VPN.
                 let why = stop == .movedAway ? "the Wi-Fi link changed" : "the Wi-Fi link could not be read"
-                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) stopped after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(why)\(result.error.map { " (\($0.prefix(120)))" } ?? "")")
+                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) stopped after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(why)\(result.error.map { " (\($0.prefix(400)))" } ?? "")")
                 bench(ssid, now: Date(), why: "was refused for now", kind: .refused)
                 // A failed join can knock the Mac off the phone. When we came from the
                 // phone and the Mac is not on some other network now, make sure it gets
@@ -1283,7 +1299,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     hotspotOnlineChecks = 0
                     return true
                 }
-                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) failed after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(160))")
+                log("Known Wi-Fi \(ssid) in range (\(reason)) but join (\(route)) failed after \(result.tries) tr\(result.tries == 1 ? "y" : "ies"): \(err.prefix(400))")
                 bench(ssid, now: Date(), why: result.transient ? "was refused for now" : "didn't join",
                       kind: result.transient ? .refused : .failed)
                 // A failed join can knock the Mac off the phone: make sure it gets back.
@@ -1428,20 +1444,22 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             if online && !onHotspot && !path.canVerifyTrial(source: probe.localAddress) {
                 log("Wi-Fi trial ended: online, probe not verified on Wi-Fi")
                 trialWiFi = nil
-            } else if trial.fromTimeout, !timeoutTrialMayStayPending(elapsed: now.timeIntervalSince(trial.began), trialSeconds: kWiFiTrialSeconds) {
-                log("\(trial.ssid): the timed-out join could not be judged in time; dropping it")
-                trialWiFi = nil
             } else {
                 let target = trial.ssid
-                let onTarget = trial.fromTimeout && path.networkName == target ? await offMain { onSavedNetwork(target) } : false
+                let onTarget = path.networkName == target ? await offMain { onSavedNetwork(target) } : false
                 let link = trialLink(fromTimeout: trial.fromTimeout, onPhone: onHotspot, associated: path.associated,
                                      currentName: path.networkName, target: target, onSavedNetwork: onTarget)
                 let reached = trialReached(link: link)
                 // A timed-out trial starts its internet trial when the Mac is first seen on the target.
                 if trial.fromTimeout, reached, !trial.reached { trialWiFi?.at = now; trialWiFi?.reached = true }
                 let since = reached && !trial.reached ? 0 : now.timeIntervalSince(trial.at)
-                switch trialDecision(link: link, online: online, elapsed: since,
+                switch trialDecision(link: link, online: online, elapsed: since, sinceBegan: now.timeIntervalSince(trial.began),
                                      trialSeconds: kWiFiTrialSeconds, fromTimeout: trial.fromTimeout) {
+                case .inconclusive:
+                    // Another network answers, or a timed-out join is still undecided at its
+                    // deadline: not a verdict on the target. No bench, nothing dialed.
+                    log("\(trial.ssid): the join could not be judged (\(link == .otherLink ? "another network is up" : "no verdict in time")); dropping it")
+                    trialWiFi = nil
                 case .watching:
                     break
                 case .passed:
@@ -1472,7 +1490,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 case .noInternet:
                     bench(trial.ssid, now: now)
                     trialWiFi = nil
-                    if trial.fromPhone && !trial.fromTimeout {
+                    if trial.fromPhone {
                         // We left a working phone for it: go back, whatever the mode,
                         // and keep trying until we're on it (one dial can fail).
                         returningToPhone = true
@@ -1490,21 +1508,20 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             joinAttempts = 0
             hotspotOutageLogged = false
             lastError = nil
-            // Back online off the phone: the Wi-Fi we benched at the outage works again.
-            if !onHotspot, let b = benchedCurrent {
-                benches.clear(b)
-                benchedCurrent = nil
-            }
             // Online over a saved Wi-Fi however the Mac got there (by hand, macOS's own
-            // auto-join): it works, so its backoff starts over and a later refusal is
-            // judged afresh. Only when the probe went out over the Wi-Fi itself and the
-            // link is that very saved network (benchMayReset): a look-alike with the name
-            // that macOS joined on its own must not reset the saved network's backoff.
+            // auto-join, or back on the network benched at an outage): it works, so its
+            // backoff starts over and a later refusal is judged afresh. Only when the probe
+            // went out over the Wi-Fi itself and the link is that very saved network
+            // (benchMayReset): a look-alike with the name, or another network, must not
+            // reset a saved network's backoff.
             if !onHotspot, let name = path.networkName,
                benchMayReset(onlineOverWiFi: path.canVerifyTrial(source: probe.localAddress), name: name,
                              isSavedNetwork: await offMain { onSavedNetwork(name) }, underTrial: trialWiFi != nil) {
                 benches.clear(name)
+                if benchedCurrent == name { benchedCurrent = nil }
             }
+            // Recovered on some other link: the network benched at the outage keeps its backoff.
+            if !onHotspot, let b = benchedCurrent, path.networkName != b { benchedCurrent = nil }
             // On the phone with internet: every ~60s look for Wi-Fi (not while a hand-join is fresh).
             if onHotspot, !handJoined, autoJoin, !manualJoining, trialWiFi == nil {
                 hotspotOnlineChecks += 1

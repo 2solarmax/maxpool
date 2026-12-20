@@ -103,12 +103,12 @@ jobs:
             'let n = (failures[.refused]?[ssid] ?? 0) + (failures[.failed]?[ssid] ?? 0) + 1' \
             'a refusal does not touch the no-internet count'
           run_mutant timed-out-join-judged-at-once "$H" \
-            'if fromTimeout && elapsed < trialSeconds { return .watching }' \
-            'if fromTimeout && elapsed < trialSeconds && link == .target { return .watching }' \
+            'if fromTimeout && elapsed < trialSeconds { verdict = .watching }' \
+            'if fromTimeout && elapsed < trialSeconds && link == .target { verdict = .watching }' \
             'still on the phone right after a timed-out join is not a verdict'
           run_mutant timed-out-join-redials-the-phone "$H" \
-            'if !trialReached(link: link) { return fromTimeout ? .refused : .fellToPhone }' \
-            'if !trialReached(link: link) { return .fellToPhone }' \
+            'else if !trialReached(link: link) { verdict = fromTimeout ? .refused : .fellToPhone }' \
+            'else if !trialReached(link: link) { verdict = .fellToPhone }' \
             'still on the phone when the trial runs out means the join was refused'
           run_mutant refused-network-gets-three-tries "$H" \
             'priorRefusals == 0 ? 3 : 1' \
@@ -132,12 +132,12 @@ jobs:
             'case .unknown: return true' \
             'a saved network whose security is unknown is never joined directly'
           run_mutant timed-out-join-reached-by-any-network "$H" \
-            'return currentName == target && onSavedNetwork ? .target : .otherLink' \
-            'return currentName == target && onSavedNetwork ? .target : (onSavedNetwork ? .target : .otherLink)' \
+            'let provenTarget = currentName == target && onSavedNetwork' \
+            'let provenTarget = onSavedNetwork' \
             'a timed-out join that ends on another network did not reach the target'
           run_mutant timed-out-join-reached-by-look-alike "$H" \
-            'return currentName == target && onSavedNetwork ? .target : .otherLink' \
-            'return currentName == target ? .target : .otherLink' \
+            'let provenTarget = currentName == target && onSavedNetwork' \
+            'let provenTarget = currentName == target' \
             'a timed-out join that ends on an open look-alike with the name did not reach the target'
           run_mutant timed-out-trial-clock-restarts "$H" \
             '!fromTimeout || justReached' \
@@ -170,6 +170,23 @@ jobs:
             'elapsed < timeoutTrialDeadline(trialSeconds: trialSeconds)' \
             'true' \
             'past its deadline a timed-out trial is retired on a poll that could not judge it'
+          run_mutant join-over-newer-choice "$H" \
+            'if let linkStop, linkStop != .joined { return .cancel }' \
+            '_ = linkStop' \
+            'no join is sent over a network someone else picked'
+          run_mutant deadline-drops-a-verdict "$H" \
+            'if verdict == .watching && fromTimeout && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds) {' \
+            'if fromTimeout && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds) {' \
+            'a timed-out join on the target with no internet for its whole trial is judged at the deadline'
+          run_mutant other-network-passes "$H" \
+            'return currentName == target && onSavedNetwork ? .target : .otherLink' \
+            'return currentName == target || !fromTimeout ? .target : .otherLink' \
+            'after a join that went through, a different readable network is not the target'
+          # A refused network must not be retried at every look: 8 tries an hour against 6.
+          run_mutant refusal-retried-every-look "$H" \
+            'let factor = transientJoin ? kWiFiRefusedBackoffFactor : 2' \
+            'let factor = 2.0' \
+            'a network macOS keeps refusing gets 6 tries in the first hour'
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists
