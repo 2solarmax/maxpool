@@ -843,9 +843,6 @@ function mergeScopedReadings(previous, readings) {
 export class AccountManager {
   constructor(accounts, switchThreshold = 0.90, schedulerOptions = {}, dependencies = {}) {
     this.scheduler = { ...DEFAULT_SCHEDULER, ...schedulerOptions };
-    for (const key of ['safetyMaxActivePerAccount', 'safetyMaxGlobalActive']) {
-      this.scheduler[key] = Math.min(DEFAULT_SCHEDULER[key], Number(this.scheduler[key]) || DEFAULT_SCHEDULER[key]);
-    }
     // A config written by an older default carries 0.999 — the bench that stalled resets
     // (owner 2026-11-28). It reads as the limit; any other operator value stands.
     if (this.scheduler.weeklyExhaustedThreshold === LEGACY_WEEKLY_EXHAUSTED_DEFAULT) {
@@ -4500,15 +4497,21 @@ export class AccountManager {
   _restoreLimit(row, entry, now) {
     const state = importLimit(entry, now);
     if (!state || row.remote || row.inFlight || isClaudeAccount(row)) return;
-    row.adaptiveLimit = state;
-    if (row.type !== 'provider') return;
+    // A takeover can restore a snapshot taken before the outgoing worker's last cut, so this
+    // worker's newer observation wins for the limit itself. The bench that snapshot carries
+    // is absolute and still applies.
+    const live = row.adaptiveLimit;
+    const newer = Boolean(live?.lastDecreaseAt != null && (state.lastDecreaseAt == null || live.lastDecreaseAt > state.lastDecreaseAt));
+    if (row.type !== 'provider') {
+      if (!newer) row.adaptiveLimit = state;
+      return;
+    }
     const streakAt = Number.isSafeInteger(entry.streakAt) && entry.streakAt <= now + 60_000 ? entry.streakAt : state.lastRefusalAt;
     if (streakAt != null) {
       row.providerRateLimitAt = streakAt;
       row.providerRateLimitStreak = Math.min(64, Math.max(0, Math.floor(Number(entry.streak) || 0)));
     }
-    if (state.lastRefusalAt == null) return;
-    if (Number.isSafeInteger(entry.benchUntil) && entry.benchUntil > now
+    if (state.lastRefusalAt != null && Number.isSafeInteger(entry.benchUntil) && entry.benchUntil > now
       && entry.benchUntil <= now + 86400_000 && row.status !== 'error') {
       row.status = 'throttled';
       row.lastError = 'rate_limited';
@@ -4520,6 +4523,8 @@ export class AccountManager {
           otherUntil: Number.isSafeInteger(otherUntil) ? otherUntil : null };
       }
     }
+    if (newer) return;
+    row.adaptiveLimit = state;
   }
 
   // The outgoing worker's final snapshot supersedes the boot snapshot. Rows

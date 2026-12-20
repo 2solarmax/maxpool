@@ -98,7 +98,7 @@ test('adaptive limits end to end: Kimi learns its limit; a z.ai capacity drop se
   function wave(z, k) {
     const work = Promise.all(Array.from({ length: z + k }, async (_, i) => {
       const provider = i < z ? 'zai' : 'kimi';
-      const session = `fixture-${provider}-${id++ % 30}`;
+      const session = `fixture-${provider}-${id++}`;
       const res = await fetch(`${proxy}/v1/messages`, {
         method: 'POST', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]),
         headers: { 'content-type': 'application/json', 'x-api-key': 'fixture', 'x-maxpool-profile': 'all',
