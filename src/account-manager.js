@@ -2351,6 +2351,7 @@ export class AccountManager {
     if (this._providerCapStale(account, now)) {
       account.providerCap = null;
       account.providerCapAt = null;
+      account.providerCapBurstUntil = null;
     }
   }
 
@@ -7423,9 +7424,14 @@ export class AccountManager {
         // limit the burst's first refusal taught. Each refused request leaves before the next
         // refusal is read, so following the in-flight count stepped one burst of six refusals
         // 5 -> 4 -> 3 -> 2 -> 1 and held the row at one request for an hour (2026-12-20).
-        const sameBurst = account.providerCap && account.status === 'throttled' && account.rateLimitedUntil > now;
-        if (!sameBurst) account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
-        account.providerCapAt = now;
+        // The bench a counted refusal put the row on ends no later than the one running now: a
+        // later refusal is a new burst (or a bench from another cause, which teaches nothing).
+        const sameBurst = account.providerCap && account.providerCapBurstUntil >= now && account.rateLimitedUntil > now;
+        if (!sameBurst) {
+          account.providerCap = Math.max(1, (account.inFlight || 0) - 1);
+          account.providerCapAt = now;
+          account.providerCapBurstUntil = account.rateLimitedUntil > now ? account.rateLimitedUntil : now + benchSeconds * 1000;
+        }
       }
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
         benchSeconds = Math.max(retryAfter, Math.ceil((account.rateLimitedUntil - now) / 1000));
