@@ -1,10 +1,9 @@
 // Local admission counts requests, not their scoring weights. Start is the initial
 // recovery target; only a successful extra lease can establish a higher one.
 // A refusal moves the working limit, never the high-water mark. No timer sends work.
-// The limit is a hard admission gate only for an hour after the account refused for being
-// too busy (gateMs). Before that, and an hour after the last such refusal, ordinary
-// admission is what it was before the limit existed: only the hard per-account cap (50)
-// and an explicitly configured ceiling stop it, so no request waits that did not before.
+// A counted refusal gates admission for an hour. If an extra trial is refused, keep
+// the learned limit enforced until a successful trial, admitting only one extra lease
+// when the backoff is due. Otherwise only the hard cap and any configured ceiling apply.
 import { createHash } from 'node:crypto';
 
 export const LIMIT_MODES = Object.freeze(['adaptive', 'off']);
@@ -19,10 +18,6 @@ export const LIMIT_DEFAULTS = Object.freeze({
   trialEveryMs: 30 * 60_000,
   trialJitterMs: 10 * 60_000,
   trialBackoffMs: Object.freeze([60, 120, 240].map(m => m * 60_000)),
-  // How long a cut record is kept: the pool's 30 s matching window plus a margin for a
-  // reply that is still in flight when the window closes (never longer: a cut that was
-  // not shown to be the provider's in time is the account's own and stays).
-  cutRecordMs: 35 * 1_000,
   // Sticky busy wait (Mac side): a warm conversation waits for its busy account only when
   // the expected wait for a slot is shorter than what moving costs. moveBaseMs is the
   // measured extra first-byte time of a move (2026-11-19); moveColdMsPerKB prices the
@@ -104,10 +99,7 @@ export function trialJitterMs(name) {
 
 export function newLimitState(now) {
   return { value: null, provenLimit: null, firstUseAt: now, lastDecreaseAt: null, lastRefusalAt: null,
-    lastTrialAt: null, trialFailures: 0, decreaseSeq: 0, usedOk: 0,
-    // Which incident the last counted refusal belonged to (never saved: a restored state
-    // matches no cut record, so nothing learned before a restart is ever undone).
-    refusalId: null };
+    lastTrialAt: null, trialFailures: 0, decreaseSeq: 0, usedOk: 0 };
 }
 
 /** Clamp a learned value into the bounds in force (a changed start or ceiling applies at once). */
@@ -126,9 +118,10 @@ export function provenLimitOf(state, b) {
   return Math.max(inBounds(state?.provenLimit, b, b.start), b.start);
 }
 
-/** Is the limit a hard gate now: did the account refuse for being too busy in the last hour? */
+/** Gate on a recent counted refusal or an outstanding refused-trial backoff. */
 export function limitGated(state, now) {
-  return state?.lastRefusalAt != null && now - state.lastRefusalAt < LIMIT_DEFAULTS.gateMs;
+  return (state?.trialFailures > 0)
+    || (state?.lastRefusalAt != null && now - state.lastRefusalAt < LIMIT_DEFAULTS.gateMs);
 }
 
 // Only the regular interval is jittered. A refused trial waits exactly 60/120/240
@@ -152,8 +145,6 @@ export function applyRefusal(state, b, { inFlight, factor, now, sameBurst, seq, 
     return { from, to: from, decreased: false, trialFailed: true };
   }
   if (sameBurst) return { from, to: from, decreased: false, trialFailed: false };
-  // A fresh incident (the gate had lifted) starts a fresh trial schedule: 30 min + jitter.
-  if (!gated) state.trialFailures = 0;
   const others = Math.max(0, (Number(inFlight) || 0) - 1);
   const to = Math.max(b.floor, Math.floor(Math.min(from, others) * factor));
   state.provenLimit = provenLimitOf(state, b);
@@ -161,22 +152,6 @@ export function applyRefusal(state, b, { inFlight, factor, now, sameBurst, seq, 
   state.lastDecreaseAt = now;
   state.decreaseSeq = seq;
   return { from, to: currentLimit(state, b), decreased: true, trialFailed: false };
-}
-
-// A refusal of ambiguous meaning is cut like an account one, on the chance that it is the
-// account's own limit. When the pool then shows it was the provider's (the same fingerprint
-// on a second account, or the same 529 on every eligible one), the cut is undone: the
-// fields that refusal changed go back to what they were, and the working limit comes back
-// to what the cut started from or stays above it (growth under the cut was still earned).
-// Only the account's LATEST refusal can be undone: a record whose incident is not the
-// state's current one belongs to an earlier incident, and a later refusal keeps its cut.
-export function undoCut(cut) {
-  const state = cut.account.adaptiveLimit;
-  if (cut.undone || state == null || state.refusalId !== cut.id) return;
-  Object.assign(state, cut.before);
-  state.value = Math.max(cut.from, state.value ?? 0);
-  state.provenLimit = Math.max(cut.from, state.provenLimit ?? 0);
-  cut.undone = true;
 }
 
 // Estimate uncached bytes from the fraction of input not read from cache.

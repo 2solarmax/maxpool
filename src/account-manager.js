@@ -41,7 +41,7 @@ import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings } from './routing-settings.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
-  latencyHold, trialDueAt, exportLimit, importLimit, limitGated, undoCut,
+  latencyHold, trialDueAt, exportLimit, importLimit, limitGated,
   ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES, LIMIT_DEFAULTS,
 } from './adaptive-limit.js';
 
@@ -594,6 +594,9 @@ const PROVIDER_429_STREAK_FORGET_MS = 60 * 60 * 1000;
 const PROVIDER_CAP_FORGET_MS = 60 * 60 * 1000;
 // How long a parsed routing.limits block is reused before the live config is read again.
 const LIMITS_CONFIG_TTL_MS = 1_000;
+// How long ambiguous 429s with the same fingerprint match across accounts (and how long a
+// deferred Claude refusal waits before it may be learned).
+const AMBIGUOUS_RATE_LIMIT_WINDOW_MS = 30_000;
 function clampRetryAfterSeconds(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 60;
@@ -889,8 +892,9 @@ export class AccountManager {
     this._leaseSeq = 0;
     // The one trial in flight per limit family (claude / zai / kimi / codex): family → lease.
     this._limitTrials = new Map();
-    this._refusalSeq = 0;
-    this._ambiguousCuts = [];
+    this._scheduleObservation = dependencies.scheduleObservation ?? setTimeout;
+    this._pendingRefusals = new Map(); // one in-memory observation and timer per Claude account
+    this._claudePressureAt = -Infinity;
     this.perPerson = new PerPersonRouter({
       getAccounts: () => this.accounts,
       seedUse: () => new Map([...this.callerWindowStats()].map(([n, w]) => [n, w?.d7?.req || 0])),
@@ -1052,6 +1056,7 @@ export class AccountManager {
    * single-use refresh token — that's the lease holder's job).
    */
   setWriterLease(held) {
+    if (this.writerLease !== Boolean(held)) this._cancelPendingRefusals();
     this.writerLease = Boolean(held);
   }
 
@@ -1345,6 +1350,10 @@ export class AccountManager {
     // depth this request made, which says whether it used the account's whole limit.
     const lease = { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt,
       seq: ++this._leaseSeq, depthAtStart: account.inFlight };
+    if (isClaudeAccount(account) && !account.remote) {
+      account.lastAdaptiveLeaseSeq = lease.seq;
+      this._cancelPendingRefusal(account);
+    }
     // Selection and booking are synchronous: the trial pass names its pick, and the trial
     // and its family's slot are booked here in the same step. Start the clock on real traffic.
     const limit = this.accountLimit(account);
@@ -1864,6 +1873,7 @@ export class AccountManager {
       }
     }
     const account = lease.account;
+    if (outcome.error === 'request_shape_refused') this._cancelPendingRefusal(account);
     this._limitTrialEnd(account, lease);
 
     const depthBefore = account.activeWeight;
@@ -1936,6 +1946,12 @@ export class AccountManager {
       account.requestFaultEscalated = false;
       account.softCooldownUntil = null;
       account.providerRateLimitStreak = 0;
+      if (!account.remote && isClaudeAccount(account) && this._isRealInference(lease, outcome)) {
+        const now = Date.now();
+        for (const [other, pending] of this._pendingRefusals) {
+          if (other !== account && now >= pending.at && now < pending.deadline) pending.siblingServed = true;
+        }
+      }
       this._limitNoteSuccess(account, lease, outcome);
       account.lastStatus = outcome.status || account.lastStatus;
       account.lastResponseMs = Date.now() - lease.startedAt;
@@ -2512,6 +2528,7 @@ export class AccountManager {
     this.upstreamThrottle.count++;
     this.upstreamThrottle.lastAt = Date.now();
     console.log(`[Maxpool] Anthropic upstream temporarily limiting requests for ${retryAfter}s; pausing Claude routes`);
+    this._noteSharedPressure(this.upstreamThrottle.lastAt);
   }
 
   clearUpstreamThrottle(reason = 'recovered') {
@@ -2560,15 +2577,14 @@ export class AccountManager {
     this.upstreamThrottle.reason = reason;
     this.upstreamThrottle.probeInFlight = false;
     this.upstreamThrottle.lastAt = Date.now();
+    this._noteSharedPressure(this.upstreamThrottle.lastAt);
     console.log(`[Maxpool] Anthropic recovery probe failed (${this.upstreamThrottle.failedProbes}/${MAX_FAILED_PROBES}); retrying in ${retryAfter}s (${reason})`);
   }
 
   noteAmbiguousRateLimit(accountIndex, fingerprint, _retryAfterSeconds) {
     if (!fingerprint) return false;
     const now = Date.now();
-    const windowMs = 30_000;
-    // Cut records outlive the matching window by a margin only (adaptive-limit.js).
-    this._ambiguousCuts = this._ambiguousCuts.filter(cut => now - cut.cutAt < LIMIT_DEFAULTS.cutRecordMs);
+    const windowMs = AMBIGUOUS_RATE_LIMIT_WINDOW_MS;
     for (const [key, incident] of this.ambiguousRateLimits) {
       if (now - incident.lastAt > windowMs) this.ambiguousRateLimits.delete(key);
     }
@@ -2577,10 +2593,15 @@ export class AccountManager {
       accounts: new Set(),
       firstAt: now,
       lastAt: now,
+      replies: 0,
     };
     incident.accounts.add(accountIndex);
     incident.lastAt = now;
+    incident.replies++;
     this.ambiguousRateLimits.set(fingerprint, incident);
+    for (const [account, pending] of this._pendingRefusals) {
+      if (pending.incident !== incident) this._cancelPendingRefusal(account);
+    }
     if (incident.accounts.size < 2) return false;
 
     for (const index of incident.accounts) {
@@ -2597,10 +2618,8 @@ export class AccountManager {
       account.provisionalRateLimitFingerprint = null;
     }
     // The same fingerprint on two accounts is the provider refusing, not either account:
-    // the limit cuts it caused are not this account's either (adaptive-limit.js).
-    for (const cut of this._ambiguousCuts) {
-      if (cut.fingerprint === fingerprint) undoCut(cut);
-    }
+    // nothing a deferred observation on either may learn from.
+    this._noteSharedPressure(now);
     this.ambiguousRateLimits.delete(fingerprint);
     return true;
   }
@@ -4241,6 +4260,10 @@ export class AccountManager {
       if (!account.remote) this.routingCapacity.markUnavailable(this._localCacheKeys(account)[0]);
     }
     account.enabled = Boolean(enabled);
+    if (!enabled) {
+      this._cancelPendingRefusal(account);
+      account.lastAdaptiveLeaseSeq = null;
+    }
     if (!enabled && account.name === this.preferredAccountName) {
       this.setRoutingMode('automatic');
     }
@@ -4277,6 +4300,7 @@ export class AccountManager {
     const live = this._limitsSource?.();
     const cfg = sanitizeLimitsConfig(live ?? this.scheduler.limits);
     this._limitsCache = { at: now, cfg };
+    if (cfg.mode !== 'adaptive') this._cancelPendingRefusals();
     return cfg;
   }
 
@@ -4312,8 +4336,7 @@ export class AccountManager {
     return this._limitGated(account, now) ? learned : Math.max(learned, b.start);
   }
 
-  /** Is the limit a hard admission gate now (the account refused for being too busy in
-   *  the last hour)? Before that and after it, admission is as before the limit existed. */
+  /** A recent refusal or an outstanding failed trial makes the learned depth binding. */
   _limitGated(account, now = Date.now()) {
     return limitGated(account?.adaptiveLimit, now);
   }
@@ -4346,8 +4369,8 @@ export class AccountManager {
     return scale === 1 ? Math.max(1, Math.ceil(base)) : Math.max(1, Math.ceil(base * scale));
   }
 
-  // The working limit is a gate only within an hour of a "too many at once" refusal
-  // (owner 2026-12-20: no added waits). Otherwise only an owner-configured ceiling is.
+  // Hold the learned depth during recovery or a refused trial’s backoff. Otherwise
+  // only an explicit ceiling constrains admission below the safety caps.
   _capFull(account, now = Date.now()) {
     if (this._limitsAdaptive()) {
       const limit = this.accountLimit(account, now);
@@ -4378,7 +4401,8 @@ export class AccountManager {
    *  bench a counted refusal put it on. A trial's own refusal counts a trial failure and
    *  leaves the limit where it is. */
   _limitNoteRefusal(account, options, now = Date.now()) {
-    if (account.remote || !this._limitsAdaptive() || !this._limitSignalOf(account, options)) return false;
+    if (account.remote || !this._limitsAdaptive()) return false;
+    if (!this._limitSignalOf(account, options)) return false;
     const cfg = this._limitsConfig(now);
     const b = this._limitBounds(account);
     const prior = account.adaptiveLimit;
@@ -4390,28 +4414,10 @@ export class AccountManager {
     const sameBurst = seq != null
       ? seq <= s.decreaseSeq
       : Boolean(s.burstUntil && s.burstUntil > benchNow && account.status === 'throttled' && account.rateLimitedUntil > benchNow);
-    // A 529 belongs to one retry chain; ambiguous 429s match across requests.
-    const cuts = options.incident ? (options.incident.cuts ??= []) : this._ambiguousCuts;
-    const fingerprint = options.fingerprint;
-    const previous = fingerprint && cuts.findLast(c => !c.undone && c.id === s.refusalId && c.fingerprint === fingerprint && c.account === account);
-    // What this refusal is about to change, so a promotion can put it back.
-    const before = fingerprint && !previous ? {
-      lastRefusalAt: s.lastRefusalAt, lastDecreaseAt: s.lastDecreaseAt, decreaseSeq: s.decreaseSeq,
-      burstUntil: s.burstUntil, lastTrialAt: s.lastTrialAt, trialFailures: s.trialFailures, usedOk: s.usedOk,
-    } : null;
     if (options.lease?.trial) s.lastTrialAt = options.lease.startedAt;
     const r = applyRefusal(s, b, {
       inFlight: account.inFlight, factor: cfg.decreaseFactor, now, sameBurst, seq: this._leaseSeq, trial: Boolean(options.lease?.trial), gated,
     });
-    // Every counted refusal is a new incident on this account, even in the same millisecond
-    // or lease burst as the one before: an older record can then no longer match it. The
-    // exception is another reply of the same fingerprint still belonging to the recorded
-    // incident, which only refreshes that record's time.
-    if (previous) previous.cutAt = now;
-    else {
-      s.refusalId = ++this._refusalSeq;
-      if (fingerprint && r.decreased) cuts.push({ fingerprint, account, cutAt: now, from: r.from, to: r.to, undone: false, id: s.refusalId, before });
-    }
     const code = options.providerCode != null && /^\d{1,8}$/.test(String(options.providerCode)) ? ` code ${options.providerCode}` : '';
     if (r.trialFailed) {
       console.log(`[Maxpool] Account "${account.name}" limit ${r.from} (trial beyond it refused; next trial in ${Math.round((trialDueAt(s, account.name) - now) / 60_000)} min)`);
@@ -4419,6 +4425,75 @@ export class AccountManager {
       console.log(`[Maxpool] Account "${account.name}" limit ${r.from} → ${r.to} (refused at ${account.inFlight} in flight${code})`);
     }
     return true;
+  }
+
+  _isRealInference(lease, outcome) {
+    if (!isInference(lease.requestInfo)) return false;
+    const trace = lease.requestInfo?._service;
+    return Boolean(trace.answer && !trace.rejected && trace.terminal === 'completed' && !trace.denied
+      && !outcome.refusal && !outcome.error && outcome.status >= 200 && outcome.status < 300);
+  }
+
+  _cancelPendingRefusal(account) {
+    const pending = this._pendingRefusals.get(account);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this._pendingRefusals.delete(account);
+  }
+
+  _cancelPendingRefusals() {
+    for (const account of this._pendingRefusals.keys()) this._cancelPendingRefusal(account);
+  }
+
+  _noteSharedPressure(now) {
+    this._claudePressureAt = now;
+    this._cancelPendingRefusals();
+  }
+
+  /** Observe before releasing the lease. The incident log still owns cooldown and
+   * promotion. This path retains only scalar lease observations, never a request. */
+  _observeClaudeRefusal(account, options, now = Date.now()) {
+    if (account.remote || !isClaudeAccount(account)) return;
+    const { fingerprint, deferLearning: observed, lease } = options;
+    const incident = this.ambiguousRateLimits.get(fingerprint);
+    if (!observed || incident?.replies !== 1 || lease?.account !== account || !isInference(lease.requestInfo)
+      || !account.enabled || !this.writerLease || !this._limitsAdaptive()
+      || now - this._claudePressureAt <= AMBIGUOUS_RATE_LIMIT_WINDOW_MS || this.upstreamThrottle.until) {
+      this._cancelPendingRefusal(account);
+      return;
+    }
+    // A competing ambiguous incident makes either explanation unsafe to learn from.
+    for (const other of this.ambiguousRateLimits.values()) {
+      if (other !== incident && now - other.lastAt <= AMBIGUOUS_RATE_LIMIT_WINDOW_MS) {
+        this._cancelPendingRefusals();
+        return;
+      }
+    }
+    const state = account.adaptiveLimit;
+    if (observed.depth < 2 || !Number.isInteger(observed.seq) || observed.seq !== account.lastAdaptiveLeaseSeq
+      || lease.seq > observed.seq || lease.seq <= (state?.decreaseSeq ?? 0)) return;
+    const observation = { incident, at: now, deadline: now + AMBIGUOUS_RATE_LIMIT_WINDOW_MS,
+      depth: observed.depth, seq: observed.seq, state, decreaseSeq: state?.decreaseSeq, siblingServed: false,
+      trialStartedAt: lease.trial ? lease.startedAt : null };
+    observation.timer = this._scheduleObservation(() => this._resolvePendingRefusal(account, observation), AMBIGUOUS_RATE_LIMIT_WINDOW_MS);
+    observation.timer.unref?.();
+    this._pendingRefusals.set(account, observation);
+  }
+
+  _resolvePendingRefusal(account, observation) {
+    if (this._pendingRefusals.get(account) !== observation) return;
+    this._pendingRefusals.delete(account);
+    const now = Date.now();
+    const { incident, at, deadline, depth, seq, state, decreaseSeq, siblingServed, trialStartedAt } = observation;
+    if (now < deadline || !siblingServed || !this._limitsAdaptive() || !account.enabled || account.remote
+      || !isClaudeAccount(account) || this.accounts[account.index] !== account || account.status === 'error'
+      || account.lastAdaptiveLeaseSeq !== seq || account.adaptiveLimit !== state || state?.decreaseSeq !== decreaseSeq
+      || incident.replies !== 1 || this._claudePressureAt >= at) return;
+    const s = this._limitState(account);
+    if (trialStartedAt != null) s.lastTrialAt = trialStartedAt;
+    const r = applyRefusal(s, this._limitBounds(account), { inFlight: depth, factor: this._limitsConfig(now).decreaseFactor,
+      now: at, sameBurst: false, seq, trial: trialStartedAt != null, gated: limitGated(s, at) });
+    console.log(`[Maxpool] Account "${account.name}" limit ${r.from} → ${r.to} (refused at ${depth} in flight; isolated 429)`);
   }
 
   /** A served request: one step of growth after `limit` requests that used the limit, once
@@ -4430,10 +4505,7 @@ export class AccountManager {
    *  cut-off stream never grow a limit or promote a trial. */
   _limitNoteSuccess(account, lease, outcome = {}) {
     if (account.remote || !this._limitsAdaptive()) return;
-    if (!isInference(lease.requestInfo) || !account.adaptiveLimit) return;
-    const trace = lease.requestInfo?._service;
-    if (!trace.answer || trace.rejected || trace.terminal !== 'completed' || trace.denied || outcome.refusal || outcome.error
-      || !(outcome.status >= 200 && outcome.status < 300)) return;
+    if (!account.adaptiveLimit || !this._isRealInference(lease, outcome)) return;
     if (lease.trial) account.adaptiveLimit.lastTrialAt = lease.startedAt;
     const grew = applySuccess(account.adaptiveLimit, this._limitBounds(account), lease, Date.now(), this._limitsConfig().latencyHoldRatio);
     if (grew != null) console.log(`[Maxpool] Account "${account.name}" limit ${grew - 1} → ${grew} (${lease.trial ? 'trial served' : 'used in full'})`);
@@ -4452,7 +4524,7 @@ export class AccountManager {
 
   _limitTrialOpen(account, now = Date.now()) {
     const s = account.adaptiveLimit;
-    if (!s || account.remote || !limitGated(s, now) || !this._limitTrialSlotFree(account)) return false;
+    if (!s || account.remote || this._pendingRefusals.has(account) || !limitGated(s, now) || !this._limitTrialSlotFree(account)) return false;
     const b = this._limitBounds(account);
     const limit = currentLimit(s, b);
     return limit < b.ceiling && limit >= Math.max(b.start, provenLimitOf(s, b))
@@ -4523,6 +4595,7 @@ export class AccountManager {
   _restoreLimit(row, entry, now) {
     const state = importLimit(entry, now);
     if (!state || row.remote || row.inFlight) return;
+    this._cancelPendingRefusal(row);
     // Boot and takeover read separate snapshots. Order cuts and provider refusals
     // independently: a quota refusal can extend a bench without cutting the limit.
     const live = row.adaptiveLimit;
@@ -7799,6 +7872,7 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account) return;
     const retryAfter = clampRetryAfterSeconds(retryAfterSeconds);
+    this._observeClaudeRefusal(account, options);
 
     // Model-scoped rate-limit: a per-model weekly cap (e.g. Fable) rejected this
     // request while the account's UNIFIED quota is healthy. Record ONLY the scoped
@@ -7967,12 +8041,12 @@ export class AccountManager {
     console.log(`[Maxpool] Account "${account.name}" cooling down for ${Math.ceil(cooldown / 1000)}s after ${reason}`);
   }
 
-  markProvisionalUpstreamFailure(accountIndex, status, fingerprint, retryAfterSeconds = 10, incident, lease) {
+  markProvisionalUpstreamFailure(accountIndex, status, fingerprint, retryAfterSeconds = 10) {
     const account = this.accounts[accountIndex];
     if (!account) return;
-    if (status === 529 && incident && lease) {
-      this._limitNoteRefusal(account, { limitSignal: true, fingerprint, incident, lease });
-    }
+    // A 529 (or an explicit shared 429) is the provider's overload, never one account's
+    // depth: it cools the account as before and ends every deferred observation.
+    this._noteSharedPressure(Date.now());
     const retryAfter = Math.min(clampRetryAfterSeconds(retryAfterSeconds), 30);
     account.provisionalUpstreamUntil = Math.max(
       account.provisionalUpstreamUntil || 0,
@@ -7985,8 +8059,7 @@ export class AccountManager {
     console.log(`[Maxpool] Account "${account.name}" returned HTTP ${status}; trying another Claude account and retrying this one in ${retryAfter}s`);
   }
 
-  clearProvisionalUpstreamFailures(fingerprint, accountIndexes, cuts = []) {
-    for (const cut of cuts) undoCut(cut);
+  clearProvisionalUpstreamFailures(fingerprint, accountIndexes) {
     for (const index of accountIndexes) {
       const account = this.accounts[index];
       if (!account || account.provisionalUpstreamFingerprint !== fingerprint) continue;
@@ -8186,6 +8259,8 @@ export class AccountManager {
     if (!account || account.type !== 'oauth') return;
 
     const target = { ...account };
+    this._cancelPendingRefusal(account);
+    account.lastAdaptiveLeaseSeq = null;
     account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
     account.expiresAt = expiresAt;
@@ -8282,6 +8357,10 @@ export class AccountManager {
     const nextCredential = acctData.accessToken || acctData.authToken || acctData.apiKey || account.credential;
     const nextUpstream = acctData.upstream || account.upstream;
     const changed = nextCredential !== account.credential || nextUpstream !== account.upstream;
+    if (changed) {
+      this._cancelPendingRefusal(account);
+      account.lastAdaptiveLeaseSeq = null;
+    }
 
     account.type = acctData.type || account.type;
     account.provider = acctData.provider || account.provider;
@@ -8490,6 +8569,7 @@ export class AccountManager {
     if (index < 0 || index >= this.accounts.length) return;
     const removed = this.accounts[index];
     if (removed.inFlight > 0) return false;
+    this._cancelPendingRefusal(removed);
     const removedName = removed.name;
     // A later account under the same name must start clean (finding 10). Mirrors
     // never claimed, so only local rows carry claim state.

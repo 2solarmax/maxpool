@@ -259,52 +259,51 @@ test('trial: due 30 min + the account\'s jitter after the last refusal (not at 2
   assert.equal(st(am).trialDueAt, t0 + 30 * MIN + jitter + 30 * MIN + jitter, 'the next one is 30 min + jitter after this one');
 });
 
-test('trial refused: the limit stays at the proven level, the next trial waits 60/120/240 min, and the gate lifts after the hour', () => {
-  const { am, clock } = manager([glm('glm-a')]);
-  const a = am.accounts[0];
+test('refused trials keep admission gated until one real trial succeeds, with 60/120/240/240 min between attempts', () => {
+  const row = () => glm('glm-a');
+  const { am, clock } = manager([row()]);
   const t0 = clock.now;
-  am.restoreLimitState({ 'glm-a': { limit: 6, provenLimit: 6, lastRefusalAt: t0, trialFailures: 0 } });
   const jitter = trialJitterMs('glm-a');
-  const attempt = () => {
-    readmit(a);
-    const held = lease(am, 6);
-    const extra = am.acquireAccount(ri());
-    return { held, extra };
-  };
-  const release = ({ held, extra }) => { for (const l of [...held, ...(extra ? [extra] : [])]) drop(am, l); };
+  am.restoreLimitState({ 'glm-a': { limit: 6, provenLimit: 6, lastRefusalAt: t0 } });
   clock.now = t0 + 30 * MIN + jitter;
-  let r = attempt();
-  assert.ok(r.extra?.trial, 'fixture: the trial runs at 30 min + jitter');
-  const refusedAt = clock.now;
-  refuse(am, 0, r.extra, { providerCode: '1302' });
-  r.extra = null;
-  release(r);
-  assert.deepEqual([st(am).learned, st(am).provenLimit, st(am).trialFailures], [6, 6, 1], 'a refused trial: limit and proven level stay');
-  assert.equal(st(am).trialDueAt, refusedAt + 60 * MIN, 'the next trial waits 60 min from the refusal (no jitter)');
-  clock.now = refusedAt + 60 * MIN - 1;
-  r = attempt();
-  assert.equal(r.extra, null, 'one ms before: the gate holds and no trial runs');
-  release(r);
-  clock.now = refusedAt + 60 * MIN;
-  r = attempt();
-  assert.ok(r.extra, 'an hour after the refusal the gate has lifted: a seventh request is admitted');
-  assert.equal(r.extra.trial, undefined, 'as an ordinary request, not a trial');
-  assert.equal(st(am).lastTrialAt, refusedAt, 'no trial was booked');
-  release(r);
-  // The later backoff steps (the gate lifts before they are reached; status shows them).
-  for (const [failures, waitMin] of [[2, 120], [3, 240], [4, 240]]) {
-    const m = manager([glm('glm-a')]);
-    const at = m.clock.now;
-    m.am.restoreLimitState({ 'glm-a': { limit: 6, provenLimit: 6, lastRefusalAt: at, lastTrialAt: at, trialFailures: failures } });
-    assert.equal(st(m.am).trialDueAt, at + waitMin * MIN, `${failures} refused trials: the next waits ${waitMin} min`);
+  let active = am;
+  let held = lease(active, 6);
+  let trial = active.acquireAccount(ri());
+  assert.equal(trial?.trial?.base, 6, 'fixture: the initial trial runs at 30 min + jitter');
+
+  for (const [i, waitMin] of [60, 120, 240, 240].entries()) {
+    const refusedAt = clock.now;
+    const due = refusedAt + waitMin * MIN;
+    refuse(active, 0, trial, { providerCode: '1302' });
+    for (const l of held) drop(active, l);
+    if (i === 1) {
+      const saved = JSON.parse(JSON.stringify(active.exportLimitState()));
+      clock.now += 75 * MIN; // Restart after the ordinary one-hour gate would have lifted.
+      active = manager([row()]).am;
+      active.restoreLimitState(saved);
+      assert.equal(concurrentNow(active), 6, 'the restored backoff still gates admission');
+    }
+    assert.deepEqual([st(active).learned, st(active).provenLimit, st(active).trialFailures, st(active).trialDueAt],
+      [6, 6, i + 1, due], `${i + 1} refusals: same limit, next trial in ${waitMin} min`);
+    clock.now = due - 1;
+    ok(active, lease(active, 1)[0]);
+    held = lease(active, 6);
+    assert.equal(active.acquireAccount(ri()), null, `${waitMin} min minus 1 ms: even after an ordinary answer, no extra slot`);
+    assert.equal(st(active).lastTrialAt, refusedAt, 'no trial was booked early');
+    clock.now = due;
+    trial = active.acquireAccount(ri());
+    assert.equal(trial?.trial?.base, 6, `${waitMin} min exactly: the extra lease must be a trial`);
+    assert.equal(active.accounts[0].inFlight, 7);
+    assert.equal(active.acquireAccount(ri()), null, 'no second extra lease while the trial runs');
   }
-  // A fresh burst after the gate lifted starts a fresh schedule: 30 min + jitter after it.
-  clock.now = refusedAt + 2 * HOUR;
-  const six = lease(am, 6);
-  refuse(am, 0, six[0], { providerCode: '1302' });
-  for (const l of six.slice(1)) drop(am, l);
-  assert.equal(st(am).trialFailures, 0, 'the refused-trial backoff belongs to the incident that lifted');
-  assert.equal(st(am).trialDueAt, clock.now + 30 * MIN + jitter);
+
+  ok(active, trial);
+  for (const l of held) drop(active, l);
+  const s = st(active);
+  assert.deepEqual([s.learned, s.provenLimit, s.trialFailures, s.gated], [7, 7, 0, false],
+    'a real trial answer raises the limit and clears the backoff after the ordinary gate expired');
+  assert.equal(s.trialDueAt, clock.now + 30 * MIN + jitter);
+  assert.equal(concurrentNow(active, 12), 12, 'ordinary admission is restored');
 });
 
 test('a refused trial does not cut the limit; a refusal of the proven level itself still does', () => {
@@ -329,9 +328,9 @@ test('a refused trial does not cut the limit; a refusal of the proven level itse
 
 // ── Claude: the same rule ───────────────────────────────────────────────────────────────
 // The serving path decides what a Claude refusal means (concurrencyRefusal, below); the
-// manager then applies the one rule. A refusal that means "too many at once for THIS
-// account" lowers the limit exactly as a z.ai or Kimi one does.
-test('a Claude 429 with account scope and no quota exhaustion lowers the limit by the same rule, gates admission for an hour, and never adds a wait before it', () => {
+// manager then applies the one rule. Only an explicit per-account signal lowers the limit
+// exactly as a z.ai or Kimi one does.
+test('an explicit Claude concurrency refusal lowers the limit by the same rule, gates admission for an hour, and never adds a wait before it', () => {
   const { am, clock } = manager([claude('claude-a')]);
   const a = am.accounts[0];
   const t0 = clock.now;
@@ -350,13 +349,6 @@ test('a Claude 429 with account scope and no quota exhaustion lowers the limit b
   assert.equal(concurrentNow(am, 12), 12, 'an hour after it: admission is as before');
   assert.equal(st(am).learned, 3, 'and the learned number stays');
   assert.notEqual(a.status, 'error');
-});
-
-test('a quota-wall Claude 429 and an explicit shared throttle do not lower the limit', () => {
-  const { am } = manager([claude('claude-a')]);
-  for (const l of lease(am, 6)) refuse(am, 0, l, { limitSignal: false });
-  assert.deepEqual([st(am).value, st(am).gated, st(am).lastRefusalAt], [6, false, null], 'a quota wall leaves the limit alone');
-  assert.deepEqual(am.exportLimitState(), {}, 'and nothing is learned');
 });
 
 test('every Anthropic account is in the Claude family: an API-key account gets providers.claude and the same ceiling rule', () => {
@@ -396,129 +388,46 @@ test('a Claude account grows through used demand and one trial like every other 
   assert.equal(am.pinDepthLimit(a), 7, 'and the pin depth follows it');
 });
 
-// ── the ambiguous cut and its undo ──────────────────────────────────────────────────────
-// The serving path's order for an ambiguous 429: the first account cuts through
-// markRateLimited (its fingerprint rides along); a second account's matching fingerprint
-// promotes a shared throttle BEFORE its own cut, and that promotion undoes the first's.
-const FP = 'rate_limit_error:pressure incident #';
-/** `n` requests all on `name` (a pin keeps them off the sibling rows). */
-const leaseOn = (am, name, n) => {
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    const l = am.acquireAccount(ri({ pinAccount: name }));
-    assert.equal(l?.account?.name, name, `fixture: lease ${i + 1} of ${n} on ${name}`);
-    out.push(l);
+test('Claude 429s classified as unknown, quota or shared do not immediately change the learned limit', () => {
+  const cases = [
+    ['headerless', {}, 'rate_limit_error', 'limit', 'unknown', false],
+    ['quota', { 'anthropic-ratelimit-unified-status': 'rejected' }, 'rate_limit_error', 'limit', 'account', true],
+    ['shared', {}, 'overloaded_error', 'busy', 'upstream', false],
+  ];
+  for (const [label, headers, type, message, scope, quota] of cases) {
+    const { am, clock } = manager([claude('claude-a')]);
+    const [account] = am.accounts;
+    // A row can already have an export without having learned from a refusal.
+    am.restoreLimitState({ [account.name]: { limit: 6, provenLimit: 6, firstUseAt: clock.now } });
+    const [refused, ...held] = lease(am, 6);
+    const before = am.exportLimitState()[account.name];
+    assert.equal(before.limit, 6);
+    const body = JSON.stringify({ error: { type, message } });
+    const rateLimit = classifyRateLimit(account, headers, body, { model: 'claude-sonnet-5-5', retryAfter: 60 });
+    assert.deepEqual([rateLimit.scope, Boolean(rateLimit.quota)], [scope, quota], `${label}: classifier precondition`);
+    const limitSignal = concurrencyRefusal(account, headers, body, rateLimit, null);
+    assert.equal(limitSignal, false, `${label}: no immediate cut signal`);
+    refuse(am, 0, refused, { limitSignal });
+    assert.deepEqual(am.exportLimitState()[account.name], before, `${label}: unchanged before any later evidence`);
+    assert.equal(st(am).gated, false);
+    for (const l of held) drop(am, l);
   }
-  return out;
-};
-function ambiguousRefusal(am, name, leaseObj, fingerprint = FP) {
-  // A 2 s bench (retry-after: 2), so the next event is inside the 30 s window.
-  am.markRateLimited(leaseObj.account.index, 2, { status: 429, recordFailure: false, lease: leaseObj, fingerprint, limitSignal: true });
-  am.releaseAccount(leaseObj, { status: 429, error: 'rate_limited' });
-}
-function promote(am, index, fingerprint = FP) {
-  return am.noteAmbiguousRateLimit(index, fingerprint, 60);
-}
-
-test('two accounts with the same ambiguous fingerprint: the cut is undone and the limit is as before', () => {
-  const { am } = manager([claude('claude-a'), claude('claude-b'), claude('claude-c')]);
-  const six = leaseOn(am, 'claude-a', 6);
-  ambiguousRefusal(am, 'claude-a', six[0]);
-  for (const l of six.slice(1)) drop(am, l);
-  assert.deepEqual([st(am, 0).value, st(am, 0).gated], [3, true], 'fixture: the first account cut 6 -> 3');
-  assert.equal(promote(am, 1), false, 'one other account showing it is not yet a shared throttle');
-  assert.equal(promote(am, 2), true, 'a second account with the same fingerprint promotes a shared throttle');
-  assert.deepEqual([st(am, 0).value, st(am, 0).gated, st(am, 0).lastRefusalAt], [6, false, null],
-    'the first cut is undone: limit 6, no gate (it used to stay at 3 for an hour)');
-  assert.deepEqual([st(am, 1).value, st(am, 1).gated], [6, false], 'the reporting accounts never cut');
-  readmit(am.accounts[0]);
-  assert.equal(concurrentNow(am, 12), 12, 'admission is as before');
 });
 
-test('three accounts, staggered within the window: every cut is undone', () => {
-  const { am, clock } = manager([claude('claude-a'), claude('claude-b'), claude('claude-c')]);
-  const first = leaseOn(am, 'claude-a', 6);
-  ambiguousRefusal(am, 'claude-a', first[0]);
-  for (const l of first.slice(1)) drop(am, l);
-  clock.now += 10_000;
-  assert.equal(promote(am, 1), false, 'the second account alone: no promotion yet');
-  const second = leaseOn(am, 'claude-b', 6);
-  ambiguousRefusal(am, 'claude-b', second[0]);
-  for (const l of second.slice(1)) drop(am, l);
-  assert.deepEqual([st(am, 0).value, st(am, 1).value], [3, 3], 'fixture: two accounts cut on the same fingerprint');
-  clock.now += 10_000;
-  // The third account's promotion: 20 s after the first cut, inside the 30 s window.
-  assert.equal(promote(am, 2), true, 'the third account promotes');
-  assert.deepEqual([0, 1, 2].map(i => st(am, i).value), [6, 6, 6], 'every cut undone (it used to leave 3 and 3)');
-  assert.deepEqual([0, 1].map(i => st(am, i).gated), [false, false], 'no gate remains');
-});
-
-test('a lone ambiguous refusal keeps its cut: no second account shows the fingerprint in time', () => {
-  const { am, clock } = manager([claude('claude-a'), claude('claude-b'), claude('claude-c')]);
-  const six = leaseOn(am, 'claude-a', 6);
-  ambiguousRefusal(am, 'claude-a', six[0]);
-  for (const l of six.slice(1)) drop(am, l);
-  assert.equal(st(am, 0).value, 3, 'fixture: the account cut 6 -> 3');
-  promote(am, 1, 'rate_limit_error:something else');
-  assert.equal(promote(am, 2, 'rate_limit_error:something else'), true, 'a DIFFERENT fingerprint is shared: that is not this cut');
-  assert.deepEqual([st(am, 0).value, st(am, 0).gated], [3, true], 'the lone cut stays');
-  clock.now += 35_001;   // past the 30 s window and the record's 35 s
-  promote(am, 1);
-  promote(am, 2);
-  assert.deepEqual([st(am, 0).value, st(am, 0).gated], [3, true], 'a match this late finds no record to undo: the cut stays');
-  assert.equal(am._ambiguousCuts.length, 0, 'and no record is kept past 35 s');
-});
-
-test('a later, different incident on the same account keeps its cut; an old record cannot undo it', () => {
-  // Two incidents on ONE account inside the window. Only the account's latest refusal can
-  // be undone, so a promotion of the first fingerprint never reaches the second cut.
-  const { am, clock } = manager([claude('claude-a'), claude('claude-b'), claude('claude-c')]);
-  const a = am.accounts[0];
-  const t0 = clock.now;
-  const cut = (leaseObj, fingerprint) => {
-    am.markRateLimited(a.index, 2, { status: 429, recordFailure: false, lease: leaseObj, fingerprint, limitSignal: true });
-    am.releaseAccount(leaseObj, { status: 429, error: 'rate_limited' });
-    readmit(a);   // a 2 s bench: the next incident is inside the 30 s window
-  };
-  // Two other accounts report a fingerprint: that is what promotes it.
-  const shared = (fingerprint) => { promote(am, 1, fingerprint); return promote(am, 2, fingerprint); };
-  const six = leaseOn(am, 'claude-a', 6);
-  cut(six[0], FP);                                  // incident one: 6 -> 3
-  for (const l of six.slice(1)) drop(am, l);
-  // The account still refuses at its lower limit: three fresh requests (newer than the
-  // cut), one of them refused with another fingerprint.
-  const three = leaseOn(am, 'claude-a', 3);
-  cut(three[0], 'rate_limit_error:second incident');  // incident two: 3 -> 1 (3 in flight)
-  for (const l of three.slice(1)) drop(am, l);
-  assert.deepEqual([st(am, 0).value, am._ambiguousCuts.length], [1, 2], 'fixture: two cuts (6 -> 3 -> 1), two records, 4 s apart');
-  assert.ok(clock.now - t0 < 30_000, 'fixture: still inside the window');
-  // The FIRST fingerprint turns out shared: that incident was the provider's, but account
-  // A has refused again since, so its cut stays.
-  assert.equal(shared(FP), true, 'the first fingerprint is shared');
-  assert.deepEqual([st(am, 0).value, st(am, 0).gated], [1, true], 'the later cut stays (the old record no longer matches the account)');
-  // The second fingerprint is shared too: the latest incident was the provider's, so that
-  // cut is undone back to where it started from (3, incident one's limit).
-  assert.equal(shared('rate_limit_error:second incident'), true, 'the second fingerprint is shared');
-  assert.deepEqual([st(am, 0).value, st(am, 0).gated, st(am, 0).lastRefusalAt], [3, true, t0],
-    'undone to 3; incident one stays by rule (the account did go on refusing after it)');
-});
-
-test('an undo after the account already grew restores the working and proven limit to what the cut came from', () => {
-  const { am, clock } = manager([claude('claude-a'), claude('claude-b'), claude('claude-c')]);
-  const t0 = clock.now;
-  const six = leaseOn(am, 'claude-a', 6);
-  am.markRateLimited(0, 2, { status: 429, recordFailure: false, lease: six[0], fingerprint: FP, limitSignal: true });
-  am.releaseAccount(six[0], { status: 429, error: 'rate_limited' });
-  for (const l of six.slice(1)) drop(am, l);
-  assert.equal(st(am, 0).value, 3);
-  // Growth between the cut and its undo (a step restored by a takeover, or a trial served
-  // in the same window): the working limit is above what the cut left it at.
-  Object.assign(am.accounts[0].adaptiveLimit, { value: 5 });
-  clock.now = t0 + 20_000;   // inside the 30 s window and the record's 35 s
-  promote(am, 1, FP);
-  assert.equal(promote(am, 2, FP), true, 'the fingerprint is shared within the window');
-  assert.deepEqual([st(am, 0).value, st(am, 0).provenLimit, st(am, 0).gated], [6, 6, false],
-    'restored to the pre-cut limit of 6 (above the grown 5), proven 6, no gate');
+test('a Claude 529 leaves learned limit fields unchanged while recording the provisional failure', () => {
+  const { am, clock } = manager([claude('claude-a')]);
+  const [account] = am.accounts;
+  am.restoreLimitState({ [account.name]: { limit: 6, provenLimit: 6, firstUseAt: clock.now } });
+  const [refused, ...held] = lease(am, 6);
+  const before = am.exportLimitState()[account.name];
+  assert.equal(before.limit, 6);
+  const fingerprint = '529:claude-sonnet-5-5:overloaded_error:busy';
+  am.markProvisionalUpstreamFailure(account.index, 529, fingerprint, 30);
+  assert.equal(account.provisionalUpstreamUntil, clock.now + 30_000);
+  assert.deepEqual(am.exportLimitState()[account.name], before);
+  assert.equal(st(am).gated, false);
+  am.releaseAccount(refused, { status: 529, error: 'upstream_overloaded', neutral: true });
+  for (const l of held) drop(am, l);
 });
 
 // ── bounds ──────────────────────────────────────────────────────────────────────────────
@@ -605,15 +514,10 @@ test('U4: the serving path names the "too many at once" refusals of every provid
   // The native Codex route reads a Headers object (iterated by .entries(), like a Map): same answer.
   assert.equal(codexConcurrencyRefusal(new Map(Object.entries(roomy)), 'rate_limit_exceeded'), true);
   assert.equal(codexConcurrencyRefusal(new Map(Object.entries(weeklySpent)), 'rate_limit_exceeded'), false);
-  // Claude: the classifier's scope is what the provider said. Scope 'account' carries
-  // quota-exhaustion evidence (a wall: never a limit signal); a per-model sub-limit is
-  // answered before. Everything else that is not an explicit shared throttle is the
-  // account's own rate limit or an ambiguous refusal: both lower by the one rule, and an
-  // ambiguous cut is undone when a second account shows the same fingerprint (below).
+  // Claude: neither a quota wall nor an ambiguous refusal cuts immediately.
   const claudeRefusal = (headers, errBody = '') => concurrencyRefusal(cl, headers, errBody, classifyRateLimit(cl, headers, errBody, { model: 'claude-sonnet-5-5', retryAfter: 30 }), null);
   assert.equal(claudeRefusal({ 'anthropic-ratelimit-unified-status': 'allowed', 'anthropic-ratelimit-unified-5h-utilization': '0.3', 'anthropic-ratelimit-unified-7d-utilization': '0.4' },
-    body({ type: 'rate_limit_error', message: 'limit' })), true,
-    'a Claude 429 with room in both windows and no quota wording is the account\'s own rate limit: it lowers (it used not to)');
+    body({ type: 'rate_limit_error', message: 'limit' })), false, 'room in both windows is not an immediate cut signal');
   assert.equal(claudeRefusal({ 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-utilization': '0.3', 'anthropic-ratelimit-unified-7d-utilization': '0.4' },
     body({ type: 'rate_limit_error', message: 'limit' })), false, 'unified-status rejected is a quota wall: it does not');
   assert.equal(claudeRefusal({ 'anthropic-ratelimit-unified-5h-utilization': '1', 'anthropic-ratelimit-unified-7d-utilization': '0.4' }), false, 'a 5-hour wall does not');
@@ -624,7 +528,7 @@ test('U4: the serving path names the "too many at once" refusals of every provid
   assert.equal(claudeRefusal({ 'anthropic-ratelimit-unified-5h-utilization': '0.3' }, body({ type: 'overloaded_error', message: 'x' })), false, 'an explicit shared throttle does not');
   assert.equal(claudeRefusal({ 'anthropic-ratelimit-unified-5h-utilization': '0.3' }, body({ type: 'rate_limit_error', message: 'Server is temporarily limiting requests (not your usage limit)' })), false,
     'nor the "not your usage limit" wording');
-  assert.equal(claudeRefusal({}), true, 'a bare headerless 429 is ambiguous: it lowers, and is undone on promotion');
+  assert.equal(claudeRefusal({}), false, 'a bare headerless 429 does not cut');
   assert.equal(concurrencyRefusal({ ...cl, remote: { linkName: 'cloud' } }, {}, '', { scope: 'account' }, null), false,
     'a cloud row never: the cloud owns its limit');
   assert.equal(concurrencyRefusal({ ...zai, remote: { linkName: 'cloud' } }, {}, body({ code: '1302' }), acct, null), false,
@@ -849,7 +753,7 @@ test('takeover: this worker\'s newer cut keeps the later bench, its own streak a
   assert.deepEqual(b.zaiBench, { sessionDeadline: null, otherUntil: t0 + 125_000 });
 });
 
-test('restart: elapsed time is counted once — during the bench, a trial, and a trial backoff', () => {  // 1. Recovery clock. A and B see the same refusal at t0; B restarts at t0+30 s (A's bench
+test('restart: elapsed time is counted once — during the bench and a trial', () => {  // 1. Recovery clock. A and B see the same refusal at t0; B restarts at t0+30 s (A's bench
   //    still running) and comes back before t0+60 s. Both must grow at exactly t0+15 min.
   const A = manager([glm('glm-a')]);
   const t0 = A.clock.now;
@@ -906,17 +810,6 @@ test('restart: elapsed time is counted once — during the bench, a trial, and a
   assert.ok(retry?.trial, 'no phantom reservation after restart');
   drop(D.am, retry);
   for (const l of h2) drop(D.am, l);
-
-  // 3. A backoff in progress (two refused trials) survives the restart as it was.
-  const E = manager([glm('glm-a')]);
-  const t2 = E.clock.now;
-  E.am.restoreLimitState({ 'glm-a': { limit: 6, provenLimit: 6, lastRefusalAt: t2, lastTrialAt: t2, trialFailures: 2 } });
-  E.clock.now = t2 + 50 * MIN;
-  const F = manager([glm('glm-a')]);
-  F.clock.now = t2 + 50 * MIN;
-  F.am.restoreLimitState(JSON.parse(JSON.stringify(E.am.exportLimitState())));
-  assert.equal(st(F.am).trialFailures, 2);
-  assert.equal(st(F.am).trialDueAt, t2 + 120 * MIN, 'still the second backoff step (120 min), not reset to 30');
 });
 
 // ── linked pools ────────────────────────────────────────────────────────────────────────

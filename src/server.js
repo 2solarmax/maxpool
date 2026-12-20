@@ -2583,6 +2583,8 @@ async function forwardRequest(
     // Retry/failover can only happen before response bytes are sent. Once a
     // streaming response starts, rerouting would corrupt Claude Code's stream.
     if (upstreamRes.status === 429) {
+      const refusalDepth = account.inFlight;
+      const observedLeaseSeq = account.lastAdaptiveLeaseSeq;
       const errorBody = await readErrorBody(upstreamRes);
       let retryAfter = parseRetryAfter(upstreamRes.headers.get('retry-after'))
         || parseProviderRetryAfter(errorBody, account.provider);
@@ -2749,9 +2751,10 @@ async function forwardRequest(
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
         modelScope: rateLimit.modelScope || null,
         modelWindow: nativeLimit?.modelWindow,
-        // Adaptive limit: does this refusal mean "too many at once" for this account? The
-        // lease orders it against the last decrease (once per burst).
+        // Claude can learn from an isolated refusal only after the incident window.
         limitSignal: concurrencyRefusal(account, rateLimitHeaders, errorBody, rateLimit, resetAtMs),
+        deferLearning: rateLimit.deferLearning && retryAfter < 30 * 60 && refusalDepth >= 2
+          ? { depth: refusalDepth, seq: observedLeaseSeq } : null,
         lease,
       });
       // C2 REACTIVE CLAIM (2026-11-10): a 429 on the serving lease claims a held
@@ -2913,7 +2916,7 @@ async function forwardRequest(
         if (errorBody) logSections.push(`=== ERROR BODY ===\n${errorBody}`);
       }
 
-      accountManager.markProvisionalUpstreamFailure(account.index, 529, fingerprint, retryAfter, incident, lease);
+      accountManager.markProvisionalUpstreamFailure(account.index, 529, fingerprint, retryAfter);
       accountManager.releaseAccount(lease, {
         status: 529,
         error: 'upstream_overloaded',
@@ -2936,7 +2939,7 @@ async function forwardRequest(
       }
 
       if (accountManager.shouldPromoteUpstreamFailure(incident, requestInfo)) {
-        accountManager.clearProvisionalUpstreamFailures(fingerprint, incident.accounts, incident.cuts);
+        accountManager.clearProvisionalUpstreamFailures(fingerprint, incident.accounts);
         accountManager.markUpstreamThrottled(incident.retryAfter, 'matching_request_wide_529s');
         console.log('[Maxpool] Every eligible Claude account returned the same 529; opening shared Anthropic throttle');
 
@@ -4498,11 +4501,8 @@ function isRequestShapeRefusal(headers, errorBody, requestBody) {
 // round a full window to 0.999. Shared by classifyRateLimit and weeklyRefusalOf.
 const RATE_LIMIT_EXHAUSTION_FLOOR = 0.999;
 
-/** Is this 429 a limit signal for THIS account ("too many at once")? One rule for every
- *  family: only a refusal that means the account's own concurrency lowers its limit. A
- *  quota wall, a request-shape rejection (answered earlier) and an explicit shared throttle
- *  never do. An ambiguous Claude 429 lowers like an account one; the pool undoes that cut
- *  when a second account shows the same fingerprint within 30 s (adaptive-limit.js). */
+/** Immediate concurrency evidence. Claude quota, overload and ambiguous refusals
+ * never qualify; eligible ambiguous 429s take the deferred path instead. */
 function concurrencyRefusal(account, headers, errorBody, rateLimit, zaiDeadline) {
   if (account.remote || rateLimit?.modelScope) return false;
   if (account.type === 'provider') {
@@ -4514,10 +4514,7 @@ function concurrencyRefusal(account, headers, errorBody, rateLimit, zaiDeadline)
     const code = headerValue(headers || {}, 'x-maxpool-openai-error-code') || parseJsonError(errorBody)?.code;
     return codexConcurrencyRefusal(headers, code);
   }
-  // Claude (OAuth or API key): the account's own rate limit (scope 'account' with no
-  // quota-exhaustion evidence) or an ambiguous refusal. Never a quota wall, never the
-  // explicit shared throttle; a per-model sub-limit was answered above.
-  return !rateLimit?.quota && (rateLimit?.scope === 'account' || rateLimit?.scope === 'unknown');
+  return false;
 }
 
 /** Is this 429 the provider refusing the account for its WEEKLY limit? Returns
@@ -4600,24 +4597,25 @@ function classifyRateLimit(account, headers, body, opts = {}) {
     (fam && haveUnifiedEvidence && unifiedNotExhausted && Number.isFinite(retryAfter) && retryAfter >= 30 * 60)
       ? fam : null;
 
+  const explicitSharedThrottle =
+    message.includes('not your usage limit')
+    || message.includes('temporarily limiting requests')
+    || message.includes('server is temporarily limiting')
+    || type === 'overloaded_error';
+
   const quotaHeaderExhaustion =
     unifiedStatus === 'rejected'
     || (Number.isFinite(fiveHour) && fiveHour >= EXHAUSTION_FLOOR)
     || (Number.isFinite(weekly) && weekly >= EXHAUSTION_FLOOR)
     || (headers['anthropic-ratelimit-tokens-remaining'] != null && tokensRemaining <= 0)
     || (headers['anthropic-ratelimit-requests-remaining'] != null && requestsRemaining <= 0);
-  if (quotaHeaderExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope };
+  if (quotaHeaderExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope: explicitSharedThrottle ? null : modelScope };
 
   const quotaBodyExhaustion =
     /\b(account|plan|session|weekly|quota)\b.{0,40}\b(exhausted|limit|exceeded|reached)\b/i.test(message)
     || /\busage\b.{0,40}\b(exhausted|exceeded|reached)\b/i.test(message);
-  if (quotaBodyExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope };
+  if (quotaBodyExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope: explicitSharedThrottle ? null : modelScope };
 
-  const explicitSharedThrottle =
-    message.includes('not your usage limit')
-    || message.includes('temporarily limiting requests')
-    || message.includes('server is temporarily limiting')
-    || type === 'overloaded_error';
   const normalized = `${type}:${message}`
     .replace(/\b[0-9a-f]{8,}\b/gi, '#')
     .replace(/\b\d+\b/g, '#')
@@ -4625,7 +4623,14 @@ function classifyRateLimit(account, headers, body, opts = {}) {
     .trim()
     .slice(0, 240);
   if (explicitSharedThrottle) return { scope: 'upstream', fingerprint: normalized || 'explicit_429' };
-  return { scope: 'unknown', fingerprint: normalized || 'unknown_429' };
+  if (modelScope) return { scope: 'account', fingerprint: null, modelScope };
+  const healthyWindow = (key, utilization) => Boolean(String(headers[key] ?? '').trim())
+    && utilization >= 0 && utilization < EXHAUSTION_FLOOR;
+  const deferLearning = unifiedStatus === 'allowed' && type === 'rate_limit_error'
+    && !message.includes('usage limit')
+    && healthyWindow('anthropic-ratelimit-unified-5h-utilization', fiveHour)
+    && healthyWindow('anthropic-ratelimit-unified-7d-utilization', weekly);
+  return { scope: 'unknown', fingerprint: normalized || 'unknown_429', deferLearning };
 }
 
 function overloadFingerprint(errorBody, requestBody) {
