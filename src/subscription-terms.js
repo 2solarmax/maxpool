@@ -149,12 +149,15 @@ export function subscriptionTermsFor(config, account, { allSources = false } = {
   const today = new Date().toISOString().slice(0, 10);
   let past = [];
   let uncertain = null;
+  // With `allSources`, every source that carries a row is reported instead of the
+  // first current one, so a caller can reconcile a registry row with the account's
+  // own plan. The default form is unchanged.
   const found = [];
   // Only current details can win outright. Remember incomplete sources for
   // analytics, but keep looking for a definite charge before returning them.
   function select(rows) {
     if (!rows?.length) return null;
-    if (allSources) found.push(rows);
+    found.push(rows);
     const current = currentRows(rows, today);
     if (current.some(hasDetails)) return rows;
     if (current.length) uncertain ??= rows.some(hasDetails) ? rows : [];
@@ -179,13 +182,13 @@ export function subscriptionTermsFor(config, account, { allSources = false } = {
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
   const plan = account.plan;
-  if (!plan) return uncertain ?? past;
+  if (!plan) return allSources ? found : uncertain ?? past;
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
   if (row && Number.isFinite(plan.billingMonths) && plan.billingMonths > 0) {
     const cadence = { 1: 'monthly', 3: 'quarterly', 12: 'annual' }[plan.billingMonths];
     row.cadence = cadence ?? null;
     if (!cadence) row.billingMonths = plan.billingMonths;
   }
-  if (row && hasDetails(row)) return allSources ? [...found, [row]] : [row];
-  return allSources ? found : uncertain ?? past;
+  if (allSources) return row && hasDetails(row) ? [...found, [row]] : found;
+  return row && hasDetails(row) ? [row] : uncertain ?? past;
 }
