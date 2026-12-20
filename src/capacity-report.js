@@ -68,7 +68,7 @@ export function reportStats(history, win) {
 
 function reading(am, row, win) {
   const a = am.accounts[row.index];
-  const history = am.capacityHistory(a, win, { report: true });
+  const { history, withheld, unproven } = am.capacityReportHistory(a, win);
   const stats = reportStats(history, win);
   const open = a.remote ? a.remoteOpen?.[win] : am.capacity.openCycle(a.name, win);
   let used = am._windowUtilization(a, win);
@@ -102,14 +102,7 @@ function reading(am, row, win) {
   });
   const owned = a.remote || (open && am.capacityOwnedBy(a, open));
   const current = eligible && owned && !sharedUse ? observed(open, win, false) : null;
-  // Check only this group's sources. Placement also looks up a mirror's old
-  // name locally, which can belong to a different provider altogether.
-  const unproven = !history.length && row.group.some(i => {
-    const member = am.accounts[i];
-    const cycles = member.remote ? member.remoteCycles?.[win] : am.capacity.closedCycles(member.name, win);
-    return Array.isArray(cycles) && cycles.some(c => c.axis === 'all');
-  });
-  return { current, used, stats, open, history, unproven };
+  return { current, used, stats, open, history, unproven, withheld };
 }
 
 export function capacityReport(am, row, win) {

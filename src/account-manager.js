@@ -12,7 +12,7 @@ import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity
 import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
-import { CapacityLedger, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
+import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
 // A1: the ONE shared grant-scope answer (display, routing, claim and lift all read it).
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
@@ -27,6 +27,7 @@ import {
 // Review r2 A: consecutive request-scoped faults before they count against the account.
 const REQUEST_FAULT_ESCALATE = 3;
 
+const CAPACITY_EXPORT_LIMIT = { wk: 12, ses: 60 };
 // Nominal window length per kind — mirrors capacity-ledger's WINDOW_MS (kept here as a
 // local table so account-manager does not import a private constant).
 const WINDOW_MS_BY_KIND = { ses: 5 * 3600_000, wk: 7 * 86400_000 };
@@ -6952,39 +6953,56 @@ export class AccountManager {
   /** Merged closed-cycle history of an account's whole identity: this pool's ledger
    *  (under the local name, and under a mirror's pre-migration remote name) plus every
    *  linked pool's exported cycles. */
-  capacityHistory(a, window, { report = false } = {}) {
+  capacityHistory(a, window) {
     const group = this.capacityGroupOf(a);
-    // Only an identity-matched local member supplies local history for a report.
-    // Placement retains its legacy alias lookup during this reporting change.
-    let local = [], localHeld = [];
     const names = new Set();
-    for (const x of group.filter(y => !report || !y.remote)) {
-      const name = x.remote?.remoteName || x.name;
-      // A local twin and its mirror can share one ledger name: read it once.
-      if (names.has(name)) continue;
-      names.add(name);
-      const own = c => !report || this.capacityOwnedBy(x, c, name);
-      const cycles = this.capacity.closedCycles(name, window);
-      local = mergeCycles(local, cycles.filter(own));
-      if (report) localHeld.push(...cycles.filter(c => !own(c)));
-    }
-    let remote = [], remoteHeld = [];
+    for (const x of group) names.add(x.remote ? (x.remote.remoteName || x.name) : x.name);
+    let local = [];
+    for (const n of names) local = mergeCycles(local, this.capacity.closedCycles(n, window));
+    let remote = [];
     for (const x of group) {
-      if (!x.remote || !Array.isArray(x.remoteCycles?.[window])) continue;
-      // A linked report counts only windows its own pool proved belong to the account.
-      remote = mergeCycles(remote, x.remoteCycles[window].filter(c => !report || c.owned === true));
-      if (report) remoteHeld.push(...x.remoteCycles[window].filter(c => c.owned !== true));
-    }
-    // A week both pools used is one quota shared by them. If either half is not proven
-    // to be this account's, the other half is only part of what filled that quota, so
-    // the pair is withheld rather than shown as a whole week at half its size.
-    if (report) {
-      const overlaps = (c, held) => held.some(w => (w.axis ?? 'io') === (c.axis ?? 'io')
-        && Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS);
-      local = local.filter(c => !overlaps(c, remoteHeld));
-      remote = remote.filter(c => !overlaps(c, localHeld));
+      if (x.remote && Array.isArray(x.remoteCycles?.[window])) remote = mergeCycles(remote, x.remoteCycles[window]);
     }
     return mergeCycles(local, remote);
+  }
+
+  /** A shared quota needs every contributor. Filter the individual sources before
+   *  combining them, including two linked pools or two local aliases. */
+  capacityReportHistory(a, window) {
+    const sources = [], held = [], names = new Set();
+    let cutoff = -Infinity;
+    for (const x of this.capacityGroupOf(a)) {
+      if (!x.remote && names.has(x.name)) continue;
+      if (!x.remote) names.add(x.name);
+      const cycles = x.remote ? x.remoteCycles?.[window] : this.capacity.closedCycles(x.name, window);
+      if (!Array.isArray(cycles)) continue;
+      // Either the ledger or the link can omit older windows. Apply a full
+      // source’s boundary to all contributors, not just the laptop.
+      const limit = x.remote ? Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]) : MAX_CYCLES_PER_WINDOW;
+      if (cycles.length >= limit) {
+        const keys = cycles.map(cycleKey).filter(Number.isFinite);
+        if (keys.length) cutoff = Math.max(cutoff, Math.min(...keys) - MERGE_TOLERANCE_MS);
+      }
+      const owned = [];
+      for (const c of cycles) {
+        if (x.remote ? c.owned === true : this.capacityOwnedBy(x, c)) owned.push(c);
+        else if (c.axis === 'all') held.push({ member: x, key: cycleKey(c) });
+      }
+      sources.push({ member: x, owned });
+    }
+    let local = [], remote = [], withheld = held.length > 0;
+    for (const { member, owned } of sources) {
+      const usable = owned.filter(c => {
+        if (c.axis !== 'all') return true;
+        const key = cycleKey(c);
+        if (key >= cutoff && !held.some(h => h.member !== member && Math.abs(h.key - key) <= MERGE_TOLERANCE_MS)) return true;
+        withheld = true;
+        return false;
+      });
+      if (member.remote) remote = mergeCycles(remote, usable);
+      else local = mergeCycles(local, usable);
+    }
+    return { history: mergeCycles(local, remote), withheld, unproven: held.length > 0 };
   }
 
   /** Whether every identity that added tokens to a window is this row's. A window from
@@ -7014,7 +7032,8 @@ export class AccountManager {
     for (const name of this.capacity.accounts()) {
       const a = holder(name);
       // The kind is recorded once per name, on the ledger, and survives a restart.
-      const kind = this.capacity.kindExpectedFor(name) ?? (a ? cacheProvider(a) : (pending?.get(name) ?? null));
+      // A configured kind outranks the holder at the first boot after an upgrade.
+      const kind = this.capacity.kindExpectedFor(name) ?? pending?.get(name) ?? (a ? cacheProvider(a) : null);
       if (kind) this.capacity.expectKind(name, kind);
       // Only a holder of that kind may bind the name now. A record whose name nobody
       // holds or expects stays unattributed for good, so a later account with that name
@@ -8877,8 +8896,8 @@ export class AccountManager {
         // `owned` tells a linked report whether this identity earned each stamped
         // window. Owner keys stay here, and placement ignores the flag.
         cycles: a.remote ? null : {
-          wk: this.capacity?.exportCycles(a.name, 'wk', 12, c => this.capacityOwnedBy(a, c)) || [],
-          ses: this.capacity?.exportCycles(a.name, 'ses', 60, c => this.capacityOwnedBy(a, c)) || [],
+          wk: this.capacity?.exportCycles(a.name, 'wk', CAPACITY_EXPORT_LIMIT.wk, c => this.capacityOwnedBy(a, c)) || [],
+          ses: this.capacity?.exportCycles(a.name, 'ses', CAPACITY_EXPORT_LIMIT.ses, c => this.capacityOwnedBy(a, c)) || [],
         },
         // D3 (audit 2026-11-18): the OPEN window rides beside the closed ones so a
         // linked pool can show a LIVE Current for mirror rows — closed-only export

@@ -433,7 +433,9 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   const legend = page(am, {}, 80, 'ses').join('\n');
   assert.match(legend, /Account \? = identity unknown/);
   assert.match(legend, /Plan \? = a term lacks its price or currency\. Plan -- = no terms on record/);
-  assert.match(legend, /Current -- with @% = another pool or an older worker shares this window/);
+  assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
+  assert.match(legend, /† = some history withheld/);
+  assert.match(legend, /Unproven = laptop or cloud owner unknown/);
   assert.match(legend, /Est shows only while no plan file is configured/);
   assert.match(legend, /N×5h counts windows/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
@@ -471,6 +473,13 @@ test('history waits for an identity that was not known at boot', () => {
   assert.equal(orphan.capacity.exportCycles('glm', 'wk', 12, c => orphan.capacityOwnedBy(orphan.accounts[0], c))[0].owned, false);
   // A name expected for one kind of provider is not claimed by another kind. The
   // pending provider's entry says z.ai; what later arrives under that name is a Kimi key.
+  const firstBoot = new AccountManager([], 0.9);
+  const runtime = [{ name: 'glm', type: 'provider', provider: 'kimi', authToken: 'fixture-kimi', upstream: 'https://kimi', profiles: ['all'] }];
+  firstBoot.restoreRuntimeProviders(runtime);
+  const expected = expectedCapacityProviders([{ name: 'glm', provider: 'zai' }], runtime);
+  firstBoot.restoreCapacityState(payload, now, null, { pending: expected });
+  assert.equal(firstBoot.capacity.kindExpectedFor('glm'), 'glm');
+  assert.match(page(firstBoot).find(l => l.includes('glm ')), /unproven/, 'config takes precedence over a conflicting runtime holder');
   const otherKind = new AccountManager([], 0.9);
   otherKind.restoreCapacityState(payload, now, null, { pending: new Map([['glm', 'glm']]) });
   otherKind.upsertRuntimeAccount({ name: 'glm', type: 'provider', provider: 'kimi', authToken: 'fixture-kimi', upstream: 'https://kimi', profiles: ['all'] });
@@ -496,9 +505,9 @@ test('history waits for an identity that was not known at boot', () => {
 
 // One account used from both the laptop and the cloud in the same weeks. Each pool used
 // 4B of a week that reached 100%, so the whole tank is 8B.
-function sharedWeeks(cloudCycles) {
+function sharedWeeks(cloudCycles, weeks = 3) {
   const am = new AccountManager([{ name: 'local', type: 'oauth', provider: 'codex', accountUuid: 'u1' }], 0.9);
-  for (let k = 3; k >= 1; k--) {
+  for (let k = weeks; k >= 1; k--) {
     const end = now - (k - 1) * week;
     am.accrueCapacity(0, { input: 4e9 }, end - week);
     am.capacity.closeCycle('local', 'wk', end, { resetAt: end, finalUtilization: 1 });
@@ -507,7 +516,7 @@ function sharedWeeks(cloudCycles) {
     type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'u1', enabled: true, quota: {},
     cycles: { wk: cloudCycles }, open: {} }] } });
   const [row] = am.capacityRows([0, 1]);
-  return { report: capacityReport(am, row, 'wk'), placement: am.capacityTank(row.index, 'wk').avg };
+  return { am, report: capacityReport(am, row, 'wk'), placement: am.capacityTank(row.index, 'wk').avg };
 }
 const cloudWeek = k => {
   const end = now - (3 - k) * week;
@@ -541,6 +550,57 @@ test('a shared week whose other half is not proven is withheld, never shown at h
     cycles: { wk: [{ ...cloudWeek(3), owned: true }] }, open: {} }] } });
   const [row] = mirrorOnly.capacityRows([0, 1]);
   assert.equal(capacityReport(mirrorOnly, row, 'wk').stats, null, 'the cloud half alone is not a whole week either');
+});
+
+test('a missing contribution from another link or local alias never prices a partial week', () => {
+  for (const owned of [undefined, false, true]) {
+    const am = mirror([cloudWeek(2), cloudWeek(3)], null);
+    am.syncRemoteMirrors({ name: 'second', lastOkAt: now, status: { accounts: [{
+      type: 'oauth', provider: 'codex', name: 'other', accountUuid: 'other', enabled: true, quota: {},
+      cycles: { wk: [{ ...cloudWeek(2), owned: true }, { ...cloudWeek(3), owned }] }, open: {} }] } });
+    const [row] = am.capacityRows([0, 1]);
+    assert.equal(row.group.length, 2);
+    const report = capacityReport(am, row, 'wk');
+    assert.equal(report.stats.n, owned ? 2 : 1);
+    assert.equal(report.weeklyTokens, 8e9);
+    assert.match(codex(page(am)), owned ? /2\*(?!†)/ : /1\*†/);
+  }
+  const aliases = new AccountManager(['one', 'two'].map(name => ({ name, type: 'oauth', accountUuid: 'same' })), 0.9);
+  for (const i of [0, 1]) {
+    aliases.accrueCapacity(i, { input: 4e9 }, now - week);
+    aliases.capacity.closeCycle(aliases.accounts[i].name, 'wk', now, { resetAt: now, finalUtilization: 1 });
+  }
+  const [row] = aliases.capacityRows([0, 1]);
+  assert.equal(capacityReport(aliases, row, 'wk').weeklyTokens, 8e9);
+  const payload = aliases.capacity.serialize();
+  payload.accounts.two.wk.closed[0].owner = null;
+  aliases.restoreCapacityState(payload);
+  assert.equal(capacityReport(aliases, row, 'wk').stats, null);
+});
+
+test('a full linked export bounds every source without trimming placement or a short export', () => {
+  const recent = Array.from({ length: 12 }, (_, i) => ({ ...cloudWeek(i - 8), owned: true }));
+  const { am, report, placement } = sharedWeeks(recent, 30);
+  assert.equal(report.stats.n, 12);
+  assert.equal(report.stats.avg, 8e9);
+  assert.equal(placement, 4e9, 'the placement median still includes all 30 weeks');
+  assert.match(codex(page(am)), /12\*†/);
+  assert.equal(sharedWeeks(recent.slice(1), 30).report.stats.n, 30, 'an uncapped link need not have used earlier weeks');
+  const sessions = mirror([], null, [{ name: 'early', type: 'oauth', provider: 'codex', accountUuid: 'other' }]);
+  const five = 5 * 3600e3;
+  sessions.accrueCapacity(0, { input: 1e8 }, now - 51 * five);
+  sessions.capacity.closeCycle('early', 'ses', now - 50 * five, { finalUtilization: 1 });
+  sessions.accounts[1].remoteCycles.ses = Array.from({ length: 50 }, (_, i) => ({ ...cycle, owned: true,
+    startedAt: now - (50 - i) * five, endedAt: now - (49 - i) * five }));
+  const sessionReport = capacityReport(sessions, sessions.capacityRows([0, 1])[0], 'ses');
+  assert.equal(sessionReport.stats.n, 50, 'ledger retention is tighter than the 60-session export');
+  assert.equal(sessionReport.withheld, true);
+  const two = mirror(recent, null);
+  two.syncRemoteMirrors({ name: 'second', lastOkAt: now, status: { accounts: [{
+    type: 'oauth', provider: 'codex', name: 'other', accountUuid: 'other', enabled: true, quota: {},
+    cycles: { wk: [{ ...cloudWeek(-9), owned: true }, ...recent.slice(0, 11)] }, open: {} }] } });
+  const [row] = two.capacityRows([0, 1]);
+  assert.equal(capacityReport(two, row, 'wk').stats.n, 12, 'an older linked contribution is withheld too');
 });
 
 test('a refill reading is never second-guessed, and a week without readings does not crash', () => {

@@ -28,10 +28,11 @@ of the same provider kind learns its identity. The kind expected for a name is
 saved with the ledger, so another kind of account under that name never takes it,
 before or after a restart. A replacement of the same kind cannot be told apart
 from a key rotation.
-One week that the laptop and the cloud both used is one quota shared by them.
-When either half is not proven to be the account's, the report withholds the pair:
-showing one half would read the tank at half its size and double the cost per
-token, with no marker on the row. Routing still reads its own ledger for that week.
+One week used by several pools is one shared quota. When another pool's part is
+not proven, or a full linked export may have dropped older weeks, the report
+withholds those weeks across all sources. Counting half the tokens would double
+the cost per token. N carries † when history is withheld. Routing still reads
+its own ledger.
 A linked window ends at its quota reset even when it started late. The first
 reading after a small refill is kept on the cycle, because sample thinning can
 drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud
@@ -40,9 +41,9 @@ router no longer divides summed tokens by a post-refill quota (it read 2.2× the
 tank); that merged week has no estimate in either view. A local refill week is still
 measured from its readings after the refill. A fall of two points is always read as a
 refill, because a stray late reading and a small refill look the same in tokens and
-quota. That can withhold or slightly understate a window whose dip was not a refill
-(one late reading blanked a fully observed week); it never pairs two tanks. The rate of
-such dips is unmeasured. At 80 columns the price column outlives the summary
+quota. This can withhold a window or shorten the measured span, making rounding
+matter more in either direction. The frequency of late readings is unknown.
+At 80 columns the price column outlives the summary
 columns, every legend line fits, and the legend names each marker, the first-week
 date and the 5h projection in both views.
 

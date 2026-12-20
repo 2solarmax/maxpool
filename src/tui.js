@@ -965,9 +965,10 @@ function pricePerMTokens({ monthly, mark, renewal, est }, { weeklyTokens, livePr
   return mark + amount + (livePrice ? ' live' : '') + (renewal ? ' renews' : '') + (est ? ' est' : '');
 }
 
-function historyReason({ history, open, unproven }, win) {
-  if (unproven) return 'unproven';
-  if (history.length) return history.every(c => c.axis !== 'all') ? 'old count' : 'no sample';
+function historyReason({ history, open, unproven, withheld }, win) {
+  if (history.some(c => c.axis === 'all')) return 'no sample';
+  if (withheld) return unproven ? 'unproven' : 'withheld';
+  if (history.length) return 'old count';
   if (win === 'ses') return 'first 5h';
   const start = open?.windowStartedAt;
   if (!Number.isFinite(start) || Math.abs(start) > 8.63e15) return 'no week yet';
@@ -4944,7 +4945,7 @@ export class TUI {
         Plan: gray(billing.plan), Current: cyan(value) + pct,
         Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),
         'Med-3': tokens(stats?.recent), 'Med-all': tokens(stats?.avg),
-        N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') + (note ? '×5h' : '') : '--',
+        N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') + (report.withheld ? '†' : '') + (note ? '×5h' : '') : '--',
         '$/1M': cost, 'Cost/1M': cost, note,
       };
     });
@@ -4954,9 +4955,9 @@ export class TUI {
       'Current @% = quota used now. Prev = last measured window. Dates are UTC',
       'Tokens ÷ quota used, or changes between readings after a reset or late start',
       'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
-      'N counts measured windows, not polls. * combines laptop and cloud usage',
+      'N counts measured windows. * = combined sources. † = some history withheld',
       'Old count = before 2026-11-06. No sample = too little to measure',
-      'Unproven = owner unknown. Account ? = identity unknown',
+      'Unproven = laptop or cloud owner unknown. Account ? = identity unknown',
       'Plan ? = a term lacks its price or currency. Plan -- = no terms on record',
       '1st wk MM-DD = first week ends then. No week yet / first 5h = none finished',
       'Tokens = processed tokens (provider-native), including cache reads and writes',
@@ -4964,7 +4965,7 @@ export class TUI {
       `${costLabel} = monthly plan price ÷ (weekly Med-3 in millions × 30.44/7)`,
       'Live = first estimate. Renews = next renewal price. Est = default price',
       'Est shows only while no plan file is configured. No data = no weekly basis',
-      'Current -- with @% = another pool or an older worker shares this window',
+      'Current -- with @% = too little data, shared window or unverified usage',
     ];
     if (reports.some(r => r.only5h)) {
       legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. N×5h counts windows');

@@ -49,9 +49,8 @@ export const AXIS_ALL = 'all';
 
 // A fall of this many points between neighbouring readings is treated as a refill; one
 // point is vendor rounding. A stray late reading can fall this far too. Treating it as a
-// refill only withholds or slightly understates a window, while treating a real refill as
-// a stray reading would pair two tanks and overstate capacity, so the reading is never
-// second-guessed. Used by the report and by the writer that keeps a refill reading.
+// refill can withhold a window or measure it over fewer readings; it never pairs two
+// tanks. Used by the report and by the writer that keeps a refill reading.
 export const REFILL_DROP = 0.02;
 // Samples kept per cycle. Beyond the cap the series is thinned to evenly spaced points.
 const MAX_SAMPLES_PER_CYCLE = 64;
@@ -87,7 +86,7 @@ export const TANK_MIN_UTIL = 0.05;
 const WINDOW_MS = { ses: 5 * 3600_000, wk: 7 * 86400_000 };
 const WINDOW_CEIL_FACTOR = 1.25;
 
-const MAX_CYCLES_PER_WINDOW = 50;
+export const MAX_CYCLES_PER_WINDOW = 50;
 const MAX_DAY_BUCKETS = 10;
 
 // Demote a pre-v3 closed cycle: unverifiable (every one predates the joined-mid-window
