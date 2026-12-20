@@ -126,7 +126,9 @@ test('a GLM account names its own pause point (100%), not Claude\'s', () => {
   const am = new AccountManager([glm('g1')], 0.9);
   Object.assign(am.accounts[0].quota, { providerSes: 1, providerSesReset: Date.now() + HOUR, providerWk: 0.4 });
   const r = row(am, 0);
-  assert.match(r, /5h paused 100%/);
+  // 100% does not fit the 13-wide status cell ("5h paused 100%" is 14), so the cell
+  // says "5h paused" and the note after the bars carries the share.
+  assert.match(r, /5h paused /);
   assert.match(r, /paused for new chats at 100%/);
 });
 
