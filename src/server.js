@@ -5260,7 +5260,7 @@ async function queueAndRetry(...args) {
   const inner = args.slice(0, -1);
   const [acct, kind, detail] = desc.attempt;
   // A body too large to replay may wait for the account that refused it, and for no other.
-  const holdFor = desc.holdFor && !inner[12] ? desc.holdFor : null;   // inner[12] = canRetryBufferedBody
+  const holdFor = desc.holdFor || null;
   let held = false;
   let finalized = false;
   const onHold = () => {
@@ -5310,7 +5310,9 @@ async function queueAndRetryInner(
   // refused it: every other row is excluded from the wait and from the resumed send, so the
   // limit on replaying a large body is kept and the request still waits instead of failing.
   // If that account can never recover inside the window, the hold below declines as usual.
-  const holdExcluded = holdFor ? new Set(accountManager.accounts.filter(a => a !== holdFor).map(a => a.index)) : null;
+  const holdExcluded = holdFor && !canRetryBufferedBody
+    ? new Set(accountManager.accounts.filter(a => a !== holdFor).map(a => a.index))
+    : null;
   if (holdExcluded && holdExcluded.size >= accountManager.accounts.length) return false;
   // NETWORK SOAK, hard-bounded. A brief connectivity blip should not throw away a turn —
   // but an unbounded soak is worse than a fast error (it presents as a hang, which is the
@@ -5635,6 +5637,8 @@ function finishQueuedStreamIfNeeded(res, requestInfo, message) {
 }
 
 async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs, excludedIndexes = new Set()) {
+  // A caller may pass null for "no exclusions"; the default above only covers undefined.
+  const skip = excludedIndexes || new Set();
   const startedAt = Date.now();
   const pollMs = Math.max(100, Number(queueConfig.pollMs) || 1000);
   let closed = false;
@@ -5646,7 +5650,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
     while (Date.now() - startedAt < maxWaitMs) {
       if (closed || res.destroyed) return false;
       if (
-        accountManager.hasAvailableRoute(requestInfo, excludedIndexes)
+        accountManager.hasAvailableRoute(requestInfo, skip)
         && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false
       ) return true;
 
@@ -5669,7 +5673,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
       await sleep(Math.min(jittered, remaining));
     }
 
-    return accountManager.hasAvailableRoute(requestInfo, excludedIndexes)
+    return accountManager.hasAvailableRoute(requestInfo, skip)
       && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false;
   } finally {
     if (closed || res.destroyed) {

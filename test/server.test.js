@@ -226,6 +226,7 @@ test('429 on one account fails over to another before sending response bytes', a
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -276,6 +277,7 @@ test('temporary server 429 fails over before opening shared breaker', async () =
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -318,6 +320,7 @@ test('Anthropic 529 fails over to another Claude account before opening shared b
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -358,6 +361,7 @@ test('Anthropic 500 fails over to another Claude account instead of passing thro
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -393,6 +397,7 @@ test('matching Anthropic 529s from two Claude accounts promote to shared breaker
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -438,6 +443,7 @@ test('Anthropic 529s keep failing over when another Claude account can succeed',
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -474,6 +480,7 @@ test('different Anthropic 529 fingerprints remain account-scoped', async () => {
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -536,6 +543,7 @@ test('provider 529 remains provider-scoped and fails over', async () => {
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -636,6 +644,7 @@ test('successful streaming probe clears breaker on response acceptance before st
 
   try {
     const responsePromise = fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -673,6 +682,7 @@ test('matching ambiguous 429s promote to shared throttle without poisoning all a
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -717,6 +727,7 @@ test('queued streaming request receives heartbeats and then the recovered upstre
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -908,6 +919,7 @@ test('explicit quota exhaustion overrides temporary-limit wording', async () => 
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -944,6 +956,7 @@ test('streaming response is not committed until first upstream chunk is availabl
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -1028,6 +1041,7 @@ test('request queues instead of returning 429 when all routes are temporarily un
   try {
     const startedAt = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1072,6 +1086,7 @@ test('request queues while an expired OAuth token recovers from temporary refres
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1109,6 +1124,7 @@ test('large request can queue before upstream send even when it is too large for
   try {
     const startedAt = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [{ content: 'this body is intentionally over ten bytes' }] }),
@@ -1183,6 +1199,7 @@ test('capacity failures use capacity queue window instead of long quota window',
   try {
     const startedAt = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1220,6 +1237,7 @@ test('weekly exhaustion queues and recovers when the reset is near (was a fail-f
   try {
     const startedAt = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1292,6 +1310,7 @@ test('weekly exhaustion with UNKNOWN reset errors honestly, does not wait foreve
   try {
     const startedAt = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1315,6 +1334,7 @@ test('network failures return connection unavailable instead of quota exhaustion
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1354,6 +1374,7 @@ test('nonretryable 400 is recorded as failure and passed through', async () => {
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
@@ -1409,6 +1430,7 @@ test('a rejected effort level is healed end-to-end: client sees 200, retry carri
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [], output_config: { effort: 'xhigh' } }),
     });
@@ -1442,6 +1464,7 @@ test('a NON-signature 400 is still passed through verbatim (the rewrite is narro
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }),
     });
@@ -1494,6 +1517,7 @@ test('all profile adds runtime GLM fallback and rewrites provider request', asyn
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1557,6 +1581,7 @@ test('thinking history now FALLS BACK to GLM under when-exhausted (a lenient pro
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1625,6 +1650,7 @@ test('react-and-heal: a transcript Claude 400s on (server_tool_use id) self-heal
     // A body with a foreign server_tool_use — but pretend detection missed it (send a
     // plain body) so we exercise the REACT path, not the predict path.
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1671,6 +1697,7 @@ test('Claude thinking response marks session as provider-protected', async () =>
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1711,6 +1738,7 @@ test('Z.AI 429 body reset hint controls provider cooldown when retry-after is mi
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1756,6 +1784,7 @@ test('Kimi 429 body wait hint controls provider cooldown when retry-after is mis
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1797,6 +1826,7 @@ test('provider 403 → RECOVERABLE cooldown (not a permanent disable), fails ove
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1897,6 +1927,7 @@ test('bug A: resumed stream has NO heartbeat comment interleaved between real ev
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -2167,6 +2198,7 @@ test('network blip: a STREAMING request whose upstream connection RESETS holds t
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
@@ -2195,6 +2227,7 @@ test('network blip: a NON-streaming request still fails fast (no keepalive to ho
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'test', messages: [] }), // NOT streaming
@@ -2235,6 +2268,7 @@ test('the latched effort level is applied UP FRONT on later turns (no repeat 400
   });
   const proxyPort = await listen(proxy);
   const turn = () => fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+    signal: AbortSignal.timeout(20_000),
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-maxpool-session': 'sess-effort' },
     body: JSON.stringify({ model: 'test', messages: [], output_config: { effort: 'xhigh' } }),
@@ -2323,6 +2357,7 @@ test('fast-429 retry-after never exceeds the CLI-retriable bound (60s)', async (
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test' },
       body: JSON.stringify({ model: 'test', messages: [] }),  // non-streaming: the streaming shape is HELD (see the hold-chain test)
@@ -2371,6 +2406,7 @@ test('streaming request with finite-beyond-window reset is HELD the window, not 
   try {
     const startedAt = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      signal: AbortSignal.timeout(20_000),
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test' },
       body: JSON.stringify({ model: 'test', stream: true, messages: [] }),
