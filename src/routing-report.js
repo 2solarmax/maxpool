@@ -54,7 +54,7 @@ export function buildRoutingReport(am, now) {
   const quotas = [];
   for (const account of am.accounts) {
     if (account.remote || account.type === 'pool') continue;
-    const owner = am._localCacheKeys(account)[0];
+    const owner = am._localCacheKeys(account, { readOnly: true })[0];
     if (owners.has(owner)) continue;
     owners.add(owner);
     const sample = am.routingCapacity.snapshot(owner, now, demandBetween, 12);

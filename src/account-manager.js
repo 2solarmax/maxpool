@@ -6972,7 +6972,7 @@ export class AccountManager {
   capacityReportHistory(a, window) {
     const group = this.capacityGroupOf(a);
     const length = WINDOW_MS_BY_KIND[window];
-    const localNames = new Set(group.filter(x => !x.remote).map(x => x.name));
+    const localNames = new Set(this.accounts.filter(x => !x.remote).map(x => x.name));
     const sources = [], held = [], seen = new Set();
     let cutoff = -Infinity;
     // Each window is this identity's ('mine'), provably another account's ('foreign': left
@@ -7022,7 +7022,7 @@ export class AccountManager {
       // that account's ledger, not this one's. Otherwise a window is this identity's only
       // when its owner stamp, or the identity its name was bound to, is this mirror's own.
       const old = x.remote.remoteName;
-      if (!old || localNames.has(old) || seen.has(old) || this.accounts.some(y => !y.remote && y.name === old)) continue;
+      if (!old || localNames.has(old) || seen.has(old)) continue;
       seen.add(old);
       add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW,
         this._reportOwner(x, old), this.capacity.openCycle(old, window));
@@ -7044,35 +7044,42 @@ export class AccountManager {
     return { history: mergeCycles(local, remote), withheld, unproven: held.some(h => h.unproven) };
   }
 
-  /** Compare stamps to this row, never to the list of unrelated accounts currently loaded.
-   *  Missing, opaque or mixed stamps cannot prove a contribution belongs elsewhere. */
+  /** One read-only ownership rule for history, open windows and link exports.
+   *  A bare login can already belong to a workspace no longer in the account list. */
   _reportOwner(x, name) {
     const provider = cacheProvider(x);
-    const id = this.capacityIdentity(x);
+    const id = this.capacityIdentity(x) || (!x.remote && x.type === 'apikey' && credentialFp(x.credential));
     const uuid = x.remote ? x.remoteUuid : x.accountUuid;
-    const org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid;
     const known = new Set();
-    if (id) {
-      if (x.type === 'oauth' && uuid) {
-        const orgs = this._capacityOrgs(provider, uuid);
-        if (org) {
-          known.add(id);
-          const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
-          if (native) known.add(native);
-        }
-        if (orgs.size <= 1) known.add(`uuid:${uuid}`);
-      } else known.add(id);
-    }
+    let org, bareStamp, assigned;
+    if (x.type === 'oauth' && uuid) {
+      const orgs = this._capacityOrgs(provider, uuid);
+      // All aliases in a single-org group contribute the same identity evidence.
+      org = (x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId)
+        || (orgs.size === 1 ? [...orgs][0] : null);
+      const bare = `uuid:${uuid}`;
+      bareStamp = JSON.stringify([provider, bare]);
+      assigned = this.capacity.assignedCacheOwner(bareStamp);
+      if (!assigned && orgs.size <= 1) known.add(bare);
+      if (org) {
+        known.add(`${bare}:${org}`);
+        const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
+        if (native) known.add(native);
+      }
+    } else if (id) known.add(id);
     const classify = stamp => {
       if (!id || typeof stamp !== 'string') return 'unknown';
+      if (assigned && stamp === bareStamp) stamp = assigned;
       let pair;
       try { pair = JSON.parse(stamp); } catch { return 'unknown'; }
       if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => typeof v === 'string' && v)) return 'unknown';
       const [family, key] = pair;
       if (family !== provider) return 'foreign';
       if (known.has(key)) return 'mine';
-      // A user mismatch or two explicitly different organizations are disjoint.
-      // An old link without an organization cannot disprove a qualified stamp.
+      if (uuid && key.startsWith('unknown-organization:')) {
+        const user = key.slice('unknown-organization:'.length);
+        return user && user !== uuid ? 'foreign' : 'unknown';
+      }
       if (uuid && key.startsWith('uuid:')) {
         const parts = key.split(':');
         if (parts.length > 3 || !parts[1]) return 'unknown';
@@ -7081,13 +7088,10 @@ export class AccountManager {
       return 'unknown';
     };
     return c => {
-      // Only the local binding may establish ownership of an unstamped local window.
-      if (!x.remote && this.capacityOwnedBy(x, c, name)) return 'mine';
       const primary = c.owner === undefined ? this.capacity.identityOf(name) : c.owner;
       const owners = [primary, ...(c.otherOwners || [])].map(classify);
       if (owners.every(who => who === 'foreign')) return 'foreign';
-      if (x.remote && owners.every(who => who === 'mine')) return 'mine';
-      return 'unknown';
+      return owners.every(who => who === 'mine') ? 'mine' : 'unknown';
     };
   }
 
@@ -7100,14 +7104,7 @@ export class AccountManager {
    *  before stamps belongs to the identity bound to its name (bound once, at the first
    *  boot or accrual after this change). A name alone is never identity evidence. */
   capacityOwnedBy(account, cycle, name = account.name) {
-    const keys = new Set(this._capacityIdentityKeys(account));
-    if (!keys.size) return false;
-    if (cycle.owner === undefined) {
-      // A name that waited for an identity binds once a holder of the expected kind has one.
-      if (this.capacity.identityOf(name) == null) this._bindWaitingCapacityName(name);
-      return this._capacityAccountIdentities(account).includes(this.capacity.identityOf(name));
-    }
-    return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
+    return this._reportOwner(account, name)(cycle) === 'mine';
   }
 
   /** History saved before owner stamps belongs to the account configured under each
@@ -7118,7 +7115,7 @@ export class AccountManager {
     // A record created from now on belongs to the account holding its name.
     this.capacity.identityFor = name => {
       const a = holder(name);
-      return a ? this._capacityAccountIdentities(a)[0] ?? null : null;
+      return a ? this._capacityBinding(a) : null;
     };
     for (const name of this.capacity.accounts()) {
       const a = holder(name);
@@ -7131,38 +7128,27 @@ export class AccountManager {
       // cannot inherit its windows. A name held by an account whose identity is not
       // known yet, by another kind of account, or only expected from the config, waits.
       const fits = a && cacheProvider(a) === this.capacity.kindExpectedFor(name);
-      const identity = fits ? this._capacityAccountIdentities(a)[0] : null;
+      const identity = fits ? this._capacityBinding(a) : null;
       this.capacity.bindIdentity(name, identity || (kind ? null : 'unattributed'));
     }
   }
 
-  _bindWaitingCapacityName(name) {
+  bindWaitingCapacityName(name) {
+    if (this.capacity.identityOf(name) != null || !this.capacity.kindExpectedFor(name)) return;
     const a = this.accounts.find(x => !x.remote && x.name === name);
-    const id = a && cacheProvider(a) === this.capacity.kindExpectedFor(name) ? this._capacityAccountIdentities(a)[0] : null;
-    if (id) this.capacity.bindIdentity(name, id);
-  }
-
-  /** The account itself, not a cache key form. The first entry is bound. An entry
-   *  without an organization also matches while the user has at most one organization
-   *  here, so learning it later keeps the history and a second one cannot take it. */
-  _capacityAccountIdentities(account) {
-    if (!this._capacityIdentityKeys(account).length) return [];
-    const provider = cacheProvider(account);
-    const native = nativeCodexOwnerIdentity(account);
-    if (native || account.type !== 'oauth' || !account.accountUuid) {
-      const id = native || accountIdentity(account) || (account.type === 'apikey' && credentialFp(account.credential));
-      return [JSON.stringify([provider, id])];
+    if (a && cacheProvider(a) === this.capacity.kindExpectedFor(name)) {
+      this.capacity.bindIdentity(name, this._capacityBinding(a));
     }
-    const bare = JSON.stringify([provider, `uuid:${account.accountUuid}`]);
-    const orgs = this._capacityOrgs(provider, account.accountUuid);
-    const own = account.organizationUuid ? [JSON.stringify([provider, `uuid:${account.accountUuid}:${account.organizationUuid}`])] : [];
-    return orgs.size <= 1 ? [...own, bare] : own;
   }
 
-  _capacityIdentityKeys(account) {
-    const known = nativeCodexOwnerIdentity(account) || accountIdentity(account)
-      || (account.type === 'apikey' && account.credential);
-    return known ? this._localCacheKeys(account) : [];
+  _capacityBinding(account) {
+    const id = nativeCodexOwnerIdentity(account) || accountIdentity(account)
+      || (account.type === 'apikey' && credentialFp(account.credential));
+    if (!id) return null;
+    const provider = cacheProvider(account);
+    if (account.type === 'oauth' && !account.organizationUuid
+      && this._capacityOrgs(provider, account.accountUuid).size > 1) return null;
+    return JSON.stringify([provider, id]);
   }
 
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with
@@ -7245,23 +7231,20 @@ export class AccountManager {
     // window + day buckets (the 7d volume) are the real signals for such accounts.
     const windows = account.type === 'provider' && account.quota?.weeklyAbsent
       ? ['ses'] : ['ses', 'wk'];
+    if (!account.remote) this.bindWaitingCapacityName(account.name);
     this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, account.remote ? false : this._localCacheKeys(account)[0]);
   }
 
-  _localCacheKeys(account) {
+  _localCacheKeys(account, { readOnly = false } = {}) {
     const key = cacheOwnerKey(account);
     if (account.type !== 'oauth' || !account.accountUuid || nativeCodexOwnerIdentity(account)) return [key];
     // The account/organization pair is often learned after the first request.
     // Scope the original observations once, only when one organization qualifies.
-    const orgs = new Set();
-    for (const a of this.accounts) {
-      if (cacheProvider(a) !== cacheProvider(account) || (a.remoteUuid || a.accountUuid) !== account.accountUuid) continue;
-      const org = a.remoteOrganizationUuid || a.organizationUuid;
-      if (org) orgs.add(org);
-    }
+    const orgs = this._capacityOrgs(cacheProvider(account), account.accountUuid);
     const bare = cacheOwnerKey({ ...account, organizationUuid: null });
     const single = orgs.size === 1 ? cacheOwnerKey({ ...account, organizationUuid: [...orgs][0] }) : null;
-    const assigned = this.capacity.assignCacheOwner(bare, single);
+    // A display read can project the same result without assigning the cache.
+    const assigned = readOnly ? (this.capacity.assignedCacheOwner(bare) || single) : this.capacity.assignCacheOwner(bare, single);
     const primary = account.organizationUuid ? key : single || (assigned
       ? JSON.stringify([cacheProvider(account), 'unknown-organization:' + account.accountUuid]) : bare);
     return assigned === primary ? [primary, bare] : [primary];
@@ -7276,7 +7259,7 @@ export class AccountManager {
       const stale = now - snapshot.asOf > STATUS_STALE_DOWN_MS;
       return account._remoteCacheOffline || stale ? { ...snapshot, offline: true } : snapshot;
     }
-    const observations = this._localCacheKeys(account).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
+    const observations = this._localCacheKeys(account, { readOnly: true }).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
     if (observations.length <= 1) return observations[0] || null;
     return { ...combineCacheWindows(observations), source: observations.at(-1).source };
   }
@@ -7294,7 +7277,7 @@ export class AccountManager {
     };
     for (const account of this.accounts) {
       if (account.remote) continue;
-      for (const key of this._localCacheKeys(account)) represented.add(key);
+      for (const key of this._localCacheKeys(account, { readOnly: true })) represented.add(key);
       add(cacheProvider(account), this._ownerCacheWindows(account, now));
     }
     // Keep unassigned organizations and removed accounts in the holder's total.
@@ -7955,6 +7938,7 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
+    this.bindWaitingCapacityName(acctData.name);
     return index;
   }
 
@@ -7998,6 +7982,7 @@ export class AccountManager {
       account.consecutiveFailures = 0;
       account.refreshDead = false;
     }
+    this.bindWaitingCapacityName(account.name);
     return idx;
   }
 

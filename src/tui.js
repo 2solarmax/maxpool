@@ -1192,9 +1192,9 @@ function capacityTable(rows, W, cost) {
   let cols = ['Account', 'Provider', 'Where', 'Plan', 'Current', 'Prev', 'Med-3', 'Med-all', 'N', cost];
   const widths = new Map(cols.map(c => [c, Math.max(cellWidth(c), ...rows.map(r => vw(r[c])))]));
   const width = () => cols.reduce((n, c) => n + widths.get(c) + 2, 0);
-  // The price per million is what this page is for, so it outlives the summary columns,
-  // and Med-3, which it is computed from, outlives the other summaries.
-  for (const drop of ['Where', 'Plan', 'Med-all', 'N', 'Med-3', cost, 'Provider', 'Prev']) {
+  // Keep the plan and the recent median beside the price when space permits.
+  const detail = rows.some(r => strip(r.Plan) !== '--') ? ['Prev', 'Plan'] : ['Plan', 'Prev'];
+  for (const drop of ['Where', 'Med-all', 'N', ...detail, 'Med-3', cost, 'Provider']) {
     if (width() + (projected ? 9 : 0) <= W) break;
     cols = cols.filter(c => c !== drop);
   }
@@ -1203,7 +1203,7 @@ function capacityTable(rows, W, cost) {
     return '  ' + pad(row ? row[c] : c, widths.get(c));
   }).join('');
   return [dimUnderline(fitLine(line(null), W)), ...rows.map(row => {
-    // Below about 44 columns even the short note no longer fits: leave it off.
+    // Drop the note whole if even its short form does not fit.
     const note = W - width() >= 27 ? '  5h only · no weekly limit' : width() + 9 <= W ? '  5h only' : '';
     return line(row) + (row.note && note ? dim(note) : '');
   })];
@@ -4961,21 +4961,23 @@ export class TUI {
       "Withheld = a shared window lacks another pool's part or predates its history",
       'Old count = before 2026-11-06. No sample = too little to measure',
       'Unproven = laptop or cloud owner unknown. Account ? = identity unknown',
-      'Plan -- = no terms on record. Ended = term over. Multiple plans = 2+ active',
+      'Plan -- = no terms on record. Ended = term over',
+      'Multiple plans = overlapping subscriptions or conflicting terms',
       'Plan or period with ? = missing price, currency or billing period',
       'Cost = plan price per month (quarter ÷ 3, year ÷ 12), in the plan currency',
       '1st wk MM-DD = first week ends then. No week yet / first 5h = none finished',
       'Tokens = processed tokens (provider-native), including cache reads and writes',
       'Different tokenizers and workloads make provider comparisons approximate',
       `${costLabel} = Cost ÷ (weekly Med-3 in millions × 30.44/7)`,
-      'Live = priced on the open window. Renews = next renewal price. Est = default',
-      'Est shows only while no plan file is configured',
-      'Cost column: -- = no price on record. No data = no weekly basis',
+      'Live = priced on the open window. Renews = next renewal price',
+      'Est = monthly estimate used only when no plan file is configured',
+      'Cost column: -- = no usable price. No data = no weekly basis',
       'Current -- with @% = too little data, shared window or unverified usage',
     ];
+    if (costLabel === 'Cost/1M') legend.push('Each row uses its own plan currency. No currency conversion');
     if (reports.some(r => r.only5h)) {
       legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. N×5h counts windows');
-      legend.push('Proj = Med-3 × 33.6');
+      legend.push('Weekly Current uses live 5h capacity × 33.6, or 5h Med-3 × 33.6 for Proj');
       legend.push('Peaks vary: the projection assumes every 5-hour window is used in full');
       legend.push('@% /5h = share of the current 5-hour window');
     }

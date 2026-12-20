@@ -18,6 +18,11 @@
 
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
+Reading capacity or exporting ownership must not assign a cache owner. A saved
+workspace assignment takes precedence over current membership. Within one group,
+use the known workspace even if an older link omits it. Compare only populated
+billing fields across aliases, and price only a complete term from one source.
+
 Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.
 A worker restores its capacity ledger after every account source has loaded,

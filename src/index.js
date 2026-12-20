@@ -3100,6 +3100,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       if (mgr.status === 'error') mgr.status = 'active';
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
+    accountManager.bindWaitingCapacityName(mgr.name);
   }
   // The terminal reads private registry paths from memory, not from link status.
   if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {

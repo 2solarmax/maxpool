@@ -464,7 +464,7 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   const tableRow = (lines, name) => lines.find(l => l.startsWith('  ') && l.includes(name));
   for (const width of [24, 28, 29, 37, 40]) {
     // Table rows start with two spaces; the title and legend are cut by the screen writer.
-    const narrow = page(am, {}, width).filter(l => l.startsWith('  ') && !/^( Capacity =| Current @%| Tokens| Med-3 =| N counts| Withheld| Old count| Unproven| Plan | Monthly| 1st wk| Different| \$\/1M =| Live =| Est shows| Cost column| Current --| 5h only| Proj =| Peaks| @% \/5h)/.test(l));
+    const narrow = page(am, {}, width).filter(l => l.startsWith('  '));
     for (const line of narrow) assert.ok(line.length <= width, `${width}: ${line.length} cells: ${line}`);
   }
   assert.equal(tableRow(page(am, {}, 28), 'short'), '  short    3.4B Proj', 'no room: the note is left off');
@@ -476,21 +476,23 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
   assert.match(legend, /† = some history withheld/);
   assert.match(legend, /Unproven = laptop or cloud owner unknown/);
-  assert.match(legend, /Est shows only while no plan file is configured/);
-  assert.match(legend, /Cost column: -- = no price on record\. No data = no weekly basis/);
+  assert.match(legend, /Est = monthly estimate used only when no plan file is configured/);
+  assert.match(legend, /Cost column: -- = no usable price\. No data = no weekly basis/);
   assert.match(legend, /N×5h counts windows/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
   assert.match(legend, /5h only: weekly = 5h × 33\.6 in weekly columns and cost/, 'the 5h view explains the projected cost too');
   assert.ok(legend.includes('$/1M = Cost ÷ (weekly Med-3 in millions × 30.44/7)'));
   assert.match(legend, /Cost = plan price per month/);
   assert.match(legend, /Withheld = a shared window lacks another pool's part/);
-  assert.match(legend, /Ended = term over\. Multiple plans = 2\+ active/);
+  assert.match(legend, /Multiple plans = overlapping subscriptions or conflicting terms/);
   assert.match(legend, /@% \/5h = share of the current 5-hour window/);
   for (const line of page(am, {}, 80).slice(4)) assert.ok(line.length <= 80, `legend fits 80 columns: ${line}`);
   // The non-USD price header is three cells wider: its legend line must still fit.
   const euro = registry(t, [{ cycle: 'annual', currency: 'EUR', price: 1200 }]);
   const foreign = page(am, euro, 80);
-  assert.match(foreign.find(l => l.includes('Account') && l.includes('Current')), /Cost\/1M/);
+  assert.match(foreign.find(l => l.includes('Account') && l.includes('Current')), /Plan.*Med-3.*Cost\/1M/);
+  assert.match(codex(foreign), /€1200\/yr.*€0\.0057/);
+  assert.ok(foreign.some(l => l.includes('No currency conversion')));
   assert.ok(foreign.some(l => l.includes('Cost/1M = Cost ÷ (weekly Med-3 in millions × 30.44/7)')));
   assert.ok(foreign.some(l => l.includes('quarter ÷ 3, year ÷ 12') && l.endsWith('in the plan currency')));
   for (const line of foreign.slice(4)) assert.ok(line.length <= 80, `legend fits 80 columns in EUR: ${line}`);
@@ -509,8 +511,12 @@ test('history waits for an identity that was not known at boot', () => {
   am.loadConfigProviders([{ name: 'glm', provider: 'zai', token: null, profiles: ['all'] }]);
   am.restoreCapacityState(payload);
   assert.equal(am.capacity.identityOf('glm'), null, 'a held name waits instead of becoming unattributed');
-  am.accounts[0].credential = 'fixture-key';
-  am.accounts[0].authToken = 'fixture-key';
+  const waiting = am.capacity.serialize();
+  page(am);
+  am.getStatus();
+  assert.deepEqual(am.capacity.serialize(), waiting, 'display and export do not claim a waiting name');
+  am.loadConfigProviders([{ name: 'glm', provider: 'zai', token: 'fixture-key', profiles: ['all'] }]);
+  assert.ok(am.capacity.identityOf('glm'), 'the lifecycle binds before the next display');
   assert.match(page(am).find(l => l.includes('glm')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the history follows once the key resolves');
   // A configured provider that did not load at all also waits.
   const pending = new AccountManager([], 0.9);
@@ -797,6 +803,69 @@ test('a contributor the report cannot pair withholds the window: an open snapsho
   const both = link(local(), [{ ...thisWeek, owned: true }]);
   both.accrueCapacity(0, { input: 1e9 }, now + 60e3);
   assert.deepEqual(read(both), [1, false, false, 1, 4.3e9, 1]);
+});
+
+test('history and status reads preserve workspace assignments, even across a move', () => {
+  const account = organizationUuid => ({ type: 'oauth', provider: 'codex', name: 'work', accountUuid: 'user', organizationUuid });
+  const make = extra => {
+    const am = new AccountManager([{ ...account(null), ...extra }], 0.9);
+    am.accrueCapacity(0, { input: 3e8 }, now - week);
+    am.capacity.closeCycle('work', 'wk', now, { resetAt: now, finalUtilization: 1 });
+    return am;
+  };
+  const sync = (am, name, org, tokens) => am.syncRemoteMirrors({ name, lastOkAt: now, status: { accounts: [{
+    ...account(org), enabled: true, quota: {}, cycles: { wk: [{ ...cloudWeek(3), owned: true, tokens }] }, open: {},
+  }] } });
+  const read = am => {
+    const before = am.capacity.serialize();
+    const rows = am.capacityRows(am.accounts.map(x => x.index));
+    assert.equal(rows.length, 1);
+    const r = capacityReport(am, rows[0], 'wk');
+    page(am);
+    assert.deepEqual(am.capacity.serialize(), before, 'rendering does not assign a cache owner');
+    am.getStatus();
+    assert.deepEqual(am.capacity.serialize(), before, 'status export is read-only too');
+    return r.stats?.last;
+  };
+  const original = make();
+  original.accounts[0].organizationUuid = 'first';
+  assert.equal(read(original), 3e8);
+  original.accrueCapacity(0, { input: 1 }, now + 1000);
+  const saved = original.capacity.serialize();
+  const bare = saved.accounts.work.wk.closed[0].owner;
+  assert.equal(JSON.parse(saved.ownerCache[bare].assignedOwner)[1], 'uuid:user:first');
+  for (const org of ['first', 'second']) {
+    const moved = new AccountManager([], 0.9);
+    moved.restoreCapacityState(structuredClone(saved));
+    sync(moved, 'link', org, 7e8);
+    assert.equal(read(moved), org === 'first' ? 1e9 : 7e8, 'a persisted assignment outranks current membership');
+  }
+  for (const order of [[null, 'first'], ['first', null]]) {
+    const am = make({ organizationUuid: 'first' });
+    am.removeAccount(0);
+    sync(am, 'left', order[0], 3e8);
+    sync(am, 'right', order[1], 4e8);
+    assert.equal(read(am), 1e9, 'the group supplies the workspace regardless of mirror order');
+  }
+  const native = make({ organizationUuid: 'first', codexAuth: 'native', codexAccountId: 'first' });
+  native.removeAccount(0);
+  native.addAccount(account('first'));
+  assert.equal(read(native), 3e8, 'the same workspace keeps its native history');
+  assert.equal(native.getStatus().accounts[0].cycles.wk[0].owned, true);
+});
+
+test('compatible alias metadata does not hide a verified price or pick a tier by order', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'capacity-terms-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'terms.json');
+  writeFileSync(file, JSON.stringify(['a', 'b'].map(account => ({ account, vendor: 'codex',
+    subscriptions: [{ currency: 'USD', cycle: 'monthly', price: account === 'a' ? 100 : null }] }))), { mode: 0o600 });
+  for (const names of [['a', 'b'], ['b', 'a']]) {
+    const am = new AccountManager(names.map(name => ({ name, type: 'oauth', provider: 'codex', accountUuid: 'u',
+      plan: { tier: name === 'a' ? 'Demo' : null, priceUsd: 100, billingMonths: 1 } })), 0.9);
+    assert.match(codex(page(am)), /Demo M \$100\/mo/);
+    assert.match(codex(page(am, { ui: { subscriptionRegistries: [{ file }] } })), /Demo M \$100\/mo/);
+  }
 });
 
 test('an open window late in its 5h window covers only that window', () => {

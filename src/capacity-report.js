@@ -132,20 +132,23 @@ export function capacityBilling(config, am, row) {
   const linked = a.remote ? lookup(a) : null;
   const sources = linked?.active.length ? [linked] : row.group.map(i => am.accounts[i]).filter(x => !x.remote).map(lookup);
   const current = sources.filter(m => m.active.length);
-  const signatures = new Set(current.map(({ active: [t] }) => JSON.stringify([
-    t.price, t.currency, t.cadence, t.billingMonths, t.endsOn, t.nextRenewal, isRenewalQuote(t),
-  ])));
-  if (current.some(m => m.active.length > 1) || signatures.size > 1) return { plan: 'Multiple plans' };
+  if (current.some(m => m.active.length > 1)) return { plan: 'Multiple plans' };
   if (current.length) {
-    const { x, active } = current[0];
-    const local = x.remote ? null : x;
-    const { price, cadence, currency, billingMonths } = active[0];
-    const period = periods[cadence] || (billingMonths > 0 && [billingMonths, `${billingMonths}mo`]);
-    if (!period || !currency || price == null) return { plan: (cadence || 'Plan') + ' ?' };
+    const terms = current.map(m => m.active[0]);
+    const months = t => periods[t.cadence]?.[0] ?? t.billingMonths;
+    // Compare known facts only. Never assemble a price from two incomplete terms.
+    const facts = [t => t.price, t => t.currency, months, t => t.endsOn, t => t.nextRenewal,
+      t => t.price == null ? null : isRenewalQuote(t)];
+    if (facts.some(get => new Set(terms.map(get).filter(v => v != null)).size > 1)) return { plan: 'Multiple plans' };
+    const complete = terms.find(t => t.price != null && t.currency && months(t) > 0);
+    if (!complete) return { plan: (terms.find(t => t.cadence)?.cadence || 'Plan') + ' ?' };
+    const { price, cadence, currency } = complete;
+    const period = periods[cadence] || [months(complete), `${months(complete)}mo`];
     const mark = currencyMark(currency);
-    const tier = cadence && currency === 'USD' && local?.plan?.tier && local.plan.priceUsd === price && local.plan.billingMonths === period[0]
-      ? `${local.plan.tier} ${cadence[0].toUpperCase()} ` : '';
-    const renewal = isRenewalQuote(active[0]) ? 'renews ' : '';
+    const tiers = new Set(current.filter(({ x }) => !x.remote && x.plan?.tier && x.plan.priceUsd === price
+      && x.plan.billingMonths === period[0]).map(({ x }) => x.plan.tier));
+    const tier = cadence && currency === 'USD' && tiers.size === 1 ? `${[...tiers][0]} ${cadence[0].toUpperCase()} ` : '';
+    const renewal = isRenewalQuote(complete) ? 'renews ' : '';
     return { plan: `${tier}${renewal}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, renewal: !!renewal,
       foreign: currency !== 'USD' };
   }

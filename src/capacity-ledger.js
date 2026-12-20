@@ -561,6 +561,8 @@ export class CapacityLedger {
 
   // Once an org-less history is identified, keep it with that subscription
   // even if another organization for the same user is configured later.
+  assignedCacheOwner(key) { return this._ownerCache.get(key)?.assignedOwner; }
+
   assignCacheOwner(key, target) {
     const history = this._ownerCache.get(key);
     if (history && target && !history.assignedOwner) history.assignedOwner = target;
