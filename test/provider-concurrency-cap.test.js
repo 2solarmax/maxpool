@@ -7,8 +7,9 @@
 //
 // The fix: a provider 429 teaches the row how many requests it carried at that moment
 // (at least one). The row then takes at most that many at a time, so a recovered row
-// is eased back in instead of stampeded, and the cap grows back as requests succeed.
-// The bench itself (owner 2026-10-21, provider-429-backoff) is unchanged.
+// is eased back in instead of stampeded. The limit grows back as requests succeed, but
+// never into the depth the provider already refused; an hour without a refusal forgets
+// it. The bench itself (owner 2026-10-21, provider-429-backoff) is unchanged.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,24 +18,56 @@ import { AccountManager } from '../src/account-manager.js';
 const glm = (name) => ({ name, type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://glm', profiles: ['all'] });
 const claude = (name) => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 });
 const ri = (extra = {}) => ({ profile: 'all', ...extra });
-// The bench ran out (same helper as provider-429-backoff.test.js).
-const readmit = (a) => { a.status = 'active'; a.rateLimitedUntil = Date.now() - 1; };
+// Production-like routing: a provider row is request-compatible (the default mode bars it).
+const PRODUCTION_ROUTING = { routingMode: 'balance', crossProviderFallbackPolicy: 'when-exhausted' };
+const manager = (accounts) => new AccountManager(accounts, 0.9, PRODUCTION_ROUTING);
+// The bench ran out: the row stays 'throttled' on paper and the next availability
+// check expires it (the production path), so nothing is re-admitted by hand.
+const readmit = (a) => { assert.equal(a.status, 'throttled', 'fixture: the row is benched'); a.rateLimitedUntil = Date.now() - 1; };
 const ok = (am, lease) => am.releaseAccount(lease, { success: true, status: 200 });
 
 // z.ai refused a request while `others` of our requests were already running on the row.
-function refuse(am, others) {
+// Returns the leases that stay held; asserts its own preconditions.
+function refuse(am, others, options = {}) {
   const held = [];
-  for (let i = 0; i < others; i++) held.push(am.acquireAccount(ri()));
+  for (let i = 0; i < others; i++) {
+    const l = am.acquireAccount(ri());
+    assert.equal(l?.account?.name, am.accounts[0].name, `fixture: helper request ${i + 1} must get a lease on the row`);
+    held.push(l);
+  }
+  assert.equal(am.accounts[0].inFlight, others, 'fixture: inFlight counts the held leases');
   const refused = am.acquireAccount(ri());
-  assert.ok(refused, 'the refused request had a lease');
+  assert.equal(refused?.account?.name, am.accounts[0].name, 'fixture: the refused request must get a lease');
   // The request path benches before it releases the refused lease: inFlight includes it.
-  am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+  am.markRateLimited(0, 5, { status: 429, recordFailure: false, ...options });
+  assert.equal(am.accounts[0].status, 'throttled', 'fixture: the refusal benches the row');
   am.releaseAccount(refused, { status: 429, error: 'rate_limited' });
+  assert.equal(am.accounts[0].providerCap ?? null, Math.max(1, others), 'fixture: the refusal taught the limit');
   return held;
 }
 
+// Let the helper's running requests finish without counting towards the ease-in round
+// (a success in the same millisecond as the refusal would otherwise be counted).
+function settle(am, held) {
+  for (const l of held) ok(am, l);
+  assert.equal(am.accounts[0].inFlight, 0, 'fixture: nothing is running any more');
+  am.accounts[0].providerCapOk = 0;
+}
+
+// Lease the row up to its limit and release them all successfully: one full round.
+function roundOk(am, limit) {
+  const leases = [];
+  for (let i = 0; i < limit; i++) {
+    const l = am.acquireAccount(ri());
+    assert.equal(l?.account?.name, am.accounts[0].name, `fixture: slot ${i + 1} of ${limit} must get a lease`);
+    leases.push(l);
+  }
+  assert.equal(am.acquireAccount(ri()), null, `fixture: nothing past the limit of ${limit}`);
+  for (const l of leases) ok(am, l);
+}
+
 test('a GLM row that refused a request beside one running request takes one at a time after its bench', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+  const am = manager([glm('g1')]);
   const [running] = refuse(am, 1);
   readmit(am.accounts[0]);
   assert.equal(am.acquireAccount(ri()), null, 'no second request while the first is still running');
@@ -45,16 +78,16 @@ test('a GLM row that refused a request beside one running request takes one at a
 });
 
 test('a refusal with nothing else running still eases the row back in one request at a time', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+  const am = manager([glm('g1')]);
   refuse(am, 0);
   readmit(am.accounts[0]);
   const first = am.acquireAccount(ri());
-  assert.equal(first?.account.name, 'g1');
+  assert.equal(first?.account.name, 'g1', 'fixture: the eased-in request must get a lease');
   assert.equal(am.acquireAccount(ri()), null, 'a recovered row is not stampeded');
 });
 
 test('the learned limit is the number of requests running at the refusal, not lower', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+  const am = manager([glm('g1')]);
   const held = refuse(am, 3);
   readmit(am.accounts[0]);
   assert.equal(am.acquireAccount(ri()), null, 'three running: at the limit');
@@ -63,35 +96,82 @@ test('the learned limit is the number of requests running at the refusal, not lo
   assert.equal(am.acquireAccount(ri()), null, 'back at three');
 });
 
-test('successes raise the limit again, one step per full round, and it disappears past the pin limit', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
-  refuse(am, 0);
-  readmit(am.accounts[0]);
+test('the refused depth is a ceiling: after a refusal at depth 3 the limit stays 2 across full rounds of successes', () => {
+  const am = manager([glm('g1')]);
   const a = am.accounts[0];
-  const limit = am._pinBusyLimit(a);
-  let seen = 1;
-  for (let round = 0; round < 40 && a.providerCap != null; round++) {
-    const leases = [];
-    for (let i = 0; i < a.providerCap; i++) leases.push(am.acquireAccount(ri()));
-    assert.ok(leases.every(Boolean), `round ${round}: every slot under the limit is usable`);
-    assert.equal(am.acquireAccount(ri()), null, `round ${round}: nothing past the limit`);
-    for (const l of leases) ok(am, l);
-    if (a.providerCap != null) { assert.ok(a.providerCap >= seen); seen = a.providerCap; }
-  }
-  assert.equal(a.providerCap ?? null, null, `the limit is dropped once it passes ${limit}`);
+  settle(am, refuse(am, 2));
+  assert.equal(a.providerCapCeil, 3, 'the ceiling is the depth that was refused');
+  readmit(a);
+  roundOk(am, 2);
+  assert.equal(a.providerCap, 2, 'one full round does not step into the refused depth');
+  roundOk(am, 2);
+  assert.equal(a.providerCap, 2, 'nor a second');
 });
 
-test('a limit with no refusal for an hour is forgotten', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+test('a deeper ceiling still lets full rounds step the limit up, and it stops one short of the ceiling', () => {
+  const am = manager([glm('g1')]);
+  const a = am.accounts[0];
+  settle(am, refuse(am, 2));
+  a.providerCapCeil = 5;      // a refusal at depth 5 is on record (set directly: the learned ceiling is cap + 1)
+  readmit(a);
+  roundOk(am, 2);
+  assert.equal(a.providerCap, 3, 'two successes: one step up');
+  roundOk(am, 3);
+  assert.equal(a.providerCap, 4, 'a full round at 3: one more step');
+  roundOk(am, 4);
+  assert.equal(a.providerCap, 4, 'a step to 5 would re-probe the refused depth: it stays');
+});
+
+test('a new refusal overwrites both the limit and the ceiling', () => {
+  const am = manager([glm('g1')]);
+  const a = am.accounts[0];
+  settle(am, refuse(am, 3));
+  assert.equal(a.providerCap, 3);
+  assert.equal(a.providerCapCeil, 4);
+  readmit(a);
+  const held = [am.acquireAccount(ri()), am.acquireAccount(ri())];
+  assert.ok(held.every(Boolean), 'fixture: two leases under the limit');
+  const refused = am.acquireAccount(ri());
+  assert.ok(refused, 'fixture: a third lease under the limit of three');
+  am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+  am.releaseAccount(refused, { status: 429, error: 'rate_limited' });
+  assert.equal(a.providerCap, 2, 'the limit follows the new refusal down');
+  assert.equal(a.providerCapCeil, 3, 'and so does the ceiling');
+  settle(am, held);
+});
+
+test('a limit with no refusal for an hour is forgotten together with its ceiling', () => {
+  const am = manager([glm('g1')]);
   const [running] = refuse(am, 1);
   readmit(am.accounts[0]);
   am.accounts[0].providerCapAt = Date.now() - 61 * 60_000;
-  assert.ok(am.acquireAccount(ri()), 'an hour-old limit no longer holds the row back');
+  const again = am.acquireAccount(ri());
+  assert.ok(again, 'an hour-old limit no longer holds the row back');
+  assert.equal(am.accounts[0].providerCap ?? null, null, 'the limit is cleared');
+  assert.equal(am.accounts[0].providerCapCeil ?? null, null, 'and so is the ceiling');
   ok(am, running);
+  ok(am, again);
+});
+
+test('successes raise the limit again below a deep ceiling, and it disappears past the pin limit', () => {
+  const am = manager([glm('g1')]);
+  const a = am.accounts[0];
+  settle(am, refuse(am, 0));
+  a.providerCapCeil = 1000;   // no refusal anywhere near: only the pin limit ends the climb
+  readmit(a);
+  const limit = am._pinBusyLimit(a);
+  let seen = 1;
+  for (let round = 0; round < 40 && a.providerCap != null; round++) {
+    const before = a.providerCap;
+    roundOk(am, before);
+    if (a.providerCap != null) { assert.ok(a.providerCap >= seen, `limit never shrinks on success (${before} → ${a.providerCap})`); seen = a.providerCap; }
+  }
+  assert.equal(a.providerCap ?? null, null, `the limit is dropped once it passes ${limit}`);
+  assert.equal(a.providerCapCeil ?? null, null, 'the ceiling goes with it');
 });
 
 test('a row at its limit tells the queue to wait a moment, never that the pool is gone', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+  const am = manager([glm('g1')]);
   refuse(am, 1);
   readmit(am.accounts[0]);
   assert.equal(am.hasAvailableRoute(ri()), false, 'no route while the row is full');
@@ -100,18 +180,64 @@ test('a row at its limit tells the queue to wait a moment, never that the pool i
   assert.equal(plan.cause, 'concurrency_cap');
 });
 
+test('a request held only by the learned limit re-checks within about a second, not after the minute repoll', () => {
+  const am = manager([glm('g1')]);
+  const [running] = refuse(am, 1);
+  readmit(am.accounts[0]);
+  const plan = am.nextRetryForRequest(ri());
+  assert.equal(plan.cause, 'concurrency_cap', 'fixture: the hold is the learned limit');
+  assert.ok(plan.retryAfterMs <= 2000, `a slot frees at any moment: repoll soon, got ${plan.retryAfterMs}ms`);
+  ok(am, running);
+});
+
+test('the learned limit does not shorten the hold of an unrelated block (a benched row keeps its real wait)', () => {
+  const am = manager([glm('g1')]);
+  const [running] = refuse(am, 1);
+  // Bench for a while again (the production shape: every waiter refused at expiry).
+  am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+  const plan = am.nextRetryForRequest(ri());
+  assert.equal(plan.cause, 'rate_limited', 'fixture: the hold is the bench');
+  assert.ok(plan.retryAfterMs > 2000, `the bench's real wait is reported, got ${plan.retryAfterMs}ms`);
+  ok(am, running);
+});
+
 test('a linked pool pinning a full GLM row hears "busy" (wait for a slot), not "unavailable"', () => {
-  const am = new AccountManager([glm('g1')], 0.9);
+  const am = manager([glm('g1')]);
   refuse(am, 1);
   readmit(am.accounts[0]);
   const pinned = { profile: 'all', pinAccount: 'g1' };
-  assert.equal(am.acquireAccount(pinned), null);
+  assert.equal(am.acquireAccount(pinned), null, 'the full row refuses the pin');
   assert.equal(pinned.pinRefusal, 'busy');
   assert.equal(pinned.pinRefusedBusy, true);
 });
 
+test('a cap-full row is not handed out by the "resets soonest" fallback', () => {
+  const am = manager([glm('g1')]);
+  const [running] = refuse(am, 1);
+  const a = am.accounts[0];
+  // Past 5h reset on an active row: the only reason the fallback would pick it.
+  a.status = 'active';
+  a.rateLimitedUntil = null;
+  a.quota.unified5hReset = Date.now() - 1000;
+  assert.equal(a.inFlight, 1, 'fixture: one request still running');
+  assert.equal(a.providerCap, 1);
+  assert.equal(am.acquireAccount(ri()), null, 'no lease past the learned limit');
+  ok(am, running);
+});
+
+test('a cap-full row with a past bench and a non-throttled status is not handed out by the fallback either', () => {
+  const am = manager([glm('g1')]);
+  const [running] = refuse(am, 1);
+  const a = am.accounts[0];
+  a.status = 'active';
+  a.rateLimitedUntil = Date.now() - 1;
+  assert.equal(a.providerCap, 1);
+  assert.equal(am.acquireAccount(ri()), null, 'no lease past the learned limit');
+  ok(am, running);
+});
+
 test('Claude accounts and GLM rows that never refused are untouched', () => {
-  const am = new AccountManager([glm('g1'), claude('c1')], 0.9);
+  const am = manager([glm('g1'), claude('c1')]);
   const leases = [];
   for (let i = 0; i < 5; i++) leases.push(am.acquireAccount({ profile: 'all', onlyProvider: 'zai' }));
   assert.ok(leases.every(l => l?.account.name === 'g1'), 'no limit on a row that never refused');
@@ -120,7 +246,7 @@ test('Claude accounts and GLM rows that never refused are untouched', () => {
 });
 
 test('the status shows the learned limit, and hands it to a linked pool as the pin limit', () => {
-  const am = new AccountManager([glm('g1'), glm('g2')], 0.9);
+  const am = manager([glm('g1'), glm('g2')]);
   refuse(am, 2);
   const rows = am.getStatus().accounts;
   const capped = rows.find(a => a.name === 'g1');
@@ -131,6 +257,23 @@ test('the status shows the learned limit, and hands it to a linked pool as the p
   assert.equal(free.pinBusyAt, am._pinBusyLimit(free), 'an untouched row keeps the usual limit');
 });
 
+test('a provider 429 logs the provider numeric code, and nothing else from the body', () => {
+  const am = manager([glm('g1')]);
+  const lines = [];
+  const orig = console.log;
+  console.log = (...args) => { lines.push(args.join(' ')); orig(...args); };
+  try {
+    am.markRateLimited(0, 5, { status: 429, recordFailure: false, providerCode: '1302' });
+    am.markRateLimited(0, 5, { status: 429, recordFailure: false, providerCode: 'not-a-code' });
+    am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+  } finally { console.log = orig; }
+  const limited = lines.filter(l => l.includes('rate limited for'));
+  assert.equal(limited.length, 3, `fixture: three bench lines, got ${limited.length}`);
+  assert.match(limited[0], /rate limited for \d+s.*\(code 1302\)/, 'the code reaches the log line');
+  assert.doesNotMatch(limited[1], /code|not-a-code/, 'a non-numeric value is dropped');
+  assert.doesNotMatch(limited[2], /\(code/, 'no code, no suffix');
+});
+
 // The "no account" sentence must name the side that is actually busy. When every GLM row
 // is in a short refusal cooldown while the Claude rows are out of quota for days, the old
 // text read "all N Claude accounts and the GLM/Kimi providers are momentarily at their
@@ -138,15 +281,25 @@ test('the status shows the learned limit, and hands it to a linked pool as the p
 import { __serverTest } from '../src/server.js';
 const { unavailableMessage } = __serverTest;
 
-test('when only the GLM rows are briefly busy, the no-account sentence says so', () => {
-  const am = new AccountManager([glm('g1'), glm('g2'), claude('c1')], 0.9);
+test('when the GLM rows are briefly busy and the Claude rows are out of quota, the no-account sentence says both', () => {
+  const am = manager([glm('g1'), glm('g2'), claude('c1')]);
   am.accounts[0].status = 'throttled';
   am.accounts[0].rateLimitedUntil = Date.now() + 45_000;
   am.accounts[1].status = 'throttled';
   am.accounts[1].rateLimitedUntil = Date.now() + 45_000;
   am.accounts[2].quota.unified7d = 1;
   am.accounts[2].quota.unified7dReset = Date.now() + 5 * 86400_000;
+  assert.equal(am._retryInfo(am.accounts[0], null).cause, 'rate_limited', 'fixture: GLM rows are in a short bench');
+  assert.equal(am._retryInfo(am.accounts[2], null).cause, 'weekly_exhausted', 'fixture: the Claude row is out of weekly quota');
   const msg = unavailableMessage(am, {}, 45, true);
   assert.match(msg, /GLM/, 'names GLM as the busy side');
-  assert.doesNotMatch(msg, /Claude accounts? (and|are|is)/, 'does not blame the Claude accounts');
+  assert.match(msg, /Claude account is out of quota/, 'says the Claude account is out of quota');
+  assert.doesNotMatch(msg, /Claude accounts? (and|are|is) (momentarily )?at their limit/, 'does not say the Claude accounts are at their limit');
+  assert.doesNotMatch(msg, /Claude accounts?[^.]*momentarily/, 'never "momentarily" about the Claude accounts');
+});
+
+test('a stub manager without the retry oracle keeps the generic no-account sentence', () => {
+  const stub = { accounts: [{ name: 'g1', type: 'provider', provider: 'zai', enabled: true }], _claudeFallbackFor: () => 'when-exhausted' };
+  const msg = unavailableMessage(stub, {}, 45, true);
+  assert.match(msg, /No account can take this request/);
 });

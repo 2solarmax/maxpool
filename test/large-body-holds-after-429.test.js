@@ -1,8 +1,8 @@
 // A request body too large to replay across accounts (over retry.maxRetryBufferBytes)
 // can still be HELD while it waits for capacity: the queue takes bodies up to its own
 // larger limit, and holding needs no replay. The no-route path already queued such a
-// request. But when the upstream refused the one attempt (a 429, an overload, or a
-// linked pool's refusal), the failover branches handed the queue the RETRY limit
+// request. But when the upstream refused the one attempt (a 429, a retriable status such
+// as 503, or a linked pool's refusal), the failover branches handed the queue the RETRY limit
 // instead, so the request was answered at once with "No account can take this request"
 // although a route was about to free.
 import test from 'node:test';
@@ -29,7 +29,6 @@ const rateLimited = res => {
   });
   res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'rejected' } }));
 };
-const overloaded = res => { res.writeHead(529, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })); };
 
 // `answer(res, am)` refuses the first send and frees the account shortly after.
 async function run(answer) {
@@ -70,8 +69,14 @@ test('a body too large to replay is still held after a 429, and is served when t
   assert.ok(r.elapsed >= 100, `it waited for the account (${r.elapsed}ms)`);
 });
 
-test('a body too large to replay is still held after an overloaded answer', async () => {
-  const r = await run((res, am) => { overloaded(res); freeAfter(am, 150, a => { a.cooldownUntil = Date.now() - 1; }); });
+test('a body too large to replay is still held after a retriable upstream status (503)', async () => {
+  // The retriable-status branch benches through cooldownUntil, so freeing the account means clearing exactly that.
+  const r = await run((res, am) => {
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'unavailable' } }));
+    freeAfter(am, 150, a => { assert.ok(a.cooldownUntil, 'fixture: the 503 benched the account through cooldownUntil'); a.cooldownUntil = null; });
+  });
   assert.equal(r.status, 200, `held, not answered at once: ${r.text.slice(0, 160)}`);
   assert.equal(r.seen.length, 2, `sent again after the hold (sends: ${r.seen.length})`);
+  assert.ok(r.elapsed >= 100, `it waited for the account (${r.elapsed}ms)`);
 });

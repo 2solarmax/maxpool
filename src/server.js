@@ -1548,7 +1548,8 @@ async function forwardRequest(
         res.setHeader('x-maxpool-pin-refusal', requestInfo.pinRefusal || 'unavailable');
         if (pinned) {
           res.setHeader('x-maxpool-pin-inflight', String(pinned.inFlight || 0));
-          res.setHeader('x-maxpool-pin-limit', String(accountManager._pinBusyLimit(pinned)));
+          // The effective depth limit: the learned provider cap when it is lower (same as getStatus().pinBusyAt).
+          res.setHeader('x-maxpool-pin-limit', String(Math.min(accountManager._pinBusyLimit(pinned), pinned.providerCap || Infinity)));
         }
       } catch { /* headers sent */ }
       sendErrorResponse(res, requestInfo, 503, { type: 'error', error: {
@@ -2738,6 +2739,7 @@ async function forwardRequest(
       accountManager.markRateLimited(account.index, retryAfter, {
         zaiSessionDeadline: resetAtMs,
         status: 429,
+        providerCode: providerErrorCode(errorBody),
         recordFailure: false,
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
         modelScope: rateLimit.modelScope || null,
@@ -2989,7 +2991,7 @@ async function forwardRequest(
       const queued = await queueAndRetry(
         `all routes failed after ${upstreamRes.status} from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'capacity',
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
         { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'] },
       );
       if (queued) return;
@@ -4251,20 +4253,63 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
   // Which side is actually holding the request up? The one-line summary said "all N
   // Claude accounts and the GLM/Kimi providers are … at their limit" whenever ANY route
   // was missing, so a GLM-only slowdown read as a Claude problem and sent the reader to
-  // the Claude rows. When every Claude account is free and only the providers are busy,
-  // say that.
-  const providers = enabledProviders(accountManager);
-  if (accountManager._isAvailable && providers.length && providers.every(a => !accountManager._isAvailable?.(a, { allowWeeklyReserve: true, allowWeeklyCritical: true }))
-      && accountManager.accounts.some(a => a.type !== 'provider' && a.enabled !== false
-        && accountManager._isAvailable?.(a, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: accountManager._availabilityModel?.(a, requestInfo) }))) {
-    const label = providerLabel(providers);
-    return `No account can take this request right now — the ${label} account${providers.length === 1 ? ' is' : 's are'} ${waitLong ? 'at their limit' : 'momentarily at their limit'}; the Claude accounts are not what is holding this. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+  // the Claude rows. Classify each enabled row by the retry oracle's cause: when every
+  // provider is blocked SHORT (a rate-limit bench or its learned concurrency limit,
+  // seconds to minutes) while the Claude rows are blocked LONG (out of quota, or
+  // off), the provider accounts are the momentary part and the Claude rows are out of
+  // quota — say both, never "momentarily" about the Claude rows.
+  {
+    const split = providerVersusClaudeBlock(accountManager, requestInfo);
+    if (split) {
+      const label = providerLabel(split.providers);
+      const claudePart = split.claude === 'quota'
+        ? `the ${split.claudeCount} Claude account${split.claudeCount === 1 ? ' is' : 's are'} out of quota`
+        : 'no Claude account is enabled';
+      return `No account can take this request right now — the ${label} account${split.providers.length === 1 ? ' is' : 's are'} ${waitLong ? 'at their limit' : 'momentarily at their limit'}; ${claudePart}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+    }
   }
   return `No account can take this request right now — all ${claudeCount} Claude account${claudeCount === 1 ? '' : 's'}${providersClause} are ${waitLong ? 'at their limit' : 'momentarily at their limit'}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
 }
 
 function enabledProviders(accountManager) {
   return accountManager.accounts.filter(a => a.type === 'provider' && a.enabled !== false);
+}
+
+const PROVIDER_SHORT_CAUSES = new Set(['rate_limited', 'concurrency_cap']);
+const CLAUDE_LONG_CAUSES = new Set(['weekly_exhausted', 'session_exhausted', 'disabled']);
+
+/** Classify the enabled rows for unavailableMessage. Returns null (caller keeps its
+ *  generic sentence) unless the manager exposes the oracle, at least one enabled
+ *  provider row is blocked for a SHORT cause, every enabled provider row is blocked
+ *  short with a recovery inside SHORT_RECOVERY_MS, and every Claude row is blocked
+ *  LONG (out of quota) or none is enabled. */
+function providerVersusClaudeBlock(accountManager, requestInfo = {}) {
+  const isAvailable = accountManager._isAvailable;
+  const retryInfo = accountManager._retryInfo;
+  if (typeof isAvailable !== 'function' || typeof retryInfo !== 'function') return null;
+  const now = Date.now();
+  const SHORT_RECOVERY_MS = 15 * 60 * 1000;
+  const providers = enabledProviders(accountManager);
+  if (!providers.length) return null;
+  // Every provider row: blocked, by a short cause, recovering within the window.
+  for (const a of providers) {
+    if (isAvailable.call(accountManager, a, { allowWeeklyReserve: true, allowWeeklyCritical: true, now })) return null;
+    const { cause, retryAt } = retryInfo.call(accountManager, a, null, now);
+    if (!PROVIDER_SHORT_CAUSES.has(cause)) return null;
+    if (Number.isFinite(retryAt) && retryAt - now > SHORT_RECOVERY_MS) return null;
+  }
+  // Every Claude row: disabled, or blocked by a long (quota) cause.
+  const claudeRows = accountManager.accounts.filter(a => a.type !== 'provider');
+  const claudeEnabled = claudeRows.filter(a => a.enabled !== false);
+  if (!claudeRows.every(a => {
+    if (a.enabled === false) return true;
+    const opts = { allowWeeklyReserve: true, allowWeeklyCritical: true, now };
+    const model = accountManager._availabilityModel?.(a, requestInfo);
+    if (model) opts.model = model;
+    if (isAvailable.call(accountManager, a, opts)) return false;
+    return CLAUDE_LONG_CAUSES.has(retryInfo.call(accountManager, a, null, now).cause);
+  })) return null;
+  return { providers, claude: claudeEnabled.length ? 'quota' : 'none', claudeCount: claudeEnabled.length };
 }
 
 function providerLabel(providers) {
@@ -4348,6 +4393,15 @@ function zaiResetAtMs(message) {
   if (!stamp || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(stamp)) return null;
   const zoned = /Z$|[+-]\d{2}:?\d{2}$/i.test(stamp);
   return Date.parse(stamp.replace(' ', 'T') + (zoned ? '' : '+08:00'));
+}
+
+/** The provider's numeric error code from a 429 body (JSON `code`, or `error.code`):
+ *  digits only, so nothing else from the body can reach a log line. */
+function providerErrorCode(body) {
+  const parsed = parseJsonError(body);
+  const raw = parsed?.code ?? parsed?.error?.code;
+  const text = String(raw ?? '');
+  return /^\d{1,8}$/.test(text) ? text : null;
 }
 
 function fiveHourRefusalAt(account, body) {
