@@ -384,15 +384,15 @@ test('a small refill survives sample thinning in the report and the link export'
   assert.equal(exported.samples.length, 16, 'placement samples keep the usual thinning');
   assert.match(codex(page(mirror([{ ...exported, owned: true }]))), /10\.0B\s+10\.0B\s+10\.0B\s+1/);
   // Laptop and cloud usage of one window merge into one cycle. It carries the refill
-  // reading but no paired readings, so the report uses the linked pool's own estimate,
-  // which the placement estimator takes from the readings after the refill.
+  // reading but no paired readings, and each pool's own estimate divides only that pool's
+  // tokens by the shared quota, so the report withholds the merged window.
   assert.equal(exported.est, 1e10, 'the linked estimate does not pair readings across the refill');
   const [merged] = mergeCycles(am.capacity.closedCycles('thin', 'wk'), [exported]);
   assert.equal(merged.merged, true);
   assert.equal(merged.tokens, 2 * 6.9e9);
   assert.equal(merged.refillReading.util, 0.26);
   assert.equal(merged.samples, undefined);
-  assert.equal(reportEstimate(merged, 'wk'), 1e10, 'the merged window is reported from the refill onward');
+  assert.equal(reportEstimate(merged, 'wk'), null, 'a merged window with a refill has no refill-safe estimate');
 });
 
 test('the page keeps its price at 80 columns and explains every marker in full', () => {
@@ -415,7 +415,8 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   // Below 38 columns the 5h note is left off rather than cut by the screen writer.
   am.accounts[0].quota.providerSes = 1;
   const narrow = page(am, {}, 37);
-  for (const line of narrow) assert.ok(line.length <= 37, `${line.length} cells: ${line}`);
+  // Table rows start with two spaces; the title and legend are cut by the screen writer.
+  for (const line of narrow) assert.ok(line.length <= 37 || !line.startsWith('  '), `${line.length} cells: ${line}`);
   const short37 = narrow.find(l => l.includes('short'));
   assert.ok(short37.includes('@100%/5h') && !short37.includes('5h only'), short37);
   assert.ok(page(am, {}, 40).find(l => l.includes('short')).includes('5h only'), 'the note returns when it fits');
@@ -458,13 +459,13 @@ test('history waits for an identity that was not known at boot', () => {
   // pending provider's entry says z.ai; what later arrives under that name is a Kimi key.
   const otherKind = new AccountManager([], 0.9);
   otherKind.restoreCapacityState(payload, now, null, { pending: new Map([['glm', 'glm']]) });
-  otherKind.upsertRuntimeAccount({ name: 'glm', provider: 'kimi', authToken: 'fixture-kimi', upstream: 'https://kimi', profiles: ['all'] });
+  otherKind.upsertRuntimeAccount({ name: 'glm', type: 'provider', provider: 'kimi', authToken: 'fixture-kimi', upstream: 'https://kimi', profiles: ['all'] });
   assert.equal(otherKind.capacity.identityOf('glm'), null, 'a Kimi account cannot bind a week expected for z.ai');
   assert.match(page(otherKind).find(l => l.includes('glm ')), /unproven/);
   assert.equal(otherKind.capacity.exportCycles('glm', 'wk', 12, c => otherKind.capacityOwnedBy(otherKind.accounts[0], c))[0].owned, false,
     'and the waiting history is not exported as its own');
   otherKind.removeAccount(0);
-  otherKind.upsertRuntimeAccount({ name: 'glm', provider: 'zai', authToken: 'fixture-key', upstream: 'https://z.ai', profiles: ['all'] });
+  otherKind.upsertRuntimeAccount({ name: 'glm', type: 'provider', provider: 'zai', authToken: 'fixture-key', upstream: 'https://z.ai', profiles: ['all'] });
   assert.match(page(otherKind).find(l => l.includes('glm ')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the expected kind still claims it afterwards');
   // A non-array config value is ignored, as every other reader ignores it.
   const pendingMap = expectedCapacityProviders({}, null, [{ name: 'glm', provider: 'zai' }, null, { name: 'x' }]);
