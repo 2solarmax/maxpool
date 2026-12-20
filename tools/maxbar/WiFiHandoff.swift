@@ -130,6 +130,40 @@ struct WiFiDiscovery {
     }
 }
 
+/// How a saved network authenticates, reduced to what decides whether an access point
+/// with its name may be it (CWNetworkProfile.security, mapped in Maxbar.swift).
+enum SavedWiFiAuth: Equatable, Sendable {
+    case open       // no password
+    case owe        // Enhanced Open: encrypted, no password
+    case secured    // any password or enterprise type
+    case unknown    // could not be read
+}
+
+/// What a scanned access point offers (CWNetwork.supportsSecurity, read in Maxbar.swift).
+struct OfferedWiFiAuth: Equatable, Sendable {
+    var open = false
+    var owe = false
+    var secured = false   // any password or enterprise type
+}
+
+/// Whether a scanned access point may be the saved network of the same name, judged by
+/// security: a saved network is known by its name and its kind of protection, and an
+/// access point that offers a weaker kind is a different network however strong its
+/// signal. An open twin of a saved secured network must never be joined automatically
+/// (with no password asked for, nothing else would stop it). The type need not match
+/// exactly: macOS stores a WPA2/WPA3 network under one type while its access points
+/// list several, and a secured access point still needs the saved password, which an
+/// impostor does not have. Unknown: not trusted. A rejected access point is not joined
+/// directly; the try goes on by name, where macOS applies its own saved-profile rules.
+func accessPointMatchesSaved(_ saved: SavedWiFiAuth, offers: OfferedWiFiAuth) -> Bool {
+    switch saved {
+    case .unknown: return false
+    case .open: return offers.open && !offers.secured
+    case .owe: return offers.owe
+    case .secured: return offers.secured && !offers.open && !offers.owe
+    }
+}
+
 /// The saved list, never a broadcast name, determines what can be joined.
 func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = nil) -> [String] {
     var matches = saved.filter { seen.contains($0) }
@@ -317,6 +351,12 @@ struct WiFiBenches: Sendable {
         until[ssid].flatMap { $0 > now ? $0 : nil }
     }
 
+    /// The networks still sitting out a bench at `now`: only those whose bench has
+    /// not run out, whether or not the expiry sweep has removed the rest.
+    func benchedNames(now: Date) -> Set<String> {
+        Set(until.filter { $0.value > now }.keys)
+    }
+
     /// How long a network sits out when it fails now, and the new repeat count.
     func pause(_ ssid: String, kind: WiFiBenchKind) -> (seconds: TimeInterval, repeats: Int) {
         let n = (failures[kind]?[ssid] ?? 0) + 1
@@ -360,24 +400,41 @@ struct WiFiBenches: Sendable {
 enum TrialVerdict: Equatable, Sendable {
     case watching       // keep watching; nothing to decide yet
     case passed         // internet over the Wi-Fi: it is trusted
-    case refused        // a timed-out join never went through: the Mac is still on the phone it started from
-    case fellToPhone    // a phone answers instead of the Wi-Fi (macOS fell back, or it was someone's iPhone)
-    case noInternet     // the trial ran out with no internet
+    case refused        // a timed-out join never reached the Wi-Fi: it was refused for now
+    case fellToPhone    // after a join that went through, a phone answers instead of the Wi-Fi
+    case noInternet     // the Wi-Fi was reached and the trial ran out with no internet
 }
 
 /// Decide about a Wi-Fi under trial: joined by Maxbar, or a join that timed out and may
-/// still complete. A timed-out join gets the whole trial before any verdict but a
-/// pass: until then the Mac can still be on the phone link the join started from while
-/// the association finishes, and that is not the Wi-Fi leading back to the phone. When
-/// it never went through and the Mac is still on that phone, it counts as a refusal:
-/// short pause, and no re-dial of a phone the Mac never left.
-func trialDecision(onPhone: Bool, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
-                   fromTimeout: Bool, startedOnPhone: Bool) -> TrialVerdict {
-    if online && !onPhone { return .passed }
+/// still complete. `reached` says whether the Mac is on the Wi-Fi now.
+/// - A timed-out join gets the whole trial before any verdict but a pass: until then the
+///   association may still be finishing, on any link the Mac is on meanwhile.
+/// - A timed-out join that did not reach the Wi-Fi is a refusal wherever the Mac is
+///   (still on the phone it started from, or with no link at all): short pause, the
+///   network was never joined, so it is not "no internet".
+/// - A join that went through and ends on a phone means the Wi-Fi led back to the phone.
+func trialDecision(reached: Bool, online: Bool, elapsed: TimeInterval, trialSeconds: TimeInterval,
+                   fromTimeout: Bool) -> TrialVerdict {
+    if online && reached { return .passed }
     if fromTimeout && elapsed < trialSeconds { return .watching }
-    if onPhone { return fromTimeout && startedOnPhone ? .refused : .fellToPhone }
+    if !reached { return fromTimeout ? .refused : .fellToPhone }
     return elapsed >= trialSeconds ? .noInternet : .watching
 }
+
+/// Whether the Mac is on the Wi-Fi under trial. After a join that went through, being off
+/// the phone is enough (as before: the name can be unreadable). After a join that timed
+/// out, the Mac must be associated to that very network: any other link, or none, means
+/// the switch has not happened.
+func trialReached(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: String?, target: String) -> Bool {
+    guard fromTimeout else { return !onPhone }
+    return associated && !onPhone && currentName == target
+}
+
+/// A poll that could not judge anything (route changed during the probe, VPN holding)
+/// restarts the trial clock of a Wi-Fi whose link is still worth judging: one Maxbar
+/// did join. A timed-out join that has not reached the Wi-Fi has no such link, and
+/// pushing its clock forward would defer its verdict for as long as those polls last.
+func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }
 
 /// Tries per look at one saved network: three while macOS has not refused it yet, one
 /// once it has. A refused try can knock the Mac off the phone (on the Mac this was

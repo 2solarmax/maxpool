@@ -479,21 +479,59 @@ do {
     benches.expire(now: now.addingTimeInterval(3600))
     check(benches.until.isEmpty && benches.repeats(car, kind: .refused) == 3 && benches.pause(car, kind: .refused).seconds == 360, "an expired bench is forgotten but its count stands")
 
+    // A bench that has run out no longer blocks the network, even before the sweep removes it.
+    var live = WiFiBenches()
+    _ = live.bench(home, kind: .refused, now: t0)
+    check(live.benchedNames(now: t0) == [home], "a running bench blocks the network")
+    check(live.benchedNames(now: t0.addingTimeInterval(kWiFiRefusedCooldownSeconds)).isEmpty,
+          "an expired bench no longer blocks the network, even before the sweep")
+
     // The trial decision for a Wi-Fi Maxbar just joined, and for a join that timed out.
     let trial = 45.0
-    check(trialDecision(onPhone: false, online: true, elapsed: 1, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .passed, "internet over the Wi-Fi passes the trial at once")
-    check(trialDecision(onPhone: true, online: true, elapsed: 1, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .fellToPhone, "a phone link right after a join means the Wi-Fi led back to the phone")
-    check(trialDecision(onPhone: false, online: false, elapsed: trial - 1, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .watching, "no internet yet: keep watching")
-    check(trialDecision(onPhone: false, online: false, elapsed: trial, trialSeconds: trial, fromTimeout: false, startedOnPhone: false) == .noInternet, "no internet when the trial runs out: the Wi-Fi failed")
-    // A timed-out join from the phone: the Mac can still be on that phone while the switch finishes.
-    check(trialDecision(onPhone: true, online: true, elapsed: trial - 1, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .watching, "still on the phone right after a timed-out join is not a verdict")
-    check(trialDecision(onPhone: true, online: true, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .refused, "still on the phone when the trial runs out means the join was refused")
-    check(trialDecision(onPhone: true, online: true, elapsed: trial, trialSeconds: trial, fromTimeout: false, startedOnPhone: true) == .fellToPhone, "an ordinary join that ends on the phone is a fall back to the phone")
-    check(trialDecision(onPhone: false, online: true, elapsed: 1, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .passed, "a timed-out join that reaches the Wi-Fi with internet passes at once")
-    check(trialDecision(onPhone: false, online: false, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .noInternet, "a timed-out join that reaches a Wi-Fi with no internet fails the trial")
-    check(trialDecision(onPhone: false, online: false, elapsed: trial - 1, trialSeconds: trial, fromTimeout: true, startedOnPhone: false) == .watching, "a timed-out join from no phone still waits")
-    check(trialDecision(onPhone: true, online: false, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: true) == .refused, "on the phone with no internet after a timed-out join: still a refusal, no re-dial")
-    check(trialDecision(onPhone: true, online: true, elapsed: trial, trialSeconds: trial, fromTimeout: true, startedOnPhone: false) == .fellToPhone, "a timed-out join that started off the phone and ends on one is a fall back to the phone")
+    func decide(reached: Bool, online: Bool, elapsed: Double, fromTimeout: Bool) -> TrialVerdict {
+        trialDecision(reached: reached, online: online, elapsed: elapsed, trialSeconds: trial, fromTimeout: fromTimeout)
+    }
+    check(decide(reached: true, online: true, elapsed: 1, fromTimeout: false) == .passed, "internet over the Wi-Fi passes the trial at once")
+    check(decide(reached: false, online: true, elapsed: 1, fromTimeout: false) == .fellToPhone, "a phone link right after a join means the Wi-Fi led back to the phone")
+    check(decide(reached: true, online: false, elapsed: trial - 1, fromTimeout: false) == .watching, "no internet yet: keep watching")
+    check(decide(reached: true, online: false, elapsed: trial, fromTimeout: false) == .noInternet, "no internet when the trial runs out: the Wi-Fi failed")
+    // A timed-out join: the Mac can still be on the phone, or between links, while the switch finishes.
+    check(decide(reached: false, online: true, elapsed: trial - 1, fromTimeout: true) == .watching, "still on the phone right after a timed-out join is not a verdict")
+    check(decide(reached: false, online: true, elapsed: trial, fromTimeout: true) == .refused, "still on the phone when the trial runs out means the join was refused")
+    check(decide(reached: false, online: false, elapsed: trial, fromTimeout: true) == .refused, "a timed-out join that never reached the Wi-Fi is a refusal, not \"no internet\"")
+    check(decide(reached: true, online: true, elapsed: 1, fromTimeout: true) == .passed, "a timed-out join that reaches the Wi-Fi with internet passes at once")
+    check(decide(reached: true, online: false, elapsed: trial, fromTimeout: true) == .noInternet, "a timed-out join that reaches a Wi-Fi with no internet fails the trial")
+    check(decide(reached: true, online: false, elapsed: trial - 1, fromTimeout: true) == .watching, "a timed-out join on the Wi-Fi with no internet yet still waits")
+    check(decide(reached: false, online: true, elapsed: trial, fromTimeout: false) == .fellToPhone, "an ordinary join that ends on the phone is a fall back to the phone")
+
+    // Whether the Mac reached the Wi-Fi under trial.
+    check(trialReached(fromTimeout: false, onPhone: false, associated: true, currentName: nil, target: home),
+          "after a join that went through, off the phone counts as reached even with the name unreadable")
+    check(!trialReached(fromTimeout: false, onPhone: true, associated: true, currentName: nil, target: home), "on the phone is never the Wi-Fi")
+    check(trialReached(fromTimeout: true, onPhone: false, associated: true, currentName: home, target: home), "a timed-out join is reached when the Mac is on that network")
+    check(!trialReached(fromTimeout: true, onPhone: false, associated: true, currentName: car, target: home),
+          "a timed-out join that ends on another network did not reach the target")
+    check(!trialReached(fromTimeout: true, onPhone: false, associated: false, currentName: nil, target: home), "a timed-out join with no link did not reach the target")
+    check(!trialReached(fromTimeout: true, onPhone: false, associated: true, currentName: nil, target: home), "an unreadable name does not prove a timed-out join reached the target")
+
+    // A discarded poll restarts the clock only of a trial that has a link to judge.
+    check(trialClockMayRestart(fromTimeout: false), "a discarded poll restarts the trial of a join that went through")
+    check(!trialClockMayRestart(fromTimeout: true), "a timed-out join's trial clock is not pushed forward")
+
+    // A saved network is known by name and kind of security: an impostor with its name
+    // that offers less is not joined directly.
+    let secured = OfferedWiFiAuth(open: false, owe: false, secured: true)
+    let openAP = OfferedWiFiAuth(open: true, owe: false, secured: false)
+    let oweAP = OfferedWiFiAuth(open: false, owe: true, secured: false)
+    let mixedAP = OfferedWiFiAuth(open: true, owe: false, secured: true)
+    check(accessPointMatchesSaved(.secured, offers: secured), "a secured access point may be a saved secured network")
+    check(!accessPointMatchesSaved(.secured, offers: openAP), "an open access point with a saved secured network's name is not joined")
+    check(!accessPointMatchesSaved(.secured, offers: oweAP), "an Enhanced Open access point is not a saved secured network")
+    check(!accessPointMatchesSaved(.secured, offers: mixedAP), "an access point that also offers open access is not a saved secured network")
+    check(!accessPointMatchesSaved(.secured, offers: OfferedWiFiAuth()), "an access point that reports no security type is not trusted")
+    check(accessPointMatchesSaved(.open, offers: openAP) && !accessPointMatchesSaved(.open, offers: secured), "a saved open network matches only an open access point")
+    check(accessPointMatchesSaved(.owe, offers: oweAP) && !accessPointMatchesSaved(.owe, offers: openAP), "a saved Enhanced Open network matches only an Enhanced Open access point")
+    check(!accessPointMatchesSaved(.unknown, offers: secured) && !accessPointMatchesSaved(.unknown, offers: openAP), "a saved network whose security is unknown is never joined directly")
 }
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")

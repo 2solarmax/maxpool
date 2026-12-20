@@ -104,11 +104,11 @@ jobs:
             'a refusal does not touch the no-internet count'
           run_mutant timed-out-join-judged-at-once "$H" \
             'if fromTimeout && elapsed < trialSeconds { return .watching }' \
-            'if fromTimeout && elapsed < trialSeconds && !onPhone { return .watching }' \
+            'if fromTimeout && elapsed < trialSeconds && reached { return .watching }' \
             'still on the phone right after a timed-out join is not a verdict'
           run_mutant timed-out-join-redials-the-phone "$H" \
-            'if onPhone { return fromTimeout && startedOnPhone ? .refused : .fellToPhone }' \
-            'if onPhone { return .fellToPhone }' \
+            'if !reached { return fromTimeout ? .refused : .fellToPhone }' \
+            'if !reached { return .fellToPhone }' \
             'still on the phone when the trial runs out means the join was refused'
           run_mutant refused-network-gets-three-tries "$H" \
             'priorRefusals == 0 ? 3 : 1' \
@@ -122,6 +122,27 @@ jobs:
             'guard let range = text.range(of: kByNameAnswer) else { return Substring(text) }' \
             'guard let range = text.range(of: kByNameAnswer, options: .backwards) else { return Substring(text) }' \
             'the verdict starts at the first separator, so a name holding one is still part of the by-name answer'
+          # An open twin of a saved secured network must never be joined directly.
+          run_mutant open-twin-joined "$H" \
+            'case .secured: return offers.secured && !offers.open && !offers.owe' \
+            'case .secured: return true' \
+            'an open access point with a saved secured network'"'"'s name is not joined'
+          run_mutant unknown-security-trusted "$H" \
+            'case .unknown: return false' \
+            'case .unknown: return true' \
+            'a saved network whose security is unknown is never joined directly'
+          run_mutant timed-out-join-reached-by-any-network "$H" \
+            'return associated && !onPhone && currentName == target' \
+            'return associated && !onPhone' \
+            'a timed-out join that ends on another network did not reach the target'
+          run_mutant timed-out-trial-clock-restarts "$H" \
+            'func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }' \
+            'func trialClockMayRestart(fromTimeout: Bool) -> Bool { true }' \
+            'a timed-out join'"'"'s trial clock is not pushed forward'
+          run_mutant expired-bench-still-blocks "$H" \
+            'Set(until.filter { $0.value > now }.keys)' \
+            'Set(until.keys)' \
+            'an expired bench no longer blocks the network, even before the sweep'
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists
