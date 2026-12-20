@@ -5,6 +5,21 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.150] - 2026-12-20
+
+### Changed
+
+- One refusal burst is one cut, and an idle cloud row at a limit of 1 takes new work
+- A bench from another cause is not the same burst, and a burst does not renew the limit
+- A new burst after the first bench has run out lowers the limit again
+
+### Fixed
+
+- A refusal burst no longer steps a GLM row down to one request, and an idle row at a limit of 1 is not skipped
+- Only refusals from the burst that taught the limit keep it
+- The burst tag is the bench the teaching refusal leaves, not the bench it found
+- Keep expired limits out of linked placement and test independent cooldowns on one clock
+
 ## [1.24.149] - 2026-12-20
 
 ### Changed
