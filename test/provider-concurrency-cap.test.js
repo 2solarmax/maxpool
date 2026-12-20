@@ -130,12 +130,30 @@ test('refusals that land while the row is benched keep the first limit: one burs
   assert.equal(a.providerCap, 5);
   // The rest of the burst is refused while the row is still benched, one at a time: each
   // refusal is read before its lease is released, so in-flight goes 5, 4, 3, 2, 1.
+  const dated = a.providerCapAt;
   for (const l of held) {
     am.markRateLimited(0, 5, { status: 429, recordFailure: false });
     am.releaseAccount(l, { status: 429, error: 'rate_limited' });
     assert.equal(a.providerCap, 5, `still 5 with ${a.inFlight} running`);
   }
+  assert.equal(a.providerCapAt, dated, 'the same burst does not renew the limit for another hour');
   assert.equal(a.inFlight, 0, 'fixture: the whole burst is refused');
+});
+
+test('a bench from another cause is not the same burst: a later refusal still lowers the limit', () => {
+  const am = manager([glm('g1')]);
+  const a = am.accounts[0];
+  settle(am, refuse(am, 4));
+  assert.equal(a.providerCap, 4);
+  a.providerCapAt = Date.now() - 50 * 60_000;   // an old limit
+  // Another cause benches the row (a long 403), then a request already running is refused.
+  am.markRateLimited(0, 600, { status: 403, recordFailure: false });
+  assert.equal(a.status, 'throttled', 'fixture: benched for another reason');
+  const held = am.acquireAccount(ri());
+  am.releaseAccount(held, { status: 429, error: 'rate_limited' });
+  am.markRateLimited(0, 5, { status: 429, recordFailure: false });
+  assert.equal(a.providerCap, 1, 'the new refusal teaches the depth it saw (nothing else was running)');
+  assert.ok(a.providerCapAt > Date.now() - 1000, 'and the limit is dated now');
 });
 
 test('a limit with no refusal for an hour is forgotten', () => {
