@@ -140,6 +140,8 @@ function mergeIncomplete(rows) {
     const value = rows[0][key];
     if (value != null && rows.every(r => r[key] === value)) merged[key] = value;
   }
+  // The renewal-quote mark is not a key of the row; carry it when every row has it.
+  if (rows.every(isRenewalQuote)) Object.defineProperty(merged, 'renewalQuote', { value: true });
   return merged;
 }
 

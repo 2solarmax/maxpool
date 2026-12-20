@@ -9,6 +9,7 @@ import { CapacityLedger, afterRefill, mergeCycles, tankStatsFromCycles } from '.
 import { capacityReport } from '../src/capacity-report.js';
 import { TUI } from '../src/tui.js';
 import { reportStats } from '../src/capacity-report.js';
+import { subscriptionTermsFor, isRenewalQuote } from '../src/subscription-terms.js';
 
 const week = 7 * 86400e3, now = Date.now();
 const cycle = { axis: 'all', startedAt: now - week, endedAt: now, complete: true, tokens: 4e9, finalUtilization: 1 };
@@ -479,8 +480,8 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   assert.match(legend, /Plan or period with \? = missing price, currency or billing period/);
   assert.match(legend, /Current -- with @% = too little data, shared window or unverified usage/);
   assert.match(legend, /† = some history withheld/);
-  assert.match(legend, /Unproven = owner not proven yet, or saved before the workspace was known/);
-  assert.match(legend, /Unproven weeks count only once the owner is proven/);
+  assert.match(legend, /Unproven = owner not proven yet, or usage saved before the workspace was known/);
+  assert.match(legend, /Weeks of an unproven owner count once it is\. The others never count/);
   assert.match(legend, /Est = monthly estimate used only when no plan file is configured/);
   assert.match(legend, /Cost column: -- = no usable price\. No data = no weekly basis/);
   assert.match(legend, /N×5h counts windows/);
@@ -1225,8 +1226,8 @@ test('a row with withheld weeks says why, beside a measured week or an unmeasura
   };
   const row = am => page(am).find(l => l.includes('work ')).replace(/\s+/g, ' ').trim();
   const legend = page(make(5e8, 1)).join('\n');
-  assert.match(legend, /Unproven = owner not proven yet, or saved before the workspace was known/);
-  assert.match(legend, /Unproven weeks count only once the owner is proven/);
+  assert.match(legend, /Unproven = owner not proven yet, or usage saved before the workspace was known/);
+  assert.match(legend, /Weeks of an unproven owner count once it is\. The others never count/);
   // A measured week beside the withheld one: the value shows, the dagger marks the withholding.
   assert.match(row(make(5e8, 1)), /-- -- 500M 500M† 500M 1† --$/, 'the measured week shows with the withheld marker');
   // A kept week too weak to measure must not hide the withholding behind "no sample".
@@ -1234,6 +1235,46 @@ test('a row with withheld weeks says why, beside a measured week or an unmeasura
   const report = capacityReport(weak, weak.capacityRows([0])[0], 'wk');
   assert.deepEqual([report.withheld, report.unproven, report.history.length, report.stats], [true, true, 1, null], 'precondition');
   assert.match(row(weak), /-- -- unproven --† -- -- --$/, 'the reason is named, and the dagger marks the withheld weeks');
+  // A priced row with a wide recent median and a withheld week keeps the dagger, the recent
+  // median and the price at every width down to 52 columns.
+  const priced = new AccountManager([{ type: 'oauth', provider: 'codex', name: 'work', accountUuid: 'user', plan: { priceUsd: 200, billingMonths: 1 } }], 0.9);
+  priced.accrueCapacity(0, { input: 3e8 }, now - 3 * week);
+  priced.capacity.closeCycle('work', 'wk', now - 2 * week, { resetAt: now - 2 * week, finalUtilization: 1 });
+  priced.accounts[0].organizationUuid = 'first';
+  for (const k of [1, 2, 3]) {
+    priced.accrueCapacity(0, { input: 1234e6 }, now - (4 - k) * week);
+    priced.capacity.closeCycle('work', 'wk', now - (3 - k) * week, { resetAt: now - (3 - k) * week, finalUtilization: 0.9 });
+  }
+  for (const width of [80, 72, 64, 60, 52]) {
+    const lines = page(priced, {}, width);
+    const r = lines.find(l => l.startsWith('  ') && l.includes('work'));
+    const header = lines.find(l => l.includes('Account'));
+    assert.ok(r.includes('†'), `${width}: the withheld marker survives`);
+    assert.ok(header.includes('Med-3'), `${width}: the price's basis survives`);
+    assert.ok(header.includes('$/1M'), `${width}: the price column survives`);
+    assert.ok(r.length <= width && header.length <= width, `${width}: nothing overflows`);
+  }
+});
+
+// A renewal-quote mark is not a fact of the term, so it must survive the plan merge.
+test('merged plan rows keep their renewal-quote mark', t => {
+  const account = { type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org' };
+  const file = (subs, pool) => ({ ...registry(t, subs, pool).ui.subscriptionRegistries[0] });
+  const files = (...entries) => ({ ui: { subscriptionRegistries: entries } });
+  // Two currency-less quote rows in two files beside a local plan at the same price.
+  const am = new AccountManager([{ ...account, plan: { priceUsd: 150, billingMonths: 1 } }], 0.9);
+  const line = codex(page(am, files(file([{ cycle: 'monthly', price: 80, renew_price: 150 }]), file([{ cycle: 'monthly', price: 90, renew_price: 150 }]))));
+  assert.match(line, /\$150\/mo/, 'one plan at the renewal price');
+  assert.doesNotMatch(line, /Multiple plans/, 'not a conflict between a quote and its plan');
+  // Two complete quote rows that agree are one renewal price.
+  const both = new AccountManager([account], 0.9);
+  assert.match(codex(page(both, files(file([{ cycle: 'monthly', price: 80, renew_price: 150, currency: 'USD' }]), file([{ cycle: 'monthly', price: 90, renew_price: 150, currency: 'USD' }])))),
+    /renews \$150\/mo/, 'the merged row is still a renewal quote');
+  // The mark is not a fact of the term: rows compare equal to plain ones and never serialize.
+  const rows = subscriptionTermsFor(files(file([{ cycle: 'monthly', price: 80, renew_price: 150, currency: 'USD' }])), both.accounts[0]);
+  assert.deepEqual(rows, [{ price: 150, currency: 'USD', cadence: 'monthly', nextRenewal: null }]);
+  assert.ok(isRenewalQuote(rows[0]), 'and the reader still knows it is a quote');
+  assert.equal(JSON.stringify(rows).includes('renewalQuote'), false, 'the mark never travels with data');
 });
 
 test('an open window late in its 5h window covers only that window', () => {

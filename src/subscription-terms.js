@@ -7,7 +7,7 @@ import { credentialFp } from './pool-link.js';
 const observed = new WeakMap();
 // Marks a renewal amount that is not what was paid for the current period.
 const quoteOnly = new WeakSet();
-export const isRenewalQuote = term => quoteOnly.has(term);
+export const isRenewalQuote = term => quoteOnly.has(term) || term?.renewalQuote === true;
 const files = new Map();
 const MAX_BYTES = 2 * 1024 * 1024;
 const REFRESH_MS = 30_000;
@@ -62,7 +62,12 @@ function terms(sub) {
     return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn };
   }
   const row = { price, currency, cadence, nextRenewal, ...(endsOn ? { endsOn } : {}) };
-  if (price != null && price !== amount(sub.price)) quoteOnly.add(row);
+  if (price != null && price !== amount(sub.price)) {
+    quoteOnly.add(row);
+    // The same mark as a property of the row, so a report that merges rows can carry it
+    // without it counting as a fact of the term or travelling with serialized data.
+    Object.defineProperty(row, 'renewalQuote', { value: true });
+  }
   return row;
 }
 
