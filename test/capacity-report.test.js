@@ -833,8 +833,8 @@ test('history and status reads preserve workspace assignments, even across a mov
   // Disk sync can be followed immediately by shutdown: no more usage before save.
   original.noteCapacityIdentity(original.accounts[0]);
   const saved = original.capacity.serialize();
-  const bare = saved.accounts.work.wk.closed[0].owner;
-  assert.equal(JSON.parse(saved.ownerCache[bare].assignedOwner)[1], 'uuid:user:first');
+  assert.equal(JSON.parse(saved.accounts.work.wk.closed[0].owner)[1], 'uuid:user', 'precondition: saved before the workspace');
+  assert.equal(JSON.parse(saved.accounts.work.identity)[1], 'uuid:user:first');
   for (const org of ['first', 'second']) {
     const moved = new AccountManager([], 0.9);
     moved.restoreCapacityState(structuredClone(saved));
@@ -846,7 +846,8 @@ test('history and status reads preserve workspace assignments, even across a mov
     am.removeAccount(0);
     sync(am, 'left', order[0], 3e8);
     sync(am, 'right', order[1], 4e8);
-    assert.equal(read(am), 1e9, 'the group supplies the workspace regardless of mirror order');
+    // A link that names no workspace may be another of the user's subscriptions.
+    assert.equal(read(am), undefined, 'withheld in either mirror order');
   }
   const native = make({ organizationUuid: 'first', codexAuth: 'native', codexAccountId: 'first' });
   native.removeAccount(0);
@@ -888,6 +889,81 @@ test('a sender cannot certify a workspace it does not identify on the link', () 
   assert.deepEqual(receive('second', qualified).map(r => r.stats.last).sort((a, b) => a - b), [3e8, 7e8]);
 });
 
+test('a link that names no workspace proves nothing once a workspace is known here', t => {
+  const make = (name, organizationUuid, tokens) => {
+    const am = new AccountManager([{ type: 'oauth', provider: 'codex', name, accountUuid: 'user', organizationUuid }], 0.9);
+    am.accrueCapacity(0, { input: tokens }, now - week);
+    am.capacity.closeCycle(name, 'wk', now, { resetAt: now, finalUtilization: 1 });
+    return am;
+  };
+  const status = make('sender', null, 3e8).getStatus();
+  assert.equal(status.accounts[0].cycles.wk[0].owned, true, 'precondition: no workspace anywhere on the sender');
+  const view = org => {
+    const am = make('viewer', org, 7e8);
+    am.syncRemoteMirrors({ name: 'sender', lastOkAt: now, status });
+    return am.capacityRows(am.accounts.map(a => a.index)).map(r => capacityReport(am, r, 'wk'));
+  };
+  const known = view('second');
+  assert.equal(known.length, 1, 'precondition: grouped with the only known workspace');
+  assert.deepEqual([known[0].withheld, known[0].stats?.last ?? null], [true, null]);
+  assert.deepEqual(view(null).map(r => r.stats?.last), [1e9], 'with no workspace here the claim still counts');
+  // Its plan entry is not that workspace's price either.
+  const dir = mkdtempSync(join(tmpdir(), 'capacity-terms-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const linked = join(dir, 'linked.json'), local = join(dir, 'local.json');
+  writeFileSync(linked, JSON.stringify([{ vendor: 'codex', account: 'sender', subscriptions: [{ currency: 'USD', cycle: 'monthly', price: 100 }] }]), { mode: 0o600 });
+  writeFileSync(local, JSON.stringify([{ vendor: 'codex', account: 'viewer', subscriptions: [{ currency: 'USD', cycle: 'monthly', price: 200 }] }]), { mode: 0o600 });
+  const am = make('viewer', 'second', 7e8);
+  am.syncRemoteMirrors({ name: 'sender', lastOkAt: now, status });
+  assert.match(codex(page(am, { ui: { subscriptionRegistries: [{ file: linked, pool: 'sender' }, { file: local }] } })), /\$200\/mo/);
+});
+
+test('history saved without a workspace stays with the login that saved it', () => {
+  const user = (name, organizationUuid = null) => ({ type: 'oauth', provider: 'codex', name, accountUuid: 'user', organizationUuid });
+  const accrue = (am, i, tokens) => {
+    am.accrueCapacity(i, { input: tokens }, now - week);
+    am.capacity.closeCycle(am.accounts[i].name, 'wk', now, { resetAt: now, finalUtilization: 1 });
+  };
+  const restored = (saved, mirrors) => {
+    const am = new AccountManager([], 0.9);
+    am.restoreCapacityState(structuredClone(saved));
+    am.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: { accounts: mirrors.map(([name, org, tokens]) => ({
+      ...user(name, org), enabled: true, quota: {}, cycles: { wk: tokens ? [{ ...cloudWeek(3), tokens, owned: true }] : [] }, open: {} })) } });
+    return am.capacityRows(am.accounts.map(a => a.index)).map(r => capacityReport(am, r, 'wk').stats?.last ?? null);
+  };
+  // Two logins of one user learn their workspaces in either order.
+  for (const order of [[0, 1], [1, 0]]) {
+    const am = new AccountManager([user('a'), user('b')], 0.9);
+    accrue(am, 0, 3e8);
+    accrue(am, 1, 5e8);
+    for (const i of order) {
+      am.accounts[i].organizationUuid = i ? 'second' : 'first';
+      am.noteCapacityIdentity(am.accounts[i]);
+    }
+    const saved = am.capacity.serialize();
+    assert.deepEqual(['a', 'b'].map(n => JSON.parse(saved.accounts[n].identity)[1]), ['uuid:user:first', 'uuid:user:second']);
+    assert.deepEqual(restored(saved, [['a', 'first']]), [3e8], `order ${order}`);
+    assert.deepEqual(restored(saved, [['b', 'second']]), [5e8], `order ${order}`);
+  }
+  // Another login added before this one resolves never takes its history.
+  const added = new AccountManager([user('a')], 0.9);
+  accrue(added, 0, 3e8);
+  added.addAccount(user('b', 'second'));
+  assert.equal(JSON.parse(added.capacity.serialize().accounts.a.identity)[1], 'uuid:user', 'precondition: still unresolved');
+  const before = added.capacityRows([0, 1]).map(r => capacityReport(added, r, 'wk'));
+  assert.deepEqual(before.map(r => [r.withheld, r.stats?.last ?? null]), [[true, null]]);
+  added.accounts[0].organizationUuid = 'first';
+  added.noteCapacityIdentity(added.accounts[0]);
+  assert.deepEqual(restored(added.capacity.serialize(), [['a', 'first']]), [3e8]);
+  // Learned while another workspace is visible, saved at once, restored beside that workspace only.
+  const seen = new AccountManager([user('work')], 0.9);
+  accrue(seen, 0, 3e8);
+  seen.syncRemoteMirrors({ name: 'pool', lastOkAt: now, status: { accounts: [{ ...user('other', 'second'), enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  seen.accounts[0].organizationUuid = 'first';
+  seen.noteCapacityIdentity(seen.accounts[0]);
+  assert.deepEqual(restored(seen.capacity.serialize(), [['work', 'second', 7e8]]), [7e8], 'the other workspace never inherits it');
+});
+
 test('link-specific prices are reconciled independently of mirror order', t => {
   const one = registry(t, [{ currency: 'USD', cycle: 'monthly', price: 100 }], 'one');
   const two = registry(t, [{ currency: 'USD', cycle: 'monthly', price: 200 }], 'two');
@@ -902,6 +978,14 @@ test('link-specific prices are reconciled independently of mirror order', t => {
     assert.match(codex(page(am, two)), /\$200\/mo/);
     assert.match(codex(page(am, both)), /Multiple plans.*--\s*$/);
   }
+  // A link entry without a price cannot price the row, but a compatible local term still can.
+  const cadence = registry(t, [{ cycle: 'monthly' }], 'one');
+  const own = registry(t, [{ currency: 'USD', cycle: 'monthly', price: 150 }]);
+  const am = new AccountManager([{ type: 'oauth', provider: 'codex', name: 'shared', accountUuid: 'user', organizationUuid: 'org' }], 0.9);
+  am.syncRemoteMirrors({ name: 'one', lastOkAt: now, status: { accounts: [{ type: 'oauth', provider: 'codex', name: 'shared',
+    accountUuid: 'user', organizationUuid: 'org', enabled: true, quota: {}, cycles: { wk: [] }, open: {} }] } });
+  const terms = { ui: { subscriptionRegistries: [...cadence.ui.subscriptionRegistries, { file: own.ui.subscriptionRegistries[0].file }] } };
+  assert.match(codex(page(am, terms)), /\$150\/mo/);
 });
 
 test('compatible alias metadata does not hide a verified price or pick a tier by order', t => {

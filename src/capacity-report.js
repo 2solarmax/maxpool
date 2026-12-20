@@ -84,7 +84,8 @@ function reading(am, row, win) {
   // ends the linked window as well as its percentage.
   const pastReset = a.remote && Number.isFinite(resetAt) && resetAt <= now;
   const eligible = open && a.enabled !== false && !expired && !pastReset
-    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true));
+    && (!a.remote || (typeof open.disabledDuring === 'boolean' && typeof open.peakReset === 'boolean' && open.owned === true
+      && am.remoteClaimHolds(a)));
   // Percentages count every pool's use of an account, while each window counts
   // only its own pool's tokens. Without proof the uses are separate, withhold Current.
   if (expired || pastReset) used = null;
@@ -129,26 +130,31 @@ export function capacityBilling(config, am, row) {
     return { x, terms, active: terms.filter(t => !t.endsOn || t.endsOn >= today) };
   };
   const members = row.group.map(i => am.accounts[i]);
-  const linked = members.filter(x => x.remote).map(lookup);
-  const sources = linked.some(m => m.active.length) ? linked : members.filter(x => !x.remote).map(lookup);
+  const months = t => periods[t.cadence]?.[0] ?? t.billingMonths;
+  const complete = t => t.price != null && t.currency && months(t) > 0;
+  // A link that names no workspace may be another subscription's: its terms are not this row's.
+  const linked = members.filter(x => x.remote && am.remoteClaimHolds(x)).map(lookup);
+  const local = members.filter(x => !x.remote).map(lookup);
+  // An incomplete link entry cannot price the row, but a compatible local term still can.
+  const sources = !linked.some(m => m.active.length) ? local
+    : linked.some(m => m.active.some(complete)) ? linked : [...linked, ...local];
   const current = sources.filter(m => m.active.length);
   if (current.some(m => m.active.length > 1)) return { plan: 'Multiple plans' };
   if (current.length) {
     const terms = current.map(m => m.active[0]);
-    const months = t => periods[t.cadence]?.[0] ?? t.billingMonths;
     // Compare known facts only. Never assemble a price from two incomplete terms.
     const facts = [t => t.price, t => t.currency, months, t => t.endsOn, t => t.nextRenewal,
       t => t.price == null ? null : isRenewalQuote(t)];
     if (facts.some(get => new Set(terms.map(get).filter(v => v != null)).size > 1)) return { plan: 'Multiple plans' };
-    const complete = terms.find(t => t.price != null && t.currency && months(t) > 0);
-    if (!complete) return { plan: (terms.find(t => t.cadence)?.cadence || 'Plan') + ' ?' };
-    const { price, cadence, currency } = complete;
-    const period = periods[cadence] || [months(complete), `${months(complete)}mo`];
+    const chosen = terms.find(complete);
+    if (!chosen) return { plan: (terms.find(t => t.cadence)?.cadence || 'Plan') + ' ?' };
+    const { price, cadence, currency } = chosen;
+    const period = periods[cadence] || [months(chosen), `${months(chosen)}mo`];
     const mark = currencyMark(currency);
     const tiers = new Set(current.filter(({ x }) => !x.remote && x.plan?.tier && x.plan.priceUsd === price
       && x.plan.billingMonths === period[0]).map(({ x }) => x.plan.tier));
     const tier = cadence && currency === 'USD' && tiers.size === 1 ? `${[...tiers][0]} ${cadence[0].toUpperCase()} ` : '';
-    const renewal = isRenewalQuote(complete) ? 'renews ' : '';
+    const renewal = isRenewalQuote(chosen) ? 'renews ' : '';
     return { plan: `${tier}${renewal}${mark}${price}/${period[1]}`, monthly: price / period[0], mark, renewal: !!renewal,
       foreign: currency !== 'USD' };
   }

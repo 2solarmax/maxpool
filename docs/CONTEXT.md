@@ -18,15 +18,21 @@
 
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
-Bind a bare login when a trusted local identity update learns its workspace,
-without waiting for a request. Do not export an ownership claim that relies on
-a workspace missing from the link row. Reconcile all link-scoped plan entries
-before using local aliases. The primary mirror is not a billing preference.
+History saved before a login's workspace was known belongs to the login that
+holds that name. When that login learns its workspace, the name records it at
+once (no request needed), whatever other logins or links exist. Another login,
+added or resolved in any order, never takes it. Until then the history is
+unproven wherever a workspace is known for the user. The cache owner
+assignment is placement telemetry and is not ownership evidence for reports.
 
-Reading capacity or exporting ownership must not assign a cache owner. A saved
-workspace assignment takes precedence over current membership. Within one group,
-use the known workspace even if an older link omits it. Compare only populated
-billing fields across aliases, and price only a complete term from one source.
+A link row that names no workspace proves ownership only where this pool knows
+no workspace for that user; otherwise its windows are withheld and its plan
+entry does not price the row. A sender never exports a claim that depends on a
+workspace missing from the link row. Reconcile proven link-scoped plan entries
+before local ones; an incomplete link entry falls back to a compatible local
+term. Compare only populated billing fields, and price only from one complete
+term. The primary mirror is not a billing preference. Reading capacity or
+exporting ownership writes nothing.
 
 Use the same account group for estimates and missing-history labels. A local
 namesake is not evidence that a linked account has unverified history.
