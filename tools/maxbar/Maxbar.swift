@@ -315,7 +315,10 @@ func joinWiFi(network: CWNetwork?, name ssid: String, route: inout String,
 /// of a saved secured network is never returned.
 func rescanWiFi(named ssid: String) -> CWNetwork? {
     guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice) else { return nil }
-    let hits = ((try? iface.scanForNetworks(withName: ssid)) ?? []).filter { $0.ssid == ssid }
+    var hits = ((try? iface.scanForNetworks(withName: ssid)) ?? []).filter { $0.ssid == ssid }
+    // A directed lookup can miss a network the full scan hears (seen on this Mac): fall back to
+    // a full scan, so the direct route still runs for a network the search found that way.
+    if hits.isEmpty { hits = ((try? iface.scanForNetworks(withName: nil)) ?? []).filter { $0.ssid == ssid } }
     guard !hits.isEmpty else { return nil }
     guard let saved = savedSecurity(of: ssid, profiles: savedProfiles()) else {
         log("Known Wi-Fi \(ssid): its saved security could not be read; not joining an access point directly")
@@ -961,7 +964,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         renderMenu()
     }
 
-    private var automaticWiFi: Task<(join: (JoinOutcome, JoinStop?), route: String)?, Never>?
+    private var automaticWiFi: Task<(join: (JoinOutcome, JoinStop?), route: String, onTarget: Bool)?, Never>?
     private var automaticDial: Task<DialResult, Never>?
     private var manualJoining = false
     private var manualAttempt = 0
@@ -1237,7 +1240,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             // A network macOS already refused gets one try per look, not three.
             let attempts = joinTries(priorRefusals: benches.repeats(ssid, kind: .refused))
             let outageSearch = !fromPhone   // only leaving an online phone is intentional
-            let join = Task.detached(priority: .utility) { () -> (join: (JoinOutcome, JoinStop?), route: String)? in
+            let join = Task.detached(priority: .utility) { () -> (join: (JoinOutcome, JoinStop?), route: String, onTarget: Bool)? in
                 guard !Task.isCancelled else { return nil }
                 var route = "none"   // the path the last try took, for the log
                 func liveGate() -> JoinGate {
@@ -1266,10 +1269,11 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     })
                 // A switch can finish after the last try answered: look once more before
                 // judging the join failed.
-                if result.stop == nil, lateSuccessAfterFailure(error: result.outcome.error, onTarget: onSavedNetwork(ssid)) {
+                let onTargetAtEnd = result.outcome.error != nil && onSavedNetwork(ssid)
+                if result.stop == nil, lateSuccessAfterFailure(error: result.outcome.error, onTarget: onTargetAtEnd) {
                     result.stop = .joined
                 }
-                return (result, route)
+                return (result, route, onTargetAtEnd)
             }
             automaticWiFi = join
             let attempt = await join.value
@@ -1358,7 +1362,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 if timedOutJoin(err) {
                     log("Known Wi-Fi \(ssid) in range (\(reason)): join (\(route)) timed out after \(result.tries) tr\(result.tries == 1 ? "y" : "ies") (\(String(joinAnswerForLog(err).prefix(400)))); checking the link over the trial period")
                     returningToPhone = nil   // this trial owns the way back now
-                    trialWiFi = (ssid, Date(), fromPhone, true, false, Date(), true)
+                    // Already seen on the proven target at the last check: the trial is reached from now.
+                    let reachedNow = attempt?.onTarget == true
+                    if reachedNow { benches.forgetRefusals(ssid) }
+                    trialWiFi = (ssid, Date(), fromPhone, true, reachedNow, Date(), true)
                     outage = OutageGate()
                     hotspotOnlineChecks = 0
                     return true
@@ -1528,12 +1535,19 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                                      currentName: path.networkName, target: target, onSavedNetwork: onTarget)
                 let reached = trialReached(link: link)
                 // A timed-out trial starts its internet trial when the Mac is first seen on the target.
-                if trial.fromTimeout, reached, !trial.reached { trialWiFi?.at = now; trialWiFi?.reached = true }
+                if trial.fromTimeout, reached, !trial.reached {
+                    trialWiFi?.at = now; trialWiFi?.reached = true
+                    benches.forgetRefusals(trial.ssid)   // the join went through: refusals start over, as for any join
+                }
                 let since = reached && !trial.reached ? 0 : now.timeIntervalSince(trial.at)
                 switch trialDecision(link: link, online: online, elapsed: since, trialSeconds: kWiFiTrialSeconds,
                                      fromTimeout: trial.fromTimeout, reached: trial.reached || reached) {
                 case .inconclusive:
-                    // Another network answers: not a verdict on the target. No bench, nothing dialed.
+                    // Another network answers: not a verdict on the target, nothing dialed. Another phone
+                    // after a join that went through still benches the target (benchOnOtherPhone).
+                    if benchOnOtherPhone(onPhoneSubnet: onHotspot, ownPhone: ownPhone, wentThrough: !trial.fromTimeout || trial.reached || reached) {
+                        bench(trial.ssid, now: now, why: "did not hold (the Mac ended up on another phone hotspot)")
+                    }
                     let seen = onHotspot ? "on another phone hotspot" : path.networkName == nil ? "on a network whose name cannot be read"
                         : path.networkName == target ? "on its name, but its saved security did not match" : "on another network"
                     log("\(trial.ssid): the join could not be judged (the Mac is \(seen), with internet); dropping it")

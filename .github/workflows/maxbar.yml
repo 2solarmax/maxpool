@@ -266,6 +266,14 @@ jobs:
             'if replacingPhone { return isPhone && phoneName != nil && phoneName == latest?.phoneName }' \
             'if replacingPhone { return isPhone }' \
             'a changed phone name during wake cancels replacement'
+          run_mutant timeout-taken-for-late-success "$H" \
+            'guard let error, !timedOutJoin(error) else { return false }' \
+            'guard let error else { return false }' \
+            'a timed-out join seen on the target keeps its own trial'
+          run_mutant other-phone-not-benched "$H" \
+            'onPhoneSubnet && !ownPhone && wentThrough' \
+            'false' \
+            'a join that ends on another phone hotspot benches its target'
           run_mutant other-network-passes "$H" \
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \

@@ -698,6 +698,12 @@ do {
     check(JoinGate.go.stoppedAnswer(after: tmpErr) == nil && JoinGate.stop(.recovered).stoppedAnswer(after: tmpErr) == JoinAnswer(tmpErr, stop: .recovered),
           "only a permitted fallback is sent and recovery keeps the last response")
 
+    // Another phone hotspot after a join that went through benches the target; the trial's own phone, or a join never through, does not.
+    check(benchOnOtherPhone(onPhoneSubnet: true, ownPhone: false, wentThrough: true), "a join that ends on another phone hotspot benches its target")
+    check(!benchOnOtherPhone(onPhoneSubnet: true, ownPhone: true, wentThrough: true) && !benchOnOtherPhone(onPhoneSubnet: false, ownPhone: false, wentThrough: true)
+          && !benchOnOtherPhone(onPhoneSubnet: true, ownPhone: false, wentThrough: false),
+          "only another phone after a join that went through benches the target")
+
     // The last look after a failed try: a refusal on the target is a late success; a timeout keeps its own trial.
     check(lateSuccessAfterFailure(error: tmpErr, onTarget: true) && !lateSuccessAfterFailure(error: tmpErr, onTarget: false),
           "a refusal followed by the Mac on the target is a late success")

@@ -702,6 +702,13 @@ func lateSuccessAfterFailure(error: String?, onTarget: Bool) -> Bool {
     return onTarget
 }
 
+/// Whether a trial that went through and found the Mac on another phone hotspot with internet
+/// still benches its target: the target did not hold (macOS moved the Mac off it), and without a
+/// bench the next look would join it again about once a minute. Nothing is dialed over that phone.
+func benchOnOtherPhone(onPhoneSubnet: Bool, ownPhone: Bool, wentThrough: Bool) -> Bool {
+    onPhoneSubnet && !ownPhone && wentThrough
+}
+
 /// Whether the Mac may dial from the network a trial ended on: the Mac proven on it, and the
 /// join Maxbar's own (it answered success, or timed out). A late success after a refusal may
 /// be someone's pick of that network, so it never owns the way back from it.
