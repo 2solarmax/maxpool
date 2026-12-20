@@ -132,9 +132,13 @@ jobs:
             'case .unknown: return true' \
             'a saved network whose security is unknown is never joined directly'
           run_mutant timed-out-join-reached-by-any-network "$H" \
-            'return associated && !onPhone && currentName == target' \
-            'return associated && !onPhone' \
+            'return associated && !onPhone && currentName == target && onSavedNetwork' \
+            'return associated && !onPhone && onSavedNetwork' \
             'a timed-out join that ends on another network did not reach the target'
+          run_mutant timed-out-join-reached-by-look-alike "$H" \
+            'return associated && !onPhone && currentName == target && onSavedNetwork' \
+            'return associated && !onPhone && currentName == target' \
+            'a timed-out join that ends on an open look-alike with the name did not reach the target'
           run_mutant timed-out-trial-clock-restarts "$H" \
             'func trialClockMayRestart(fromTimeout: Bool) -> Bool { !fromTimeout }' \
             'func trialClockMayRestart(fromTimeout: Bool) -> Bool { true }' \

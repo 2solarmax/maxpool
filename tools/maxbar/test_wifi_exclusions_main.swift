@@ -505,14 +505,21 @@ do {
     check(decide(reached: false, online: true, elapsed: trial, fromTimeout: false) == .fellToPhone, "an ordinary join that ends on the phone is a fall back to the phone")
 
     // Whether the Mac reached the Wi-Fi under trial.
-    check(trialReached(fromTimeout: false, onPhone: false, associated: true, currentName: nil, target: home),
-          "after a join that went through, off the phone counts as reached even with the name unreadable")
-    check(!trialReached(fromTimeout: false, onPhone: true, associated: true, currentName: nil, target: home), "on the phone is never the Wi-Fi")
-    check(trialReached(fromTimeout: true, onPhone: false, associated: true, currentName: home, target: home), "a timed-out join is reached when the Mac is on that network")
-    check(!trialReached(fromTimeout: true, onPhone: false, associated: true, currentName: car, target: home),
-          "a timed-out join that ends on another network did not reach the target")
-    check(!trialReached(fromTimeout: true, onPhone: false, associated: false, currentName: nil, target: home), "a timed-out join with no link did not reach the target")
-    check(!trialReached(fromTimeout: true, onPhone: false, associated: true, currentName: nil, target: home), "an unreadable name does not prove a timed-out join reached the target")
+    func reached(_ fromTimeout: Bool, onPhone: Bool = false, associated: Bool = true, name: String?, saved: Bool = true) -> Bool {
+        trialReached(fromTimeout: fromTimeout, onPhone: onPhone, associated: associated, currentName: name, target: home, onSavedNetwork: saved)
+    }
+    check(reached(false, name: nil, saved: false), "after a join that went through, off the phone counts as reached even with the name unreadable")
+    check(!reached(false, onPhone: true, name: nil), "on the phone is never the Wi-Fi")
+    check(reached(true, name: home), "a timed-out join is reached when the Mac is on that network with its saved security")
+    check(!reached(true, name: car), "a timed-out join that ends on another network did not reach the target")
+    check(!reached(true, associated: false, name: nil), "a timed-out join with no link did not reach the target")
+    check(!reached(true, name: nil), "an unreadable name does not prove a timed-out join reached the target")
+    check(!reached(true, name: home, saved: false), "a timed-out join that ends on an open look-alike with the name did not reach the target")
+
+    // The link the Mac is on counts as the saved network only with the saved kind of security.
+    check(currentLinkMatchesSaved(.secured, linkSecurity: OfferedWiFiAuth(secured: true)), "a secured link may be the saved secured network")
+    check(!currentLinkMatchesSaved(.secured, linkSecurity: OfferedWiFiAuth(open: true)), "an open link with a saved secured network's name is not that network")
+    check(!currentLinkMatchesSaved(.unknown, linkSecurity: OfferedWiFiAuth(secured: true)), "a link to a network whose saved security is unknown is not trusted as joined")
 
     // A discarded poll restarts the clock only of a trial that has a link to judge.
     check(trialClockMayRestart(fromTimeout: false), "a discarded poll restarts the trial of a join that went through")

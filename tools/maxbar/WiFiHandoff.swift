@@ -164,6 +164,14 @@ func accessPointMatchesSaved(_ saved: SavedWiFiAuth, offers: OfferedWiFiAuth) ->
     }
 }
 
+/// Whether the Wi-Fi link the Mac is on now may count as the saved network of that name:
+/// the same rule as for an access point, applied to the security the link uses. A link
+/// with the name but weaker security (an open look-alike macOS joined) is not Maxbar's
+/// join, so it never starts a trial or clears a bench for the saved network.
+func currentLinkMatchesSaved(_ saved: SavedWiFiAuth, linkSecurity: OfferedWiFiAuth) -> Bool {
+    accessPointMatchesSaved(saved, offers: linkSecurity)
+}
+
 /// The saved list, never a broadcast name, determines what can be joined.
 func rememberedMatches(saved: [String], seen: Set<String>, preferred: String? = nil) -> [String] {
     var matches = saved.filter { seen.contains($0) }
@@ -423,11 +431,13 @@ func trialDecision(reached: Bool, online: Bool, elapsed: TimeInterval, trialSeco
 
 /// Whether the Mac is on the Wi-Fi under trial. After a join that went through, being off
 /// the phone is enough (as before: the name can be unreadable). After a join that timed
-/// out, the Mac must be associated to that very network: any other link, or none, means
+/// out, the Mac must be associated to that very network with the saved kind of security
+/// (`onSavedNetwork`): any other link, an open look-alike with the name, or no link means
 /// the switch has not happened.
-func trialReached(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: String?, target: String) -> Bool {
+func trialReached(fromTimeout: Bool, onPhone: Bool, associated: Bool, currentName: String?, target: String,
+                  onSavedNetwork: Bool) -> Bool {
     guard fromTimeout else { return !onPhone }
-    return associated && !onPhone && currentName == target
+    return associated && !onPhone && currentName == target && onSavedNetwork
 }
 
 /// A poll that could not judge anything (route changed during the probe, VPN holding)

@@ -328,6 +328,26 @@ func savedWiFiAuth(_ security: CWSecurity?) -> SavedWiFiAuth {
     }
 }
 
+/// The Mac is on the saved network `ssid` now: the link has that name AND uses a kind of
+/// security the saved profile allows (currentLinkMatchesSaved). An open look-alike with
+/// the name does not count.
+func onSavedNetwork(_ ssid: String) -> Bool {
+    guard let iface = CWWiFiClient.shared().interface(withName: kWiFiDevice), iface.ssid() == ssid else { return false }
+    let profiles = (iface.configuration()?.networkProfiles.array as? [CWNetworkProfile]) ?? []
+    let saved = savedWiFiAuth(profiles.first { $0.ssid == ssid }?.security)
+    return currentLinkMatchesSaved(saved, linkSecurity: linkWiFiAuth(iface.security()))
+}
+
+/// The kind of security a link is using, in the form accessPointMatchesSaved compares.
+func linkWiFiAuth(_ security: CWSecurity) -> OfferedWiFiAuth {
+    switch security {
+    case .none: return OfferedWiFiAuth(open: true)
+    case .OWE, .oweTransition: return OfferedWiFiAuth(owe: true)
+    case .unknown: return OfferedWiFiAuth()
+    default: return OfferedWiFiAuth(secured: true)
+    }
+}
+
 /// What a scanned access point offers, by the types CoreWLAN reports it supports.
 func offeredWiFiAuth(_ network: CWNetwork) -> OfferedWiFiAuth {
     let securedTypes: [CWSecurity] = [.WEP, .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,
@@ -1149,12 +1169,12 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     stillWanted: {
                         if Task.isCancelled { return .notWanted }
                         if WiFiExclusionStore().contains(ssid) { return .notWanted }   // excluded meanwhile
-                        if wifiPath()?.networkName == ssid { return .joined }   // it went through late
+                        if onSavedNetwork(ssid) { return .joined }   // it went through late
                         return path.retryStop(on: wifiPath())
                     })
                 // A switch can finish after the last try answered: look once more before
                 // judging the join failed.
-                if result.stop == nil, result.outcome.error != nil, wifiPath()?.networkName == ssid {
+                if result.stop == nil, result.outcome.error != nil, onSavedNetwork(ssid) {
                     result.stop = .joined
                 }
                 return (result, route)
@@ -1356,8 +1376,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 log("Wi-Fi trial ended: online, probe not verified on Wi-Fi")
                 trialWiFi = nil
             } else {
+                let target = trial.ssid
+                let onTarget = trial.fromTimeout && path.networkName == target ? await offMain { onSavedNetwork(target) } : false
                 let reached = trialReached(fromTimeout: trial.fromTimeout, onPhone: onHotspot, associated: path.associated,
-                                           currentName: path.networkName, target: trial.ssid)
+                                           currentName: path.networkName, target: trial.ssid, onSavedNetwork: onTarget)
                 switch trialDecision(reached: reached, online: online, elapsed: now.timeIntervalSince(trial.at),
                                      trialSeconds: kWiFiTrialSeconds, fromTimeout: trial.fromTimeout) {
                 case .watching:
