@@ -654,6 +654,19 @@ export function sanitizePlan(plan) {
 /** Default plan of every Anthropic (OAuth) account when none is configured (owner 2026-11-06). */
 export const DEFAULT_CLAUDE_PLAN = { tier: 'Claude Max', cadence: 'monthly', priceUsd: 200, billingMonths: 1 };
 
+/** Name → provider kind for configured or saved providers that may not have loaded
+ *  this boot. A malformed config value is ignored, as every other reader ignores it. */
+export function expectedCapacityProviders(...lists) {
+  const pending = new Map();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const p of list) {
+      if (p?.name && p.provider && !pending.has(p.name)) pending.set(p.name, cacheProvider(p));
+    }
+  }
+  return pending;
+}
+
 /** Monthly-normalized USD from a plan, or null when it cannot be derived. */
 export function planMonthlyUSD(plan) {
   const p = sanitizePlan(plan);
@@ -6822,13 +6835,13 @@ export class AccountManager {
    *  accrual is far behind now) means maxpool was down for part of that cycle, so the
    *  cycle is no longer a truthful capacity observation — flag it partial (B2/SC6).
    *  It still displays; it is excluded from averages. */
-  restoreCapacityState(payload, now = Date.now(), downtimeMs = null, { pendingNames = null } = {}) {
+  restoreCapacityState(payload, now = Date.now(), downtimeMs = null, { pending = null } = {}) {
     // Preserve the test seam across the ledger swap (fromSerialized returns a fresh
     // instance; without this the zero-floor harness override dies on any restore).
     const floorOverride = this.capacity?._readFloorOverride ?? null;
     this.capacity = CapacityLedger.fromSerialized(payload);
     this.capacity._readFloorOverride = floorOverride;
-    this._bindCapacityIdentity({ pendingNames });
+    this._bindCapacityIdentity({ pending });
     // Partial is keyed on MAXPOOL'S OWN downtime, NEVER on the account's last request:
     // an account parked >10min mid-cycle is normal fleet rotation, and keying on its
     // last request discarded valid observations on every reload (red-team F3). The
@@ -6969,34 +6982,41 @@ export class AccountManager {
     const keys = new Set(this._capacityIdentityKeys(account));
     if (!keys.size) return false;
     if (cycle.owner === undefined) {
-      // A name left unbound at boot is bound once its holder's identity is known.
-      if (this.capacity.identityOf(name) == null) {
-        const holder = this.accounts.find(x => !x.remote && x.name === name);
-        const id = holder && this._capacityAccountIdentities(holder)[0];
-        if (id) this.capacity.bindIdentity(name, id);
-      }
+      // A name that waited for an identity binds once a holder of the expected kind has one.
+      if (this.capacity.identityOf(name) == null) this._bindWaitingCapacityName(name);
       return this._capacityAccountIdentities(account).includes(this.capacity.identityOf(name));
     }
     return typeof cycle.owner === 'string' && [cycle.owner, ...(cycle.otherOwners || [])].every(k => keys.has(k));
   }
 
   /** History saved before owner stamps belongs to the account configured under each
-   *  name when it is first bound. A name reused before that boot cannot be detected. */
-  _bindCapacityIdentity({ pendingNames = null } = {}) {
+   *  name when it is first bound. A name reused for ANOTHER KIND of account before that
+   *  binding cannot take it; the same kind under the same name cannot be told apart. */
+  _bindCapacityIdentity({ pending = null } = {}) {
     const holder = name => this.accounts.find(x => !x.remote && x.name === name);
     const identityFor = name => {
       const a = holder(name);
       return a ? this._capacityAccountIdentities(a)[0] ?? null : null;
     };
     this.capacity.identityFor = identityFor;
-    // A record whose name nobody holds now stays unattributed for good, so a later
-    // account with that name cannot inherit its windows. A name held by an account
-    // whose identity is not known yet (a key that did not resolve at boot, a login
-    // without its account id), or configured but not loaded, waits for that identity.
+    // Each record remembers the kind of account that may claim its waiting history.
+    this._capacityExpectedKind = new Map();
     for (const name of this.capacity.accounts()) {
-      const held = holder(name) || pendingNames?.has(name);
-      this.capacity.bindIdentity(name, identityFor(name) || (held ? null : 'unattributed'));
+      const a = holder(name);
+      const kind = a ? cacheProvider(a) : (pending?.get(name) ?? null);
+      if (kind) this._capacityExpectedKind.set(name, kind);
+      // A record whose name nobody holds or expects stays unattributed for good, so a
+      // later account with that name cannot inherit its windows. A name held by an
+      // account whose identity is not known yet (a key that did not resolve at boot, a
+      // login without its account id), or configured but not loaded, waits for that identity.
+      this.capacity.bindIdentity(name, identityFor(name) || (kind ? null : 'unattributed'));
     }
+  }
+
+  _bindWaitingCapacityName(name) {
+    const a = this.accounts.find(x => !x.remote && x.name === name);
+    const id = a && cacheProvider(a) === this._capacityExpectedKind?.get(name) ? this._capacityAccountIdentities(a)[0] : null;
+    if (id) this.capacity.bindIdentity(name, id);
   }
 
   /** The account itself, not a cache key form. The first entry is bound. An entry

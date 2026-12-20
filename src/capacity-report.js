@@ -47,7 +47,7 @@ function observed(c, win, closed) {
 }
 
 // A rejected measurement must not fall through to the placement estimator.
-function reportStats(history, win) {
+export function reportStats(history, win) {
   const values = [];
   let mergedCount = 0;
   for (const c of history) {

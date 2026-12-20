@@ -26,7 +26,7 @@ import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } 
 import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
-import { AccountManager, combineEfficiency } from './account-manager.js';
+import { AccountManager, combineEfficiency, expectedCapacityProviders } from './account-manager.js';
 import { routingSettingsStatusLines } from './routing-settings.js';
 import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
 import { sessionCapCommand } from './session-cap.js';
@@ -841,10 +841,9 @@ async function serverWorkerCommand() {
   // must be loaded first. Nothing above reads or writes the ledger.
   if (savedState?.capacity) {
     // Configured or saved providers that did not load this boot keep their history
-    // waiting instead of losing it to "unattributed".
-    const pendingNames = new Set([...(config.providers || []), ...(savedState.runtimeProviders || [])]
-      .map(p => p?.name).filter(Boolean));
-    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs, { pendingNames });
+    // waiting for a provider of the same kind instead of losing it to "unattributed".
+    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs,
+      { pending: expectedCapacityProviders(config.providers, savedState.runtimeProviders) });
   }
   accountManager.restoreEfficiencyHours(savedState?.efficiencyHours);
   accountManager.restoreAccountCacheHours(savedState?.efficiencyHours);
@@ -1779,13 +1778,12 @@ async function serverWorkerCommand() {
     // The old worker could serve a first turn or evict an old conversation after
     // our headless boot. Adopt its final ownership maps before serving any socket.
     const finalState = await loadState();
-    const pendingNames = new Set([...(config.providers || []), ...(finalState?.runtimeProviders || [])]
-      .map(p => p?.name).filter(Boolean));
     accountManager.restoreProbeRetryDeadlines(finalState?.quota);
     accountManager.routingService.restoreState(finalState?.routingService);
     accountManager.routingCapacity.restore(finalState?.routingCapacity);
     if (finalState?.capacity) {
-      accountManager.restoreCapacityState(finalState.capacity, Date.now(), null, { pendingNames });
+      accountManager.restoreCapacityState(finalState.capacity, Date.now(), null,
+        { pending: expectedCapacityProviders(config.providers, finalState.runtimeProviders) });
       accountManager.restoreAccountCacheHours(finalState.efficiencyHours);
     }
     accountManager.restoreSessionProviders(finalState?.sessionProviders);

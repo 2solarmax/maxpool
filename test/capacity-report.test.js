@@ -4,9 +4,10 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
-import { AccountManager } from '../src/account-manager.js';
-import { CapacityLedger, afterRefill } from '../src/capacity-ledger.js';
+import { AccountManager, expectedCapacityProviders } from '../src/account-manager.js';
+import { CapacityLedger, afterRefill, mergeCycles } from '../src/capacity-ledger.js';
 import { TUI } from '../src/tui.js';
+import { reportStats } from '../src/capacity-report.js';
 
 const week = 7 * 86400e3, now = Date.now();
 const cycle = { axis: 'all', startedAt: now - week, endedAt: now, complete: true, tokens: 4e9, finalUtilization: 1 };
@@ -32,6 +33,11 @@ function registry(t, subscriptions, pool = 'link') {
   return { ui: { subscriptionRegistries: [{ file, pool }] } };
 }
 const codex = lines => lines.find(line => line.includes('Codex'));
+// The report's own estimate for one cycle, read through a mirror row.
+const reportEstimate = (cycle, win) => {
+  const stats = reportStats([{ ...cycle, owned: true }], win);
+  return stats ? stats.last : null;
+};
 
 test('provider namesakes never share a capacity history or location', () => {
   const am = mirror([], { startedAt: now, windowStartedAt: now, est: 6e9 },
@@ -377,6 +383,16 @@ test('a small refill survives sample thinning in the report and the link export'
   assert.equal(exported.refillReading.util, 0.26);
   assert.equal(exported.samples.length, 16, 'placement samples keep the usual thinning');
   assert.match(codex(page(mirror([{ ...exported, owned: true }]))), /10\.0B\s+10\.0B\s+10\.0B\s+1/);
+  // Laptop and cloud usage of one window merge into one cycle. It carries the refill
+  // reading but no paired readings, so the report uses the linked pool's own estimate,
+  // which the placement estimator takes from the readings after the refill.
+  assert.equal(exported.est, 1e10, 'the linked estimate does not pair readings across the refill');
+  const [merged] = mergeCycles(am.capacity.closedCycles('thin', 'wk'), [exported]);
+  assert.equal(merged.merged, true);
+  assert.equal(merged.tokens, 2 * 6.9e9);
+  assert.equal(merged.refillReading.util, 0.26);
+  assert.equal(merged.samples, undefined);
+  assert.equal(reportEstimate(merged, 'wk'), 1e10, 'the merged window is reported from the refill onward');
 });
 
 test('the page keeps its price at 80 columns and explains every marker in full', () => {
@@ -396,10 +412,13 @@ test('the page keeps its price at 80 columns and explains every marker in full',
   const h70 = page(anon, {}, 70).find(l => l.includes('Account') && l.includes('Current'));
   assert.match(h70, /\$\/1M/, 'the price outlives the summary columns');
   assert.doesNotMatch(h70, /Med-3/, 'Med-3 is dropped before the price');
-  // At 40 columns a projected row with its 5h percentage still fits.
+  // Below 38 columns the 5h note is left off rather than cut by the screen writer.
   am.accounts[0].quota.providerSes = 1;
-  for (const line of page(am, {}, 40)) assert.ok(line.length <= 40 || !line.startsWith('  '), `${line.length} cells: ${line}`);
-  assert.ok(page(am, {}, 40).find(l => l.includes('short')).length <= 40);
+  const narrow = page(am, {}, 37);
+  for (const line of narrow) assert.ok(line.length <= 37, `${line.length} cells: ${line}`);
+  const short37 = narrow.find(l => l.includes('short'));
+  assert.ok(short37.includes('@100%/5h') && !short37.includes('5h only'), short37);
+  assert.ok(page(am, {}, 40).find(l => l.includes('short')).includes('5h only'), 'the note returns when it fits');
   const legend = page(am, {}, 80, 'ses').join('\n');
   assert.match(legend, /Account \? = identity unknown\. Plan \? = no terms/);
   assert.match(legend, /1st wk MM-DD = first week ends then/);
@@ -424,7 +443,7 @@ test('history waits for an identity that was not known at boot', () => {
   assert.match(page(am).find(l => l.includes('glm')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the history follows once the key resolves');
   // A configured provider that did not load at all also waits.
   const pending = new AccountManager([], 0.9);
-  pending.restoreCapacityState(payload, now, null, { pendingNames: new Set(['glm']) });
+  pending.restoreCapacityState(payload, now, null, { pending: new Map([['glm', 'glm']]) });
   assert.equal(pending.capacity.identityOf('glm'), null);
   pending.loadConfigProviders([{ name: 'glm', provider: 'zai', token: 'fixture-key', profiles: ['all'] }]);
   assert.match(page(pending).find(l => l.includes('glm')), /4\.0B\s+4\.0B\s+4\.0B\s+1/);
@@ -432,4 +451,22 @@ test('history waits for an identity that was not known at boot', () => {
   const orphan = new AccountManager([], 0.9);
   orphan.restoreCapacityState(payload);
   assert.equal(orphan.capacity.identityOf('glm'), 'unattributed');
+  orphan.loadConfigProviders([{ name: 'glm', provider: 'zai', token: 'fixture-key', profiles: ['all'] }]);
+  assert.match(page(orphan).find(l => l.includes('glm')), /unproven/, 'a late account with the name cannot inherit it');
+  assert.equal(orphan.capacity.exportCycles('glm', 'wk', 12, c => orphan.capacityOwnedBy(orphan.accounts[0], c))[0].owned, false);
+  // A name expected for one kind of provider is not claimed by another kind. The
+  // pending provider's entry says z.ai; what later arrives under that name is a Kimi key.
+  const otherKind = new AccountManager([], 0.9);
+  otherKind.restoreCapacityState(payload, now, null, { pending: new Map([['glm', 'glm']]) });
+  otherKind.upsertRuntimeAccount({ name: 'glm', provider: 'kimi', authToken: 'fixture-kimi', upstream: 'https://kimi', profiles: ['all'] });
+  assert.equal(otherKind.capacity.identityOf('glm'), null, 'a Kimi account cannot bind a week expected for z.ai');
+  assert.match(page(otherKind).find(l => l.includes('glm ')), /unproven/);
+  assert.equal(otherKind.capacity.exportCycles('glm', 'wk', 12, c => otherKind.capacityOwnedBy(otherKind.accounts[0], c))[0].owned, false,
+    'and the waiting history is not exported as its own');
+  otherKind.removeAccount(0);
+  otherKind.upsertRuntimeAccount({ name: 'glm', provider: 'zai', authToken: 'fixture-key', upstream: 'https://z.ai', profiles: ['all'] });
+  assert.match(page(otherKind).find(l => l.includes('glm ')), /4\.0B\s+4\.0B\s+4\.0B\s+1/, 'the expected kind still claims it afterwards');
+  // A non-array config value is ignored, as every other reader ignores it.
+  const pendingMap = expectedCapacityProviders({}, null, [{ name: 'glm', provider: 'zai' }, null, { name: 'x' }]);
+  assert.deepEqual([...pendingMap], [['glm', 'glm']]);
 });
