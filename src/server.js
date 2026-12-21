@@ -2004,7 +2004,7 @@ async function forwardRequest(
         }
         excludedIndexes.add(account.index);
         if (retryCount + 1 < maxAttempts && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
-          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})`, 'moved');
+          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})${refusalShape(refusal, linkHeaders)}`, 'moved');
           detachLinkClose();
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
         }
@@ -4026,6 +4026,17 @@ async function readPinRefusal(upRes) {
     inflight: num(upRes.headers.get('x-maxpool-pin-inflight')), limit: num(upRes.headers.get('x-maxpool-pin-limit')) };
 }
 
+/** What the refused negotiation looked like, for the "moved" log line: how many rows were
+ *  offered, whether the pick was the warm holder, and the depth the cloud reported. No
+ *  names. Empty for a bare pin with no depth headers. */
+function refusalShape(refusal, linkHeaders = {}) {
+  const parts = [];
+  const offered = linkHeaders[PIN_ELIGIBLE_HEADER] ? parseEligibleNames(linkHeaders[PIN_ELIGIBLE_HEADER])?.size : null;
+  if (offered != null) parts.push(`offered=${offered}`, `warm=${linkHeaders[PIN_WARM_HEADER] === '1' ? 1 : 0}`);
+  if (refusal?.inflight != null || refusal?.limit != null) parts.push(`depth=${refusal.inflight ?? '?'}/${refusal.limit ?? '?'}`);
+  return parts.length ? ` [${parts.join(' ')}]` : '';
+}
+
 /** Sleep `ms` unless the client leaves first. true = slept the whole time. */
 function sleepUnlessClientGone(ms, req, res) {
   if (res.destroyed || res.writableEnded) return Promise.resolve(false);
@@ -4371,7 +4382,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { replaceUnreadableImages, isUnreadableImageRejection, decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, concurrencyRefusal, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { refusalShape, replaceUnreadableImages, isUnreadableImageRejection, decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, concurrencyRefusal, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';

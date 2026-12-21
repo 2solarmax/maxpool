@@ -245,13 +245,19 @@ Status marks each row `perPerson.linkUsable` for the polling key's person; the M
 row marked false. The operator's preferred row or a forced retry goes as that one row. An
 error reply without the capability header leaves the protocol on; a success without it
 turns it off. A warm pick
-stays a plain pin (so the busy wait works) unless the chat is going home. An old Mac's bare
+stays a plain pin (so the busy wait works) unless the chat is going home. A warm GLM pick
+whose row is full uses the set instead (z.ai has no busy wait and one shared cache), and
+the Mac offers every GLM sibling whatever its own busy view says (its depth is a 30 s
+snapshot; the cloud skips a full row). An old Mac's bare
 pin is served as today and counted as a "legacy pin"; a new Mac toward an old cloud sends
 only the pin, so either side can be released first or rolled back.
 Observability: one `[Maxpool] served person=… account=… family=… placement=…` line per
 served request (no prompt text, no session ids); status carries each account's assignment,
 who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d, plus
-7-day counts of borrowed turns, return-home moves and legacy pins.
+7-day counts of borrowed turns, return-home moves and legacy pins. A pinned refusal that
+moves the request ends its "attempt failed" line with `[offered=N warm=0|1 depth=I/L]`:
+the rows offered, whether the pick was the warm holder, and the depth the cloud reported
+(no names).
 Terminal view: the accounts table adds four fixed-width columns between the reset cells and
 the quota bars, in the Final Copy words: "Assigned to" (name, plus "only" when exclusive),
 "Used by" (people served in the last 10 minutes, "(borrowed)" after anyone who is not the
