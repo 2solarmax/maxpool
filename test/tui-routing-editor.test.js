@@ -829,6 +829,10 @@ test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and swit
   t.key('w'); await settle();
   t.key('e'); await settle();
   t.key('s'); t.key('enter'); await settle();
+  const list = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
+  assert.match(list, /› on {2}Keep a chat on its account first · local/, 'a switch turned on is this pool\'s own setting');
+  t.key('esc');                                     // back to the main rows
+  assert.equal(t.tui._panel.view, 'main');
   const changed = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
   assert.match(changed, /w Count the week off · local/);
   assert.match(changed, /e Per-person routing off · local/);
@@ -844,10 +848,14 @@ test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and swit
 
 test('(11) restore on a new install brings back the mode with the table', async () => {
   const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
-  t.key('m'); t.key('down'); t.key('down'); t.key('enter');     // the preset prefer-zai replaces mode and table
+  // The preset list opens on the mode in force, sticky, the last of five: four ups reach Balance all.
+  t.key('m'); t.key('up'); t.key('up'); t.key('up'); t.key('up'); t.key('enter');   // Balance all replaces mode and table
   await settle();
-  assert.equal(t.am.scheduler.routingMode, 'prefer-zai');
+  assert.equal(t.am.scheduler.routingMode, 'balance', 'the preset took the mode');
+  t.key('g');                                                    // the cursor on Claude → GLM (Anytime under Balance)
   await choose(t, 'never');                                      // an edit, on the new install
+  assert.ok(t.am.scheduler.moveTable, 'precondition: the edit saved a table');
+  assert.equal(t.am.scheduler.moveTable.from, 'balance');
   t.key('r'); t.key('y');
   await settle();
   assert.deepEqual(t.settings().at(-1), { scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable() } });
@@ -858,9 +866,13 @@ test('(11) restore on a new install brings back the mode with the table', async 
 
 test('(11) an edited table restores to the mode it started from, with that mode\'s own cells', async () => {
   const t = terminal({ scheduler: { routingMode: 'sticky' } });
-  t.key('m'); t.key('down'); t.key('enter');                     // prefer-claude
+  // The preset list opens on the mode in force, sticky (index 4): three ups reach Prefer Claude (index 1).
+  t.key('m'); t.key('up'); t.key('up'); t.key('up'); t.key('enter');
   await settle();
+  assert.equal(t.am.scheduler.routingMode, 'prefer-claude', 'precondition: the preset took the mode');
+  t.key('g');                                                    // Claude → GLM is When out under Prefer Claude
   await choose(t, 'never');
+  assert.ok(t.am.scheduler.moveTable, 'precondition: the edit saved a table');
   assert.equal(t.am.scheduler.moveTable.from, 'prefer-claude');
   t.key('r'); t.key('y');
   await settle();
@@ -869,7 +881,9 @@ test('(11) an edited table restores to the mode it started from, with that mode\
   assert.equal(t.am.scheduler.routingMode, 'prefer-claude');
   // Started from one mode, while another is in force: restore brings the starting mode back.
   const u = terminal({ scheduler: { routingMode: 'prefer-claude' } });
+  u.key('g');                                                    // Claude → GLM: When out → Never
   await choose(u, 'never');
+  assert.ok(u.am.scheduler.moveTable, 'precondition: the edit saved a table');
   assert.equal(u.am.scheduler.moveTable.from, 'prefer-claude');
   u.am.setProviderRoutingMode?.('prefer-kimi');   // the mode moved on without the table
   u.config.scheduler.routingMode = 'prefer-kimi';
