@@ -1273,6 +1273,9 @@ export function decideLoginTarget({ mirror, links, existing, accountUuid }) {
  *  typing while the screen was busy). A longer chunk outside text input is a paste and is
  *  ignored, as before. */
 const MAX_COALESCED_KEYS = 4;
+// Whole at 80 columns: a cut legend explains nothing (a test pins both strings).
+export const PANEL_LEGEND = 'Never waits · When out: only once its own provider is out · Anytime: any turn';
+export const PANEL_HINT = 'Arrows move · Enter changes · g/k/o jump to a row';
 
 export class TUI {
   constructor({ accountManager, config, saveConfig, syncAccounts, onQuotaRecheck, onQuit, onRestart, spawnDetached,
@@ -2454,8 +2457,8 @@ export class TUI {
       default: {
         out.push(...tableLines(cells, st.cell));
         try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
-        hint.push(` ${dim('Never: waits for its own provider · When out: only when it is out · Anytime: any turn')}`);
-        hint.push(` ${dim('Arrows move · Enter changes · g k o jump to Claude→GLM, Claude→Kimi, ChatGPT row')}`);
+        hint.push(` ${dim(PANEL_LEGEND)}`);
+        hint.push(` ${dim(PANEL_HINT)}`);
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
         out.push(...controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,

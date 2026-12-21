@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { TUI, __tuiTest } from '../src/tui.js';
+import { TUI, __tuiTest, PANEL_LEGEND, PANEL_HINT } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
 import { cellsFor, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
 
@@ -92,6 +92,13 @@ test('the screen fits 80x24 whole: 24 rows, nothing cut, the controls last', () 
   for (const l of lines) assert.ok(l.length <= 80, `too wide (${l.length}): ${l}`);
   assert.match(lines[23], /Enter change.*Esc Back/, lines[23]);
   assert.ok(lines.some(l => /e Per-person routing/.test(l)), 'the last control row is on screen');
+  // Explanations are whole at 80 columns, never cut in a word.
+  assert.ok(lines.some(l => l.trim() === PANEL_LEGEND), 'the full legend is on screen');
+  assert.ok(lines.some(l => l.trim() === PANEL_HINT), 'the full hint is on screen');
+  assert.ok(` ${PANEL_LEGEND}`.length <= 80 && ` ${PANEL_HINT}`.length <= 80);
+  // Only the panel's own lines: the dashboard header above the Mode line is not this screen's.
+  const own = lines.slice(lines.findIndex(l => /^ Mode /.test(l)));
+  assert.ok(own.every(l => !l.endsWith('…')), `no panel line ends in a cut:\n${own.filter(l => l.endsWith('…')).join('\n')}`);
 });
 
 test('larger terminals get the same screen plus the hint lines', () => {
