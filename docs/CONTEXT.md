@@ -350,7 +350,7 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ### 2026-12-21 · #17 — Claude rows Anthropic reports no five-hour window for
 
-Since 2026-12-20, Anthropic's answers for the pool's Claude accounts carry the weekly window and no five-hour window: no `-5h-` header on live responses, and no `session` entry in the usage read. Record that as positive knowledge (`quota.fiveHourAbsent`), the twin of `weeklyAbsent`. A 5h reading or a five-hour refusal clears it. A window name this build does not know leaves it as it was, and is logged once by name. The row reads `active` with `Ses none`. "Unchecked", and its note, stay only on a row with no usable answer. A peer with no five-hour limit counts as having room by its weekly alone. Window names (never values) are kept in the status for checking.
+Since 2026-12-20, Anthropic's answers for the pool's Claude accounts carry the weekly window and no five-hour window: no `-5h-` header on live responses, and no `session` entry in the usage read. Record that as positive knowledge (`quota.fiveHourAbsent`), the twin of `weeklyAbsent`. A 5h reading or a five-hour refusal clears it. A window name this build does not know leaves it as it was, and is logged once by name. The row reads `active` with `Ses none`. "Unchecked", and its note, stay only on a row with no usable answer. Routing and reset decisions are unchanged. Window names (never values) are kept in the status for checking.
 
 ### 2026-12-20 · #16 — Separate own-account waits from capacity waits
 

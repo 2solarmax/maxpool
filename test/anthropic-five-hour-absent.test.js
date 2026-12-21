@@ -138,19 +138,3 @@ test('the note after the bars rides only on a row whose status reads unchecked',
   assert.match(r, /exhausted/, `precondition: the weekly limit holds this row: ${r}`);
   assert.doesNotMatch(r, /pause point not in force/, 'an exhausted row is held by its week, not by a pause point');
 });
-
-test('a Claude peer Anthropic reports no five-hour window for counts as having room', () => {
-  const now = Date.now();
-  const am = new AccountManager([0, 1, 2].map(i => oauth(`c${i}`)), 0.9);
-  for (const a of am.accounts) {
-    a.accountUuid = `u-${a.name}`;
-    Object.assign(a.quota, { unified7d: 0.3, unified7dReset: now + 3 * 24 * HOUR, unified5h: null, unified5hReset: null, lastProbeOkAt: now });
-  }
-  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: now + 18 * HOUR });
-  assert.equal(am.countPeersWithRoom(am.accounts[0], now), 0, 'no five-hour reading and no answer about it: unknown room');
-  am.accounts[1].quota.fiveHourAbsent = true;
-  am.accounts[2].quota.fiveHourAbsent = true;
-  assert.equal(am.countPeersWithRoom(am.accounts[0], now), 2, 'no five-hour limit: the weekly decides');
-  Object.assign(am.accounts[2].quota, { unified5h: 0.99, unified5hReset: now + HOUR });
-  assert.equal(am.countPeersWithRoom(am.accounts[0], now), 1, 'a five-hour reading on record still counts against room');
-});
