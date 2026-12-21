@@ -23,6 +23,12 @@ import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
+import { createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
+  tableLines, controlLines, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
+  pinAccountLines, pinDurationLines, switchesLines } from './routing-panel.js';
+// Namespace import: cellsFor / editTable / sessionThresholdOf are called, never linked by
+// name, so an older move-table.js fails at the call with a clear error, not at load.
+import * as moveTable from './move-table.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -1311,6 +1317,9 @@ export class TUI {
     this.confirmCb = null;
     this.confirmReturnMode = 'normal';
     this.codexResets = null;
+    // The editable routing screen (design stages 2b to 5). Created lazily so a TUI that
+    // never opens it carries no state, and reset per open so a cursor never leaks in.
+    this._panel = null;
     this.frame = 0;
     this.running = false;
     this.timer = null;
@@ -1558,7 +1567,10 @@ export class TUI {
 
   _onData(d) {
     if (d === '\x1b[A') return this._key('up');
-    if (d === '\x1b[B') return this._key('down');
+    if (d === '\x1b[B' || d === '\x1bOB') return this._key('down');
+    if (d === '\x1bOA') return this._key('up');
+    if (d === '\x1b[C' || d === '\x1bOC') return this._key('right');
+    if (d === '\x1b[D' || d === '\x1bOD') return this._key('left');
     if (d === '\x1b') return this._key('esc');
     if (d === '\x03') return this._key('ctrl-c');
     if (d === '\x7f' || d === '\x08') return this._key('bs');
@@ -1614,11 +1626,13 @@ export class TUI {
 
   _key(k) {
     if (k === 'ctrl-c') { this.stop(); this.onQuit?.(); return; }
+    this._pinEndedFor = null;   // "Pin ended" is shown once: until the next key
 
     switch (this.mode) {
       case 'normal': this._keyNormal(k); break;
       case 'accounts': this._keyAccounts(k); break;
       case 'routing': this._keyRouting(k); break;
+      case 'routingPanel': this._keyRoutingPanel(k); break;
       case 'updates': this._keyUpdates(k); break;
       case 'capacity': this._keyCapacity(k); break;
       case 'people': this._keyPeople(k); break;
@@ -1669,7 +1683,7 @@ export class TUI {
     } else if (k === 'a') {
       this.mode = 'accounts';
     } else if (k === 'm') {
-      this.mode = 'routing';
+      this._openRoutingPanel();
     } else if (k === 's') {
       this._confirm(
         'Sync accounts now?',
@@ -2025,11 +2039,406 @@ export class TUI {
     try {
       await this.saveConfig(applySettingsChange({ ...this.config }, patch), null, patch);
     } catch (e) {
+      this._saveError = e.message;   // the routing screen shows it in place
       this._addLog(`Could not save: ${e.message}`);
       return false;
     }
+    this._saveError = null;
     applySettingsChange(this.config, patch);
     return true;
+  }
+
+  // ── the editable routing screen (design stages 2b to 5) ─────────────────────────────
+  // A separate mode from the older 'routing' detail, which stays for its own tests. Every
+  // sub-view lives in this._panel.view, so no step drops back to the normal screen.
+
+  _openRoutingPanel() {
+    this._panel = createPanelState();
+    this.mode = 'routingPanel';
+  }
+
+  /** The twelve cells in force: the router's contract, else the stage-2 projection. */
+  _panelCells() {
+    const sch = this.am.scheduler || {};
+    try {
+      if (typeof moveTable.cellsFor === 'function') return moveTable.cellsFor(sch);
+    } catch { /* fall through to the projection */ }
+    return this._currentMoveTable();
+  }
+
+  _panelPins() {
+    const am = this.am;
+    if (am.routingMode !== 'preferred' || !am.preferredAccountName) return null;
+    const endAt = this.config.routing?.pinExpiresAt ?? am.pinExpiresAt ?? null;
+    return { account: am.preferredAccountName, endAt: Number.isFinite(endAt) ? endAt : null };
+  }
+
+  /** Run one write at a time: a press while a save is running is refused out loud. */
+  async _panelWrite(fn) {
+    const st = this._panel;
+    if (!st) return false;
+    if (st.saveBusy) { st.notice = 'A save is still running. Try again in a moment.'; return false; }
+    st.saveBusy = true; st.notice = null;
+    try {
+      const ok = await fn();
+      if (ok === false) st.notice = `Could not save: ${this._saveError || 'unknown error'}`;
+      return ok !== false && ok !== null;
+    } catch (e) {
+      st.notice = `Could not save: ${e.message}`;
+      return false;
+    } finally {
+      st.saveBusy = false;
+      this.forceRender();
+    }
+  }
+
+  _peakTargets() { return PEAK_FAMILIES; }
+
+  _thresholdTargets() {
+    const dflt = this.am.switchThreshold ?? 0.9;
+    const rows = [{ label: 'Claude and ChatGPT default', value: dflt, isDefault: true }];
+    for (const a of this.am.accounts) {
+      if (a.remote) continue;   // a cloud account's pause point is the cloud's to set
+      const own = a.sessionThreshold;
+      // GLM and Kimi pause at 100% unless the account says otherwise (design 2.5).
+      const fallback = a.type === 'provider' ? 1 : dflt;
+      rows.push({ label: a.name, value: own ?? fallback, own: own != null, account: a });
+    }
+    return rows;
+  }
+
+  async _saveDefaultThreshold(fraction) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ top: { switchThreshold: fraction } })) return false;
+      this.am.switchThreshold = fraction;
+      this._addLog(`5-hour pause point: ${Math.round(fraction * 100)}% for Claude and ChatGPT`);
+      return true;
+    });
+  }
+
+  async _saveAccountThreshold(account, fraction) {
+    return this._panelWrite(async () => {
+      const loc = this._configLocation(account);
+      const clean = typeof moveTable.sessionThresholdOf === 'function' ? moveTable.sessionThresholdOf({ sessionThreshold: fraction }) : fraction;
+      if (fraction != null && clean == null) throw new Error('pause point must be 1-100%');
+      if (loc) {
+        const before = this.config[loc.array][loc.index];
+        const entry = { ...before };
+        if (fraction == null) delete entry.sessionThreshold; else entry.sessionThreshold = fraction;
+        this.config[loc.array][loc.index] = entry;
+        try {
+          await this.saveConfig(this.config, { collection: loc.array, before, after: entry, fields: ['sessionThreshold'] });
+        } catch (error) {
+          this.config[loc.array][loc.index] = before;
+          throw error;
+        }
+      }
+      account.sessionThreshold = fraction ?? null;
+      this._addLog(fraction == null ? `"${account.name}" uses the default pause point again`
+        : `"${account.name}" pauses for new chats at ${Math.round(fraction * 100)}%`);
+      return true;
+    });
+  }
+
+  async _saveCell(from, to, value) {
+    return this._panelWrite(async () => {
+      if (typeof moveTable.editTable !== 'function') throw new Error('this build cannot edit the table');
+      // Computed now, from the settings in force at save time, never from an earlier look.
+      const table = moveTable.editTable(this.am.scheduler || {}, from, to, value);
+      if (!await this._saveSettings({ scheduler: { moveTable: table } })) return false;
+      this.am.scheduler.moveTable = table;
+      this._addLog(`${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]}: ${CELL_LABEL[value]}`);
+      return true;
+    });
+  }
+
+  async _restoreTable() {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ clearMoveTable: true })) return false;
+      delete this.am.scheduler.moveTable;
+      this._addLog('Routing restored to the mode and keys it started from');
+      return true;
+    });
+  }
+
+  async _savePreset(id) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { routingMode: id }, clearMoveTable: true })) return false;
+      this.am.setProviderRoutingMode?.(id);
+      delete this.am.scheduler.moveTable;
+      this._addLog(`Routing: ${this._routingModeDef(id).label}`);
+      return true;
+    });
+  }
+
+  async _saveSwitch(id, next) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { [id]: next } })) return false;
+      this.am.scheduler[id] = next;
+      return true;
+    });
+  }
+
+  async _saveLocalPeak(family, patch) {
+    return this._panelWrite(async () => {
+      const providers = { [family]: patch };
+      if (!await this._saveSettings({ providers })) return false;
+      this.am.setPeakSettingsForProvider?.(family, patch);
+      return true;
+    });
+  }
+
+  async _savePin(name, id) {
+    return this._panelWrite(async () => {
+      await this._setPreferredRouting(name, pinEndTime(id));
+      return true;
+    });
+  }
+
+  _expirePinIfDue(now = Date.now()) {
+    // The router also ends a pin itself while routing, so the signal is the end time it
+    // records, not this call's return value: each end is handled once.
+    this.am.expirePin?.(now);
+    const ended = this.am.lastPinEndedAt;
+    if (!ended || ended === this._seenPinEnd) return;
+    this._seenPinEnd = ended;
+    this._pinEndedFor = ended;
+    const gone = this.config.routing || {};
+    if (gone.mode === 'preferred' || gone.pinExpiresAt != null) {
+      this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
+      delete this.config.routing.pinExpiresAt;
+      Promise.resolve(this.saveConfig(this.config)).catch(e => this._addLog(`Could not save: ${e.message}`));
+    }
+  }
+
+  _keyRoutingPanel(k) {
+    const st = this._panel || (this._panel = createPanelState());
+    const arrow = ['up', 'down', 'left', 'right'].includes(k);
+    // One write at a time: a key pressed while a save runs is refused, out loud, never queued.
+    if (st.saveBusy && k !== 'esc') { st.notice = 'A save is still running. Try again in a moment.'; return; }
+    if (st.view !== 'threshold' && st.view !== 'cap') st.notice = null;
+    const cells = this._panelCells();
+    switch (st.view) {
+      case 'main': return this._panelMain(k, st, cells, arrow);
+      case 'cell': {
+        const cur = cells?.[st.cell.from]?.[st.cell.to];
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(moveTable.CELL_VALUES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const value = moveTable.CELL_VALUES[st.pick];
+          const { from, to } = st.cell;
+          st.view = 'main';
+          if (value === cur) { st.notice = 'No change'; return; }
+          this._confirm(`Set ${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]} to ${CELL_LABEL[value]}?`,
+            value === 'never' ? 'A chat started on this provider will wait for it, even when another provider is idle.'
+              : value === 'when-out' ? 'A chat moves only when no account of its own provider can take it.'
+                : 'A chat may move on any turn when the order of choice prefers the other provider.',
+            () => this._saveCell(from, to, value), 'routingPanel');
+        }
+        return;
+      }
+      case 'preset': {
+        const modes = TUI.ROUTING_MODES;
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(modes.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const id = modes[st.pick].id;
+          st.view = 'main';
+          const apply = () => this._savePreset(id);
+          if (this.am.scheduler?.moveTable) this._confirm(`Replace your edited table with ${this._routingModeDef(id).label}?`, 'Your edited cells are removed. r restores the original settings instead.', apply, 'routingPanel');
+          else apply();
+        }
+        return;
+      }
+      case 'threshold': return this._panelThreshold(k, st);
+      case 'cap': return this._panelCap(k, st);
+      case 'pinAccount': {
+        const list = this._pinnable();
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(list.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter' && list[st.pick]) { st.pinAccount = list[st.pick].name; st.view = 'pinDuration'; st.pick = 0; }
+        return;
+      }
+      case 'pinDuration': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(PIN_DURATIONS.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const name = st.pinAccount; const id = PIN_DURATIONS[st.pick].id;
+          st.view = 'main';
+          this._savePin(name, id);
+        }
+        return;
+      }
+      case 'switches': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(SWITCHES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') { const sw = SWITCHES[st.pick]; this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
+        return;
+      }
+    }
+  }
+
+  _pinnable() { return this.am.accounts.filter(a => a.type !== 'provider' && a.enabled && !a.remote); }
+
+  _panelMain(k, st, cells, arrow) {
+    if (arrow) { st.cell = moveCursor(st.cell, k); return; }
+    const goCell = (from, to) => { st.cell = { from, to }; };
+    const family = st.peakFamily;
+    if (k === 'esc' || k === 'q') { this.mode = 'normal'; this._panel = null; }
+    else if (k === 'enter') {
+      const cur = cells?.[st.cell.from]?.[st.cell.to];
+      st.view = 'cell';
+      st.pick = Math.max(0, moveTable.CELL_VALUES.indexOf(cur));
+    }
+    else if (k === 'g') goCell('claude', 'zai');
+    else if (k === 'k') goCell('claude', 'kimi');
+    else if (k === 'o') goCell('codex', 'claude');
+    else if (k === 'm' || k === 'f' || k === 'M' || k === 'F') {
+      st.view = 'preset';
+      st.pick = Math.max(0, TUI.ROUTING_MODES.findIndex(m => m.id === (this.am.scheduler?.routingMode || 'sticky')));
+    }
+    else if (k === 'r') {
+      if (!this.am.scheduler?.moveTable) st.notice = 'Nothing edited: the table is the mode\'s own';
+      else this._confirm('Restore the original settings?', 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
+    }
+    else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
+    else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
+    else if (k === 's') { st.view = 'switches'; st.pick = 0; }
+    else if (k === 'p') {
+      if (!this._pinnable().length) st.notice = 'No enabled local Claude account to pin';
+      else { st.view = 'pinAccount'; st.pick = 0; }
+    }
+    else if (k === 'a') {
+      if (this.am.routingMode !== 'preferred') st.notice = 'No account is pinned';
+      else this._confirm('Unpin and use automatic routing?', 'New requests are spread across all healthy accounts again.', () => this._panelWrite(async () => { await this._setAutomaticRouting(); return true; }), 'routingPanel');
+    }
+    else if (k === '[' || k === ']') {
+      const i = PEAK_FAMILIES.indexOf(family);
+      st.peakFamily = PEAK_FAMILIES[(i + (k === ']' ? 1 : PEAK_FAMILIES.length - 1)) % PEAK_FAMILIES.length];
+    }
+    else if (k === 'd' || k === 'c') {
+      const cfg = this.am._peakSettingsFor?.(family);
+      if (!cfg) return;
+      if (k === 'd') this._saveLocalPeak(family, { peakDepreference: !cfg.depreference });
+      else {
+        const order = [1, 0.75, 0.5, 0.25, 0];
+        const idx = order.findIndex(v => Math.abs(v - cfg.cap) < 1e-9);
+        this._saveLocalPeak(family, { peakCap: order[(idx + 1) % order.length] });
+      }
+    }
+    else if (k === 'b' || k === 'B' || k === 'w' || k === 'W') {
+      // These two save through _saveSettings, which records the failure; an env-pinned
+      // wait changes nothing and only logs, which is not a failure.
+      this._panelWrite(async () => {
+        this._saveError = null;
+        if (k === 'b' || k === 'B') await this._cycleStickyBusyBudget(); else await this._toggleWeeklyAware();
+        if (this._saveError) { this._panel.notice = `Could not save: ${this._saveError}`; return null; }
+        return true;
+      });
+    }
+    else if (k === 'e' || k === 'E') this._panelWrite(async () => { await this._togglePerPerson(); return true; });
+  }
+
+  _panelThreshold(k, st) {
+    const targets = this._thresholdTargets();
+    if (!st.typing) {
+      if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+      else if (k === 'down') st.pick = Math.min(targets.length - 1, st.pick + 1);
+      else if (k === 'esc' || k === 'q') st.view = 'main';
+      else if (k === 'enter' && targets[st.pick]) { st.target = targets[st.pick]; st.typing = true; st.buf = ''; }
+      return;
+    }
+    if (k === 'esc') { st.typing = false; st.buf = ''; }
+    else if (k === 'bs') st.buf = st.buf.slice(0, -1);
+    else if (/^\d$/.test(k) && st.buf.length < 3) st.buf += k;
+    else if (k === 'enter') {
+      const t = st.target;
+      if (st.buf === '') {
+        if (t.isDefault) { st.notice = 'Type 1-100'; return; }
+        st.typing = false; this._saveAccountThreshold(t.account, null); return;
+      }
+      const pct = Number(st.buf);
+      if (!(pct >= 1 && pct <= 100)) { st.notice = 'Pause point must be 1-100%'; return; }
+      st.typing = false;
+      if (t.isDefault) this._saveDefaultThreshold(pct / 100); else this._saveAccountThreshold(t.account, pct / 100);
+    }
+  }
+
+  _panelCap(k, st) {
+    const list = this.am.accounts.filter(a => !a.remote);
+    if (!st.typing) {
+      if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+      else if (k === 'down') st.pick = Math.min(Math.max(0, list.length - 1), st.pick + 1);
+      else if (k === 'esc' || k === 'q') st.view = 'main';
+      else if (k === 'enter' && list[st.pick]) { st.target = list[st.pick]; st.typing = true; st.buf = ''; }
+      return;
+    }
+    if (k === 'esc') { st.typing = false; st.buf = ''; }
+    else if (k === 'bs') st.buf = st.buf.slice(0, -1);
+    else if (k.length === 1 && /[0-9fd]/i.test(k) && st.buf.length < 4) st.buf += k;
+    else if (k === 'enter') {
+      const idx = this.am.accounts.indexOf(st.target);
+      const raw = st.buf;
+      st.typing = false; st.view = 'main';
+      this._panelWrite(async () => { await this._doSetCap(idx, raw); return true; });
+    }
+  }
+
+  /** The screen's body as [essential lines, hint lines]. The renderer drops the hints
+   *  first when the terminal is short, so the controls stay on screen at 80x24. */
+  _renderPanelBody(W) {
+    const st = this._panel || (this._panel = createPanelState());
+    const out = [];
+    const hint = [];
+    const pin = this._panelPins();
+    if (this._pinEndedFor) out.push(` ${yellow('Pin ended')} ${dim('· routing is automatic again')}`);
+    if (pin) out.push(pinBanner(pin));
+    if (st.notice) out.push(` ${red(st.notice)}`);
+    const s = this.am.routingSettings?.();
+    const cells = this._panelCells();
+    const preset = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+    const saved = this.am.scheduler?.moveTable;
+    const started = saved?.from ? this._routingModeDef(saved.from).label : null;
+    out.push(` ${bold('Mode')}  ${cyan(modeWord(this.am.scheduler, preset, started))} ${sourceTag(s?.mode?.source)} ${dim('· m presets · r restore')}`);
+    const finish = () => {
+      const fit = (l) => truncLine(l, W);
+      return [out.map(fit), hint.map(fit)];
+    };
+    switch (st.view) {
+      case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
+      case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, Boolean(saved))); break;
+      case 'threshold': out.push(...thresholdLines(this._thresholdTargets(), st)); break;
+      case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st)); break;
+      case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick)); break;
+      case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
+      case 'switches': out.push(...switchesLines(Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])])), st.pick)); break;
+      default: {
+        out.push(...tableLines(cells, st.cell));
+        try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
+        hint.push(` ${dim('Never: waits for its own provider · When out: moves only when its own is out · Anytime: any turn')}`);
+        hint.push(` ${dim('Arrows move · Enter changes the cell · g k o jump to Claude → GLM, Claude → Kimi, ChatGPT → Claude · [ ] provider')}`);
+        const fam = this.am._peakSettingsFor?.(st.peakFamily);
+        out.push(...controlLines({
+          pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
+          weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin,
+          switches: Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])])),
+          peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
+        }));
+        for (const link of this.am.poolLinks || []) {
+          const r = readReportedSettings(link.status);
+          const label = r?.mode?.value === 'custom' ? 'custom table' : r?.mode ? this._routingModeDef(r.mode.value).label : null;
+          out.push(`   ${cyan('cloud')} ${clipText(cleanLabel(link.name), 20)}${dim(':')} ${label ?? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')}`);
+        }
+        const caps = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
+        if (caps.length) out.push(` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
+      }
+    }
+    return finish();
   }
 
   async _saveViewChoice(next) {
@@ -2524,7 +2933,8 @@ export class TUI {
     const out = [];
     const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
     const sticky = s.mode.value === 'sticky';
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
+    const savedTable = this.am.scheduler?.moveTable;
+    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
     if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
       out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
         + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
@@ -2580,7 +2990,7 @@ export class TUI {
     const sch = this.am.scheduler || {};
     const providers = Object.fromEntries(Object.entries(sch.providers || {})
       .map(([p, v]) => [p, [v?.claudeFallback, v?.sessionRouting]]));
-    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers]);
+    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers, sch.moveTable]);
     if (this._moveTableKey !== key) {
       this._moveTableKey = key;
       try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
@@ -3435,7 +3845,9 @@ export class TUI {
 
   async _setAutomaticRouting() {
     const previous = this.config.routing;
-    this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+    const routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+    delete routing.pinExpiresAt;
+    this.config.routing = routing;
     try {
       await this.saveConfig(this.config);
     } catch (error) {
@@ -3446,20 +3858,23 @@ export class TUI {
     this._addLog('Routing set to automatic load balancing');
   }
 
-  async _setPreferredRouting(name) {
+  /** `expiresAt` (epoch ms) is the pin's end; omitted, the pin has none (the old behaviour). */
+  async _setPreferredRouting(name, expiresAt = null) {
     const account = this.am.accounts.find(candidate => candidate.name === name);
     if (!account?.enabled || account.type === 'provider') {
       throw new Error(`Claude account "${name}" must be enabled before it can be preferred`);
     }
     const previous = this.config.routing;
-    this.config.routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
+    const routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
+    if (expiresAt != null) routing.pinExpiresAt = expiresAt; else delete routing.pinExpiresAt;
+    this.config.routing = routing;
     try {
       await this.saveConfig(this.config);
     } catch (error) {
       this.config.routing = previous;
       throw error;
     }
-    this.am.setRoutingMode('preferred', name);
+    this.am.setRoutingMode('preferred', name, expiresAt ?? undefined);
     this._addLog(`Routing now prefers "${name}" with automatic failover`);
   }
 
@@ -3678,7 +4093,9 @@ export class TUI {
     lines.push(' ' + dim('─'.repeat(W - 2)));
     // Usage by person (owner 2026-10-29: "the only thing missing is usage by person").
     // Local named callers + each linked team pool's callers, one compact line.
-    const people = this._peopleLine(W);
+    // Not on the routing screen: it needs its rows for the controls.
+    const panelOpen = this.mode === 'routingPanel' || (this.mode === 'confirm' && this.confirmReturnMode === 'routingPanel');
+    const people = panelOpen ? null : this._peopleLine(W);
     if (people) lines.push(people);
     // Restart/reload in progress: admission is paused while active requests drain, then
     // the process swaps. Without live feedback the screen looks FROZEN (identical
@@ -3736,6 +4153,9 @@ export class TUI {
       // the log line when the mode changes) — inlining it here pushed the provider-volume
       // and cross-provider fragments off the right edge at 120 columns.
       routing = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+      // A saved table is its own mode: name it, and the mode it started from.
+      const savedTable = this.am.scheduler?.moveTable;
+      if (savedTable) routing = `custom (started from ${this._routingModeDef(savedTable.from).label})`;
     }
     if (ppOff) routing += `  ·  ${yellow(ppOff)}`;
     // WHERE CLAUDE CODE ROUTES (owner 2026-11-01: "can the app show where the Claude
@@ -3781,12 +4201,16 @@ export class TUI {
       if (provReq > 0) xpText += `  ${dim('·')}  ${yellow(`providers: ${provReq} req/15m`)}`;
     }
     lines.push(this._routingLine(routing, xpText));
+    this._expirePinIfDue();
+    // The pin banner is on every screen; the routing screen draws its own, with its notice.
+    const bannerPin = !panelOpen && this._panelPins();
+    if (bannerPin) lines.push(truncLine(pinBanner(bannerPin), W));
     const efficiencyNow = Date.now();
-    const cacheLine = this._cacheLine(W, efficiencyNow);
+    const cacheLine = panelOpen ? null : this._cacheLine(W, efficiencyNow);
     if (cacheLine != null) lines.push(cacheLine);
-    const movesLine = this._movesLine(W, efficiencyNow);
+    const movesLine = panelOpen ? null : this._movesLine(W, efficiencyNow);
     if (movesLine != null) lines.push(movesLine);
-    const capacityLine = this._capacityLine(W, efficiencyNow);
+    const capacityLine = panelOpen ? null : this._capacityLine(W, efficiencyNow);
     if (capacityLine != null) lines.push(capacityLine);
     lines.push(...this._cloudLinkLines(W));
     const queuedCount = this.am.queueState?.waiting?.length || 0;
@@ -3818,6 +4242,23 @@ export class TUI {
       try {
         for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));
       } catch { /* display-only */ }
+    }
+
+    // ── Routing screen: dedicated and editable. No account list: the Accounts screen has it.
+    if (panelOpen) {
+      const confirming = this.mode === 'confirm';
+      // The controls are the point of this screen. The body comes as [essential lines,
+      // hint lines]: on a short terminal the hints are dropped first, from the bottom.
+      const room = Math.max(0, H - lines.length - (confirming ? 3 : 2));
+      const [essential, hints = []] = this._renderPanelBody(W);
+      lines.push(...essential.slice(0, room));
+      lines.push(...hints.slice(0, Math.max(0, room - essential.length)));
+      while (lines.length < H - (confirming ? 3 : 2)) lines.push('');
+      lines.push(' ' + dim('─'.repeat(W - 2)));
+      if (confirming) lines.push(` ${this.confirmDetail}`);
+      lines.push(this._renderFooter());
+      this._writeScreen(lines, W, H);
+      return;
     }
 
     // ── Capacity page — a DEDICATED screen, not a footer panel. It replaces the
@@ -5151,6 +5592,14 @@ export class TUI {
       }
       case 'addtype':
         return ` ${bold('1')}-${bold('5')} pick a type  ${bold('Esc')} Back`;
+      case 'routingPanel': {
+        const v = this._panel?.view || 'main';
+        const keys = v === 'main'
+          ? `${dim('↑↓←→')} cell  ${bold('Enter')} change  ${bold('m')} presets  ${bold('t')} pause  ${bold('u')} cap  ${bold('p')} pin  ${bold('r')} restore  `
+          : v === 'threshold' || v === 'cap' ? `${dim('↑↓')} choose  ${bold('Enter')} type  `
+            : `${dim('↑↓')} choose  ${bold('Enter')} next  `;
+        return ` ${keys}${bold('Esc')} ${v === 'main' ? 'Back' : 'Cancel'}`;
+      }
       case 'routing': {
         const mode = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky');
         const hasProviders = this.am.accounts.some(a => a.type === 'provider');

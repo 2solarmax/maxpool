@@ -29,6 +29,7 @@ import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.
 import { AccountManager, combineEfficiency, expectedCapacityProviders } from './account-manager.js';
 import { routingSettingsStatusLines } from './routing-settings.js';
 import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
+import { sessionThresholdOf } from './move-table.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { createProxyServer, REQUEST_IDLE_MAX_MS } from './server.js';
@@ -750,6 +751,7 @@ async function serverWorkerCommand() {
   accountManager.setRoutingMode(
     config.routing?.mode,
     config.routing?.preferredAccount,
+    config.routing?.pinExpiresAt,
   );
   // PER-PERSON SWITCH (owner 2026-12-10, SC 9): the switch as memory last took it from the
   // disk — at boot, at each disk sync, and when a TUI toggle's own save commits. It is what
@@ -3084,6 +3086,13 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       mgr.capRampStart = dRamp;
       console.log(`[Maxpool] Usage cap for "${mgr.name}" ${diskCap ? `set to ${Math.round(diskCap * 100)}% (${diskMode})` : 'removed'} from config`);
     }
+    // The account's own 5-hour pause point (design 2.1), applied live like the cap: without
+    // this a threshold set in the terminal would wait for a restart. Null = the pool's own.
+    const diskThreshold = sessionThresholdOf(diskAcct);
+    if ((mgr.sessionThreshold ?? null) !== (diskThreshold ?? null)) {
+      mgr.sessionThreshold = diskThreshold ?? null;
+      console.log(`[Maxpool] 5-hour pause point for "${mgr.name}" ${diskThreshold ? `set to ${Math.round(diskThreshold * 100)}%` : 'back to the pool default'} from config`);
+    }
     if (freshCred.accessToken) freshCred = oauthTokensForDiskSync(mgr, freshCred);
     if (!mgr.accountUuid && diskAcct.accountUuid && freshCred.accessToken === mgr.credential
       && freshCred.refreshToken === mgr.refreshToken) mgr.accountUuid = diskAcct.accountUuid;
@@ -3118,6 +3127,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
   const preferredApplied = accountManager.setRoutingMode(
     memConfig.routing.mode,
     memConfig.routing.preferredAccount,
+    memConfig.routing.pinExpiresAt,
   );
   if (memConfig.routing.mode === 'preferred' && !preferredApplied) {
     memConfig.routing = { ...memConfig.routing, mode: 'automatic', preferredAccount: null };

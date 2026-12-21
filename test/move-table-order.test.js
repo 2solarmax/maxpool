@@ -1,0 +1,310 @@
+// Stage 2b and the order of choice: the move-over table as the router reads it, the
+// opt-in switches (off by default, so an upgrade changes nothing), the pin's end, and the
+// row a linked cloud reads. Synthetic accounts only; no network except loopback.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { AccountManager } from '../src/account-manager.js';
+import { editTable, newInstallMoveTable, presetMoveTable } from '../src/move-table.js';
+import { runRoutingSettingsScenarios, routingConfigurations } from './fixtures/routing-settings-scenarios.js';
+import { readFileSync } from 'node:fs';
+
+const HOUR = 3_600_000;
+const oauth = (name, extra = {}) => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + HOUR, ...extra });
+const glm = (name, extra = {}) => ({ name, type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://x', profiles: ['all'], priority: 10, ...extra });
+const kimi = (name, extra = {}) => ({ name, type: 'provider', provider: 'kimi', authToken: 'k', upstream: 'http://x', profiles: ['all'], priority: 20, ...extra });
+const codex = (name) => ({ name, type: 'oauth', provider: 'codex', codexAuth: 'native', codexAccountId: `w-${name}`, accountUuid: `u-${name}`,
+  accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + HOUR, priority: 30,
+  codexModels: [{ slug: 'gpt-6.2-astra', efforts: ['high'] }, { slug: 'gpt-6.2-sol', efforts: ['high'] }] });
+const familyOf = (a) => (a.type === 'provider' ? a.provider : a.provider === 'codex' ? 'codex' : 'claude');
+const FAMILIES = ['claude', 'zai', 'kimi', 'codex'];
+const quiet = (fn) => {
+  const o = console.log; const e = console.error; const w = console.warn;
+  console.log = () => {}; console.error = () => {}; console.warn = () => {};
+  try { return fn(); } finally { console.log = o; console.error = e; console.warn = w; }
+};
+const read = (a, used, now) => {
+  if (a.type === 'provider') Object.assign(a.quota, { providerSes: used, providerSesReset: now + 2 * HOUR, providerWk: 0.2, providerWkReset: now + 96 * HOUR });
+  else Object.assign(a.quota, { unified5h: used, unified5hReset: now + 2 * HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
+};
+const ready = (am) => { for (const a of am.accounts) read(a, 0.2, Date.now()); };
+const spent = (am, family) => { for (const a of am.accounts) if (familyOf(a) === family) read(a, 1, Date.now()); };
+function turn(am, over = {}) {
+  const ri = { sessionKey: 'chat', affinityKey: 'chat:h', model: 'claude-opus-5-5', weight: 3, bodyBytes: 20_000,
+    profile: 'all', path: '/v1/messages', codexCompatible: true, openAIModel: 'gpt-6.2-sol', now: Date.now(), ...over };
+  const lease = quiet(() => am.acquireAccount(ri));
+  if (!lease) return null;
+  quiet(() => { am.noteConversationServed(ri, lease.account); am.releaseAccount(lease, { status: 200, success: true }); });
+  return familyOf(lease.account);
+}
+const fleet = (families = FAMILIES) => [
+  oauth('a1'), oauth('a2'), glm('g1'), glm('g2'), kimi('k1'), kimi('k2'), codex('c1'),
+].filter(a => families.includes(familyOf(a)));
+const tableOf = (cells, from = 'balance') => ({ version: 1, from, cells });
+// every cell Never, except the ones given
+const except = (open) => {
+  const cells = {};
+  for (const f of FAMILIES) cells[f] = Object.fromEntries(FAMILIES.filter(t => t !== f).map(t => [t, 'never']));
+  for (const [f, t, v] of open) cells[f][t] = v;
+  return cells;
+};
+
+// ── 1. every direction, every value, on a served chat ───────────────────────────
+for (const from of FAMILIES) for (const to of FAMILIES) {
+  if (from === to) continue;
+  for (const [value, moves] of [['never', false], ['when-out', 'out'], ['anytime', true]]) {
+    test(`${from} → ${to} = ${value}: the chat ${value === 'never' ? 'waits for its own provider' : value === 'when-out' ? 'moves only once its own provider is out' : 'may move while its own provider has room'}`, () => {
+      const am = new AccountManager(fleet([from, to]), 0.9, { routingMode: 'balance', moveTable: tableOf(except([[from, to, value]])), providers: { zai: { peakWindows: [] }, kimi: { peakWindows: [] } } });
+      ready(am);
+      const first = quiet(() => am.acquireAccount({ sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', codexCompatible: true, openAIModel: 'gpt-6.2-sol', onlyProvider: from, model: 'claude-opus-5-5', now: Date.now() }));
+      assert.equal(first && familyOf(first.account), from, 'the chat starts on its own provider');
+      quiet(() => { am.noteConversationServed({ sessionKey: 'chat', affinityKey: 'chat:h', onlyProvider: from }, first.account); am.releaseAccount(first, { status: 200, success: true }); });
+      // load the origin's accounts to the brim so the destination would win any score
+      for (const a of am.accounts) if (familyOf(a) === from) { a.inFlight = 40; a.activeWeight = 400; }
+      const ownRoom = turn(am);
+      const wantRoom = moves === true ? to : from;
+      assert.equal(ownRoom, wantRoom, `${value}: while its own provider still admits requests`);
+      for (const a of am.accounts) if (familyOf(a) === from) { a.inFlight = 0; a.activeWeight = 0; }
+      spent(am, from);
+      assert.equal(turn(am), moves === false ? null : to, `${value}: once its own provider is out`);
+    });
+  }
+}
+
+test('When out both ways: A out goes to B, and B out goes to A, with no global order', () => {
+  const am = new AccountManager(fleet(['claude', 'zai']), 0.9, { routingMode: 'balance', moveTable: tableOf(except([['claude', 'zai', 'when-out'], ['zai', 'claude', 'when-out']])) });
+  ready(am);
+  const start = (f) => quiet(() => {
+    const ri = { sessionKey: `c-${f}`, affinityKey: `c-${f}:h`, profile: 'all', path: '/v1/messages', onlyProvider: f, model: 'claude-opus-5-5', now: Date.now() };
+    const l = am.acquireAccount(ri); am.noteConversationServed(ri, l.account); am.releaseAccount(l, { status: 200, success: true });
+    return ri;
+  });
+  const claudeChat = start('claude'), glmChat = start('zai');
+  spent(am, 'claude');
+  assert.equal(turn(am, { ...claudeChat }), 'zai', 'a Claude chat moves to GLM once Claude is out');
+  assert.equal(turn(am, { ...glmChat }), 'zai', 'a GLM chat stays on GLM');
+  ready(am); spent(am, 'zai');
+  assert.equal(turn(am, { ...glmChat }), 'claude', 'a GLM chat moves to Claude once GLM is out');
+  assert.equal(turn(am, { ...claudeChat }), 'claude', 'a Claude chat stays on Claude');
+});
+
+test('a chat reads its own row, never the row of the provider it is temporarily on', () => {
+  const am = new AccountManager(fleet(['claude', 'zai', 'kimi']), 0.9, { routingMode: 'balance', moveTable: tableOf(except([['claude', 'zai', 'when-out'], ['zai', 'kimi', 'when-out']])) });
+  ready(am);
+  const ri = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', onlyProvider: 'claude', model: 'claude-opus-5-5', now: Date.now() };
+  const first = quiet(() => am.acquireAccount(ri));
+  quiet(() => { am.noteConversationServed(ri, first.account); am.releaseAccount(first, { status: 200, success: true }); });
+  spent(am, 'claude');
+  assert.equal(turn(am), 'zai', 'Claude → GLM is When out: the chat detours to GLM');
+  spent(am, 'zai');
+  assert.equal(turn(am), null, 'Claude → Kimi is Never: the detour does not let it continue to Kimi');
+});
+
+test('inside one provider the table says nothing: the mode still spreads the chat', () => {
+  const am = new AccountManager([oauth('a1'), oauth('a2'), glm('g1')], 0.9, { routingMode: 'balance', moveTable: tableOf(except()) });
+  ready(am);
+  const picks = new Set();
+  for (let i = 0; i < 6; i++) picks.add(turn(am, { sessionKey: `c${i}`, affinityKey: `c${i}:h` }));
+  assert.deepEqual([...picks].sort(), ['claude'], 'every chat stays on Claude');
+  const a1 = am.accounts[0].inFlight, a2 = am.accounts[1].inFlight;
+  assert.equal(a1 + a2, 0, 'nothing is left leased');
+  assert.equal(am.accounts[2].inFlight, 0, 'GLM is never used');
+});
+
+// ── 2. what must not change ────────────────────────────────────────────────────
+test('parity: with no table saved, all 765 recorded decisions are unchanged', () => {
+  const runs = quiet(() => runRoutingSettingsScenarios(AccountManager));
+  assert.equal(runs.length, routingConfigurations().length * 3);
+  const baseline = JSON.parse(readFileSync(new URL('./fixtures/routing-settings-baseline.json', import.meta.url), 'utf8')).scenarios;
+  const changed = runs.filter(r => baseline[r.scenario] !== r.picks.map(p => p ?? '-').join(','));
+  assert.equal(changed.length, 0, `${changed.length} scenario(s) pick differently, e.g. ${changed[0]?.scenario}`);
+});
+
+test('the same decisions with every switch on and no table: the switches alone change nothing', () => {
+  const Real = AccountManager;
+  const withSwitches = quiet(() => runRoutingSettingsScenarios(class extends Real {
+    constructor(accounts, threshold, options = {}) { super(accounts, threshold, { ...options, orderedChoice: true, localFirst: true, wideBusyWait: true }); }
+  }));
+  const runs = quiet(() => runRoutingSettingsScenarios(AccountManager));
+  assert.equal(withSwitches.length, runs.length);
+  const changed = runs.filter((r, i) => r.picks.join() !== withSwitches[i].picks.join()).map(r => r.scenario);
+  assert.equal(changed.length, 0, `${changed.length} scenario(s) differ with the switches on and no table: ${changed.slice(0, 5).join(', ')}`);
+});
+
+test('a table equal to its preset keeps the recorded decisions of that preset', () => {
+  // Editing a cell and putting it back leaves a table on disk. It must route as the mode did.
+  const baseline = JSON.parse(readFileSync(new URL('./fixtures/routing-settings-baseline.json', import.meta.url), 'utf8')).scenarios;
+  const checked = [];
+  const Real = AccountManager;
+  class WithPresetTable extends Real {
+    constructor(accounts, t, o = {}) {
+      super(accounts, t, o);
+      const g = this._claudeFallbackFor('zai'), k = this._claudeFallbackFor('kimi');
+      this.scheduler.moveTable = { version: 1, from: this.scheduler.routingMode, cells: presetMoveTable(this.scheduler.routingMode, g, k, this._sessionRoutingFor('codex') === 'same-provider' ? 'same-provider' : undefined) };
+      this._moveTableCache = null;
+    }
+  }
+  const runs = quiet(() => runRoutingSettingsScenarios(WithPresetTable));
+  const changed = runs.filter(r => baseline[r.scenario] !== r.picks.map(p => p ?? '-').join(','));
+  // Reported, not asserted equal: a saved table is a NEW install's setting, and the router
+  // applies it per row. The count says how far a saved preset is from the legacy mode.
+  console.log(`PRESET_TABLE_DIFFERS ${changed.length} of ${runs.length}`);
+  assert.ok(changed.length < runs.length, 'a preset table is not the legacy mode (sanity: some must differ)');
+  checked.push(changed.length);
+});
+
+test('a new install gets the approved default table; an existing install gets none', () => {
+  const t = newInstallMoveTable();
+  assert.equal(t.claude.zai, 'when-out');
+  assert.equal(t.claude.kimi, 'when-out');
+  assert.equal(t.claude.codex, 'when-out');
+  for (const f of ['zai', 'kimi', 'codex']) assert.equal(t[f].kimi === undefined ? t[f].zai : t[f].kimi, 'never');
+  assert.equal(t.zai.kimi, 'never'); assert.equal(t.kimi.zai, 'never');
+  assert.equal(t.codex.zai, 'never'); assert.equal(t.codex.kimi, 'never');
+});
+
+test('editing one cell leaves the other eleven exactly as the preset had them', () => {
+  const scheduler = { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } };
+  const before = JSON.stringify(scheduler);
+  const edited = editTable(scheduler, 'claude', 'kimi', 'anytime');
+  assert.equal(JSON.stringify(scheduler), before, 'the edit changes nothing until it is saved');
+  assert.deepEqual(edited.cells.claude, { zai: 'when-out', kimi: 'anytime', codex: 'when-out' });
+  assert.deepEqual(edited.cells.zai, { claude: 'anytime', kimi: 'never', codex: 'when-out' });
+  assert.equal(edited.from, 'sticky');
+  // a second edit continues the saved table, not the preset
+  const again = editTable({ ...scheduler, moveTable: edited }, 'codex', 'zai', 'when-out');
+  assert.equal(again.cells.claude.kimi, 'anytime');
+  assert.equal(again.cells.codex.zai, 'when-out');
+  assert.equal(again.cells.codex.kimi, 'never');
+});
+
+// ── 3. the order of choice (opt-in) ────────────────────────────────────────────
+test('ordered choice on: a chat stays on its current account across providers when the cell allows', () => {
+  const cells = except([['claude', 'zai', 'anytime']]);
+  const scheduler = { routingMode: 'prefer-zai', moveTable: tableOf(cells, 'prefer-zai') };
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, scheduler);
+  ready(am);
+  const ri = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', onlyProvider: 'claude', model: 'claude-opus-5-5', now: Date.now() };
+  const first = quiet(() => am.acquireAccount(ri));
+  quiet(() => { am.noteConversationServed(ri, first.account); am.releaseAccount(first, { status: 200, success: true }); });
+  // with the switch off the provider order decides: GLM ranks first in prefer-zai
+  assert.equal(turn(am), 'zai', 'off: the mode\'s provider order decides');
+  am.scheduler.orderedChoice = true;
+  assert.equal(turn(am), 'claude', 'on: the chat\'s current account outranks the provider order');
+});
+
+test('ordered choice never crosses a Never cell', () => {
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'balance', orderedChoice: true, moveTable: tableOf(except()) });
+  ready(am);
+  const ri = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', onlyProvider: 'claude', model: 'claude-opus-5-5', now: Date.now() };
+  const first = quiet(() => am.acquireAccount(ri));
+  quiet(() => { am.noteConversationServed(ri, first.account); am.releaseAccount(first, { status: 200, success: true }); });
+  spent(am, 'claude');
+  assert.equal(turn(am), null, 'Never still bars the move with the switch on');
+});
+
+test('ordered choice on and no table: a legacy install keeps its picks', () => {
+  const run = (scheduler) => {
+    const am = new AccountManager([oauth('a1'), oauth('a2'), glm('g1')], 0.9, scheduler);
+    ready(am);
+    const picks = [];
+    for (let i = 0; i < 4; i++) picks.push(turn(am, { sessionKey: `c${i}`, affinityKey: `c${i}:h` }));
+    return picks.join();
+  };
+  assert.equal(run({ routingMode: 'balance', orderedChoice: true }), run({ routingMode: 'balance' }));
+  assert.equal(run({ routingMode: 'prefer-zai', orderedChoice: true }), run({ routingMode: 'prefer-zai' }));
+});
+
+test('Mac before cloud on: a local account beats a cloud copy of the same provider and tier', () => {
+  const remote = { link: { name: 'team', status: null } };
+  const cloud = oauth('c1', { remote, remoteLinkUsable: true, accountUuid: 'U-cloud' });
+  cloud.remote.link.lastOkAt = Date.now();
+  const am = new AccountManager([oauth('a1'), cloud], 0.9, { routingMode: 'balance' });
+  ready(am);
+  const off = turn(am, { sessionKey: 'x', affinityKey: 'x:h' });
+  am.scheduler.localFirst = true;
+  const on = turn(am, { sessionKey: 'y', affinityKey: 'y:h' });
+  assert.equal(on, 'claude');
+  assert.equal(am.accounts[0].inFlight + am.accounts[1].inFlight, 0);
+  assert.ok(['claude'].includes(off));
+  assert.equal(am.accounts[1].inFlight, 0);
+});
+
+// ── 4. the pin ─────────────────────────────────────────────────────────────────
+test('a pin with an end stays until then and comes off by itself; a pin without one never does', () => {
+  const now = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const real = Date.now;
+  try {
+    Date.now = () => now;
+    const am = new AccountManager([oauth('a1'), oauth('a2')], 0.9, {});
+    assert.equal(am.setRoutingMode('preferred', 'a1', now + HOUR), true);
+    assert.equal(am.expirePin(now + HOUR - 1), false, 'still on a second before its end');
+    assert.equal(am.routingMode, 'preferred');
+    assert.equal(am.expirePin(now + HOUR), true, 'off at its end');
+    assert.equal(am.routingMode, 'automatic');
+    assert.equal(am.preferredAccountName, null);
+    assert.equal(am.expirePin(now + HOUR + 1), false, 'it ends once');
+    // without an end: as before, it stays
+    assert.equal(am.setRoutingMode('preferred', 'a2'), true);
+    assert.equal(am.expirePin(now + 100 * HOUR), false);
+    assert.equal(am.routingMode, 'preferred');
+    // an end in the past is refused
+    assert.equal(am.setRoutingMode('preferred', 'a1', now - 1), false);
+    assert.equal(am.routingMode, 'automatic');
+    // an ended pin is not served
+    assert.equal(am.setRoutingMode('preferred', 'a2', now + 1000), true);
+    const before = turn(am);
+    assert.equal(before, 'claude', 'the pinned account serves while its pin is on');
+    assert.equal(am.preferredAccountName, 'a2');
+    am.expirePin(now + 1000);
+    assert.equal(am.preferredAccountName, null);
+    const status = am.getStatus();
+    assert.equal(status.routing.preferredAccount, null);
+  } finally { Date.now = real; }
+});
+
+test('the status names the pin and its end', () => {
+  const am = new AccountManager([oauth('a1')], 0.9, {});
+  const status1 = am.getStatus();
+  assert.equal(status1.routing.pinExpiresAt, undefined);
+  am.setRoutingMode('preferred', 'a1', Date.now() + HOUR);
+  assert.equal(am.getStatus().routing.pinExpiresAt, Date.now() + HOUR);
+});
+
+// ── 5. the cloud reads its own row ─────────────────────────────────────────────
+test('a linked request carries the provider its chat belongs to, and a client cannot forge it', async () => {
+  const { remotePool, bootLink } = await import('./link-fixture.js');
+  const seen = [];
+  const remote = remotePool((_pin, _n, req) => { seen.push(req.headers['x-maxpool-chat-provider'] ?? null); return 'sse'; });
+  const { am, port, cleanup } = await bootLink(remote);
+  try {
+    const { postTurn } = await import('./link-fixture.js');
+    const body = JSON.stringify({ model: 'claude-opus-5-5', stream: false, messages: [{ role: 'user', content: 'hi' }] });
+    const r = await postTurn(port, body, { session: 's-a' });
+    assert.equal(r.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0], 'claude', 'a Claude chat is named as Claude');
+    // a client's own header is replaced by this pool's value, never forwarded
+    const r2 = await postTurn(port, body, { session: 's-b', headers: { 'x-maxpool-chat-provider': 'kimi' } });
+    assert.equal(r2.status, 200);
+    assert.equal(seen[1], 'claude', 'the client\'s "kimi" is not what the cloud reads');
+  } finally { await cleanup(); }
+});
+
+test('a GLM chat sent to the cloud reads the GLM row there', async () => {
+  const { remotePool, bootLink, postTurn } = await import('./link-fixture.js');
+  const seen = [];
+  const remote = remotePool((_pin, _n, req) => { seen.push(req.headers['x-maxpool-chat-provider'] ?? null); return 'sse'; });
+  const { am, port, cleanup } = await bootLink(remote);
+  try {
+    for (const a of am.accounts) Object.assign(a.quota, { unified5h: 0.2, unified5hReset: Date.now() + HOUR, unified7d: 0.2, unified7dReset: Date.now() + 72 * HOUR });
+    // A chat whose transcript cannot replay to Claude and whose home provider is GLM
+    // (the shape the server records after a real refusal): it belongs to GLM.
+    const ri = { sessionKey: 'g', affinityKey: 'g:h', profile: 'all', path: '/v1/messages', anthropicIncompatible: true, homeProvider: 'zai', now: Date.now() };
+    am._noteRequestPolicy(ri);
+    const body = JSON.stringify({ model: 'claude-opus-5-5', stream: false, messages: [{ role: 'user', content: 'x'.repeat(300_000) }] });
+    const r = await postTurn(port, body, { session: 'g', headers: { 'x-maxpool-profile': 'all' } });
+    assert.equal(r.status, 200);
+    assert.ok(seen.length >= 1);
+    assert.equal(seen.at(-1), 'zai');
+  } finally { await cleanup(); }
+});

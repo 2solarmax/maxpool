@@ -12,6 +12,7 @@
 
 import { resolveStickyBusyBudget } from './account-manager.js';
 import { DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
+import { MOVE_MODES, MOVE_ROWS, cellsFor, readMoveTable, validCells } from './move-table.js';
 
 export const ROUTING_SETTINGS_VERSION = 1;
 export const PROVIDERS = ['claude', 'zai', 'kimi', 'codex'];
@@ -62,9 +63,19 @@ export function describeRoutingSettings(am, bands = {}, env = process.env) {
       depreference: { value: cfg.depreference !== false, source: sourceOf(cfg.depreference !== false, seed.peakDepreference !== false) },
     };
   }
+  // A saved move-over table is the install's own setting: the mode then reads `custom` and the
+  // table says which mode it started from. With none, the cells are what the mode and the
+  // keys g, k, o produce today (a projection), and no raw snapshot is ever sent.
+  const saved = readMoveTable(s);
+  const cells = cellsFor(s);
+  const flag = (key) => ({ value: s[key] === true, source: s[key] === true ? 'local' : 'default' });
   return {
     version: ROUTING_SETTINGS_VERSION,
-    mode: { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
+    mode: saved ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
+    moveTable: cells ? { value: { version: 1, from: saved?.from ?? mode, cells }, source: saved ? 'local' : 'default' } : null,
+    orderedChoice: flag('orderedChoice'),
+    localFirst: flag('localFirst'),
+    wideBusyWait: flag('wideBusyWait'),
     claudeToGlm: fallback('zai'),
     claudeToKimi: fallback('kimi'),
     chatgptSessions: { value: codex, source: sourceOf(codex, SHIPPED.sessionRouting) },
@@ -91,11 +102,21 @@ export function readReportedSettings(status) {
   if (!r || typeof r !== 'object' || r.version !== ROUTING_SETTINGS_VERSION) return null;
   // Only known values: a newer pool's unknown mode must read as not reported, never be shown
   // as some other mode, and nothing from the link is ever printed as raw text.
-  const MODES = new Set(['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky']);
+  const MODES = new Set([...MOVE_MODES, 'custom']);
   const mode = (v) => MODES.has(v);
   const codex = (v) => v === 'same-provider' || v === 'cross-provider';
   const num = (v) => typeof v === 'number' && Number.isFinite(v);
+  // A table is shown only when every cell is a known value; `from` is shown only as a known mode.
+  const t = r.moveTable?.value;
+  const table = r.moveTable && SOURCES.has(r.moveTable.source) && t && typeof t === 'object' && t.version === 1 && validCells(t.cells)
+    ? { source: r.moveTable.source, from: MODES.has(t.from) ? t.from : null,
+        cells: Object.fromEntries(MOVE_ROWS.map(a => [a, { ...t.cells[a] }])) }
+    : null;
   return {
+    moveTable: table,
+    orderedChoice: setting(r.orderedChoice, (v) => typeof v === 'boolean'),
+    localFirst: setting(r.localFirst, (v) => typeof v === 'boolean'),
+    wideBusyWait: setting(r.wideBusyWait, (v) => typeof v === 'boolean'),
     mode: setting(r.mode, mode),
     claudeToGlm: setting(r.claudeToGlm, isFallback),
     claudeToKimi: setting(r.claudeToKimi, isFallback),
@@ -175,8 +196,15 @@ export function routingSettingsStatusLines(data) {
   const FB = { never: 'never', 'when-exhausted': 'when out', always: 'anytime' };
   const MODE = { balance: 'Balance all', 'prefer-claude': 'Prefer Claude', 'prefer-zai': 'Prefer GLM', 'prefer-kimi': 'Prefer Kimi', sticky: 'One account per session' };
   const v = (x, text) => (x ? `${text} (${x.source})` : 'not reported');
-  const lines = [`Routing mode:   ${v(s.mode, MODE[s.mode?.value])}`];
-  if (s.mode?.value === 'sticky') {
+  const custom = s.mode?.value === 'custom';
+  const lines = [`Routing mode:   ${v(s.mode, custom ? `Custom${s.moveTable?.from ? ` (started from ${MODE[s.moveTable.from]})` : ''}` : MODE[s.mode?.value])}`];
+  if (custom && s.moveTable) {
+    const label = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
+    lines.push(`Move-over table (${s.moveTable.source}), row = where a chat started:`);
+    for (const from of MOVE_ROWS) {
+      lines.push(`  ${PROVIDER_LABEL[from].padEnd(8)}${MOVE_ROWS.filter(to => to !== from).map(to => `→ ${PROVIDER_LABEL[to]} ${label[s.moveTable.cells[from][to]]}`).join(' · ')}`);
+    }
+  } else if (s.mode?.value === 'sticky') {
     lines.push(`Claude → GLM:   ${v(s.claudeToGlm, FB[s.claudeToGlm?.value])}`);
     lines.push(`Claude → Kimi:  ${v(s.claudeToKimi, FB[s.claudeToKimi?.value])}`);
   }

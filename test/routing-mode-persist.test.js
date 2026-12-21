@@ -125,7 +125,7 @@ async function checkTerminal(configPath, label, action) {
     term.cmd('read');
     await until(async () => (await term.screen()).includes('m Routing'), 10_000, 'the main screen');
     term.key('m');
-    await until(async () => (await term.screen()).includes(`f Routing: ${label}`), 10_000, `routing mode ${label}`);
+    await until(async () => (await term.screen()).includes(`Mode  ${label}`), 10_000, `routing mode ${label}`);
     if (action) await action(term);
   } finally {
     assert.equal((await term.quit()).trim(), 'EXIT 0');

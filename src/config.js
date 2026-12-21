@@ -9,6 +9,7 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { InvalidCapacityDrain, parseCapacityDrain } from './capacity-drain.js';
 import { SCHEMA_VERSION as CAPACITY_SCHEMA_VERSION } from './capacity-ledger.js';
+import { MOVE_TABLE_VERSION, newInstallMoveTable, readMoveTable } from './move-table.js';
 
 export function getConfigPath() {
   if (process.env.MAXPOOL_CONFIG) return process.env.MAXPOOL_CONFIG;
@@ -237,7 +238,14 @@ export async function loadConfig(path = getConfigPath()) {
 export async function loadOrCreateConfig() {
   let config = await loadConfig();
   if (!config) {
+    // NEW INSTALLS ONLY (design 10.1): the config file did not exist, so this is the one
+    // place the approved default table is written. An install that existed before this
+    // release has no file change here and never gets the table backfilled: its unset g and
+    // k keep inheriting Never. createDefaultConfig() alone is NOT the new-install signal —
+    // it also backs atomicConfigUpdate's missing-file fallback and loadConfig's backfill.
     config = createDefaultConfig();
+    config.scheduler.moveTable = newInstallMoveTable();
+    config.scheduler.moveTableDefaults = MOVE_TABLE_VERSION;
     await saveConfig(config);
     console.log(`Created config at ${getConfigPath()}`);
   }
@@ -351,17 +359,25 @@ export async function acknowledgeCapacityDrains(ledger, ids, statePath = getStat
  * Every other value stays as the disk has it, so a save never undoes a change made
  * elsewhere (a hand edit, another terminal) to a setting this action did not touch.
  */
-export function applySettingsChange(diskConfig, { scheduler, providers, top, ui } = {}) {
+export function applySettingsChange(diskConfig, { scheduler, providers, top, ui, clearMoveTable } = {}) {
   // Every current terminal field is a scalar. An undefined value would silently
   // remove the saved key when serialized, so reject it before mutating anything.
   for (const fields of [scheduler, top, ui, ...Object.values(providers || {})]) {
     if (fields && Object.values(fields).includes(undefined)) throw new TypeError('Missing setting value');
   }
-  if (scheduler || providers) {
+  // The move-over table (design 3.4, 8.2). `clearMoveTable: true` is the undo: it removes
+  // the saved table and nothing else, so the mode and the keys g, k, o the first edit left
+  // untouched are the router's again. A saved table must be one the router will accept:
+  // an unreadable table would be ignored on load and the edit silently lost.
+  if (clearMoveTable !== undefined && clearMoveTable !== true) throw new TypeError('clearMoveTable must be true');
+  if (clearMoveTable && scheduler && Object.hasOwn(scheduler, 'moveTable')) throw new TypeError('A save cannot both set and clear the move-over table');
+  if (scheduler && Object.hasOwn(scheduler, 'moveTable') && !readMoveTable(scheduler)) throw new TypeError('Not a complete move-over table');
+  if (scheduler || providers || clearMoveTable) {
     const next = { ...diskConfig.scheduler, ...scheduler };
     for (const [key, fields] of Object.entries(providers || {})) {
       next.providers = { ...next.providers, [key]: { ...next.providers?.[key], ...fields } };
     }
+    if (clearMoveTable) delete next.moveTable;
     diskConfig.scheduler = next;
   }
   for (const [key, value] of Object.entries(top || {})) diskConfig[key] = value;
