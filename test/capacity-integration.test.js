@@ -17,7 +17,7 @@ import { TUI } from '../src/tui.js';
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = s => new Promise(r => s.close(r));
 
-const oauth = (name = 'a1') => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
+const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `uuid-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 
 // Most fixtures here close cycles at synthetic sub-second spans to test CLOSE LOGIC,
 // not span validity — the production read floor would reject them as junk. Zero it in
@@ -271,7 +271,7 @@ test('G1: the page shows a per-account row with the capacity columns once cycles
   // columns honestly read "--" (a delivered number would mix units with the tank
   // columns — the 2026-10-13 fix). windowStats still records the delivery:
   assert.equal(am.capacity.windowStats('claude1', 'ses').prev, 2000);
-  assert.match(page, /--\s+--\s+--\s+--/, 'reading-less cycles render dashes, not fake tanks');
+  assert.match(page, /claude1.*--\s+no sample\s+--\s+--\s+--/, 'cycles without readings explain the missing estimates');
 });
 
 test('G2: a fresh install says WHY the page is empty instead of showing zeros', () => {
@@ -280,17 +280,15 @@ test('G2: a fresh install says WHY the page is empty instead of showing zeros', 
   assert.match(page, /Capacity = tokens a FULL window holds/, 'the formula footer explains the table');
   assert.doesNotMatch(page, /no completed cycle yet/,
     'never the old jargon — it was true and told the reader nothing (2026-08-25)');
-  assert.match(page,/--\s+--\s+--\s+--/, 'a fresh install shows dashes, never zeros');
+  assert.match(page, /claude1.*--\s+first 5h\s+--\s+--\s+--/, 'a fresh install explains the wait, never zeros');
 });
 
-test('G3: the no-weekly account shows a 7d VOLUME, never an invented weekly capacity', () => {
-  // The legacy z.ai plan has no weekly tank. A "weekly capacity" number for it would
-  // be a fiction; what it actually moved in 7 days is the honest, useful figure.
+test('G3: the no-weekly account distinguishes estimates from provider limits', () => {
   const am = new AM([{ name: 'glm-legacy', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'] }], 0.90);
   am.accounts[0].quota.weeklyAbsent = true;
   am.accrueCapacity(0, { input: 900_000, output: 100_000 });
   const page = renderCapacity(am, { window: 'wk' });
-  assert.match(page, /no weekly limit · avg 5h × 33\.6/, 'the derivation is named');
+  assert.match(page, /5h only: weekly = 5h × 33\.6/, 'the derivation is named');
   assert.doesNotMatch(page, /7d volume/, 'no longer a volume-only row (2026-08-26 owner spec)');
 });
 
@@ -521,8 +519,7 @@ test('J4: every row starts its columns at the SAME position, whatever the name l
   // each row's numbers landed in a different place. Unreadable, and invisible to any
   // test that used a single account name.
   const am = new AM([
-    { name: 'ab', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 },
-    { name: 'a-very-long-account-name', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 },
+    oauth('ab'), oauth('a-very-long-account-name'),
   ], 0.90);
   const bj = Date.now() - 5 * 3600_000;
   for (const a of am.accounts) {
@@ -783,7 +780,9 @@ test('M2: the page shows the LIVE ESTIMATE where no cycle has completed (real TU
   const am = amWithOauth();
   am.accrueCapacity(0, { input: 576_708, output: 0 });
   am.accounts[0].quota.unified5h = 0.95;               // the probe path sets this
-  am.capacity.noteUtilizationObserved();               // reading arrived after the cycle began
+  const open = am.capacity.openCycle('claude1', 'ses');
+  open.windowStartedAt = open.startedAt;
+  am.capacity.noteUtilizationObserved(open.startedAt, [{ name: 'claude1', window: 'ses', utilization: 0.95 }]);
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(140).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
@@ -830,7 +829,7 @@ function amWithLegacyGlm() {
   return am;
 }
 
-test('M6: join-independence holds — delta and late-join both render the same number', () => {
+test('M6: a late join waits for a delta, then reports the window', () => {
   // The ≥/~ uncertainty markers were removed at owner direction (2026-08-26): every
   // cell is just the number. What still matters: a mid-window join and a delta
   // refinement both land on the same tank (1.0M), i.e. the math, not the marker.
@@ -843,7 +842,7 @@ test('M6: join-independence holds — delta and late-join both render the same n
   tui.capacityWindow = 'ses';
   let page = tui._renderCapacityPage(150).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row1 = page.split('\n').find(l => l.includes('claude1'));
-  assert.match(row1, /1\.0M/, 'absolute-on-late-join: 400k ÷ 0.4');
+  assert.match(row1, /--\s+@40%/, 'a late join cannot divide tokens it did not see');
 
   am.accrueCapacity(0, { input: 200_000, output: 0 });
   am.accounts[0].quota.unified5h = 0.6;
@@ -891,7 +890,7 @@ test('W3: the weekly row approximates from avg session capacity × 33.6 (owner s
   tui.capacityWindow = 'wk';
   const page = tui._renderCapacityPage(170).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
   const row = page.split('\n').find(l => l.includes('glm-legacy'));
-  assert.match(row, /no weekly limit · avg 5h × 33\.6/, 'the derivation is stated');
+  assert.match(row, /5h only · no weekly limit/, 'the projection is distinguished from a weekly quota');
   // Without utilization readings there is no measured session tank, so the value is '--'
   // until a session closes WITH a reading — never a fabricated number.
   assert.match(row, /--/, 'no measured tank yet → dash, never a fabricated weekly capacity');
@@ -930,15 +929,11 @@ test('V1: every row with an open window shows the LIVE now-tag that tracks accru
   am.accounts[0].quota.unified5hReset = Date.now() - 5 * 3600_000;
   am.accounts[0].quota.unified5h = 0.9;
   am.refreshExpiredQuotas();
-  // refreshExpiredQuotas nulls the reading at rollover; the next real response header
-  // re-supplies it — mirror that before the accrual.
-  am.accounts[0].quota.unified5h = 0.9;
-  // One timestamp for both: the reading counts as fresh only if it arrived no earlier
-  // than the window it describes opened, and two separate clock reads straddled a
-  // millisecond often enough to fail CI (2026-12-07, run 47823572973).
-  const at = Date.now();
-  am.capacity.noteUtilizationObserved(at);
-  am.accrueCapacity(0, { input: 15_000, output: 0 }, at);  // open window ticking
+  // A probe after accrual pairs the current quota with this window's tokens.
+  const at = Date.now() - 1000;
+  am.accrueCapacity(0, { input: 15_000, output: 0 }, at);
+  am.applyUsageData(0, { fiveHour: { utilization: 0.9, resetAt: at - 1000 + 5 * 3600_000 } });
+  am.closeExpiredCapacityCycles();
   const tui = new TUI({ accountManager: am, config: {} });
   tui.capacityWindow = 'ses';
   const page = tui._renderCapacityPage(160).join('\n').replace(/\x1b\[[0-9;]*m/g, '');

@@ -16,6 +16,92 @@
 
 ---
 
+## 2026-12-20 — capacity history labels, boot order and narrow terminals
+
+Stamp usage with the login's own identity, not the workspace inferred for
+cache placement. Usage saved before a workspace is known is never credited to
+one learned later: a display name can pass between logins, and one binding
+per name cannot tell them apart. Such usage counts only while no workspace is
+known for that user anywhere here (2026-12-20; supersedes the same-login
+qualification tried earlier that day). The cost is fewer kept weeks for an
+account whose workspace was learned after its first use. Keep unqualified usage
+and prices out of a known workspace's report, whether the source is local or
+linked. A moved ledger retains its name binding.
+
+A link row that names no workspace proves ownership only where this pool knows
+no workspace for that user; otherwise its windows are withheld and its plan
+entry does not price the row. A sender never exports a claim that depends on a
+workspace missing from the link row. Reconcile proven link-scoped plan entries
+before local ones; an incomplete link entry falls back to a compatible local
+term. Compare only populated billing fields, and price only from one complete
+term. The primary mirror is not a billing preference. Reading capacity or
+exporting ownership writes nothing.
+
+An upstream login that learns its workspace between polls is still one account.
+The viewer still mirrors both snapshots (mirrors feed routing, which this leaves
+alone), but a report reads only the enabled copy and skips the disabled one it
+superseded, whose stale snapshot would otherwise outvote the verified copy until
+restart. Supersession needs the same login: a slot name reused for another login
+leaves the first account's mirror its own last snapshot, which still counts. A
+link that is down disables every mirror at once, so none counts as superseded.
+The row's live reading comes from whichever member can prove its window, not
+the one the display order put first; a member with unproven use of the same
+window still withholds the estimate. One member's plan is read from every
+source: a registry row that carries only the billing period does not hide a
+complete plan entered for the account, and a differing fact stays a conflict.
+Two incomplete sources that agree are one plan shown with a question mark, not a
+conflict. The amounts decide everywhere, on one account and across a laptop
+account and its mirror: equal amounts are one plan (labelled renews when a
+complete renewal quote supplies the price), different amounts are Multiple
+plans. Accounts of one row are compared on every current row each states,
+under the same rule as the rows of one account, so an amount recorded only in
+an incomplete row is not hidden by another account's plan. Whether an amount is the next renewal or the price paid describes that
+amount and is not a second plan by itself. A renewal quote with no currency is
+incomplete, so it falls back to the plan or linked term instead of conflicting
+with it (2026-12-21).
+
+Use the same account group for estimates and missing-history labels. A local
+namesake is not evidence that a linked account has unverified history.
+A worker restores its capacity ledger after every account source has loaded,
+so weeks saved before identity stamps stay with the provider that measured them.
+A name held by an account whose identity is not known yet, or by a configured
+provider that did not load, keeps its history waiting; it is bound when a holder
+of the same provider kind learns its identity. The kind expected for a name is
+saved with the ledger, so another kind of account under that name never takes it,
+before or after a restart. A replacement of the same kind cannot be told apart
+from a key rotation.
+One week used by several pools is one shared quota. The report reads every
+contributor: each local ledger name, each linked pool, and a ledger left under a
+mirror's pre-migration name. Each window there is this identity's (its owner stamp
+matches this row), another account's (a different user, or two known different
+organizations: it never shared this quota, so it counts for nothing), or of unknown
+owner. An owner that cannot be resolved, such as a login without an organization or
+an api-key account, is unknown, never another account's. When another
+contributor's part is not proven, is on the older token axis, is still an open window
+(bounded by its known window start), or a full source may have dropped older weeks, the
+report withholds those weeks across all sources. Counting part of
+the tokens would read a smaller tank and a higher cost per token. N carries † when
+history is withheld. A ledger window saved before refill stamps is marked from its
+own readings, so a merge never pairs two tanks. Routing still reads its own ledger.
+A plan recorded under any local alias of an identity prices the row, whatever the
+table order; a current term beats an ended one. Two aliases with different current
+terms read Multiple plans rather than a price chosen by order. A projected 5h-only
+figure carries no live percentage, and Med-3, the basis of the price, stays beside it
+on narrow screens.
+A linked window ends at its quota reset even when it started late. The first
+reading after a small refill is kept on the cycle, because sample thinning can
+drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud
+week that spans a refill on either side is marked as a refill when merged, so the
+router no longer divides summed tokens by a post-refill quota (it read 2.2× the
+tank); that merged week has no estimate in either view. A local refill week is still
+measured from its readings after the refill. A fall of two points is always read as a
+refill, because a stray late reading and a small refill look the same in tokens and
+quota. This can withhold a window or shorten the measured span, making rounding
+matter more in either direction. The frequency of late readings is unknown.
+At 80 columns the price column outlives the summary
+columns, every legend line fits, and the legend names each marker, the first-week
+date and the 5h projection in both views.
+
 ## 2026-12-18 — unreadable images in a replayed transcript
 
 A transcript scrubber can rewrite part of the BASE64 of a screenshot stored in a tool result, so the
@@ -32,6 +118,31 @@ session (its session header, else its affinity hash) is then latched in memory, 
 the first send; a restart costs one rejected send before it latches again. The attempt is released neutral only when
 a damaged image was found; otherwise the 400 surfaces unchanged with a log line. The z.ai wording is matched from one
 measured session; damaged `document` blocks are not covered.
+
+## 2026-12-17 — terminal capacity estimates and subscription periods
+
+Use the full observed token/quota change rather than the median of unequal steps.
+Keep the recent median for cost, show first-window pricing as live, and project
+5h-only plans at 168/5 in every weekly column. Use the operator's own terms in
+their currency. Never attach a namesake's history across identities. Reporting
+is separate from placement; no ledger migration or commercial data on the link.
+Only identity-matched local rows contribute history. A linked live window needs
+the exported disabled and refill flags; older pools show only their %. Weekly
+plans no longer price from 5h × 5.5. Provider amounts need currency and period.
+Local windows record each identity that adds tokens; a handoff or folded tail keeps
+the union, and an unknown contributor makes the window unproven. History from before
+stamps belongs to the account (not its key form) holding its name at the first boot
+after this change; names nobody holds then stay unattributed. A name reused before
+that boot cannot be detected. A window open at upgrade stays unproven.
+Linked windows carry an owned flag computed on their own pool, never owner keys;
+reports skip flagless history from older pools, and snapshots and quota readings
+past their reset.
+Exports add report-only refill fields; placement samples and flags are unchanged, with one exception: a
+laptop-and-cloud week that spans a refill is withheld from placement's median too, instead of dividing summed
+tokens by the post-refill quota. Live estimates use the tokens
+recorded with the latest reading. Current stays blank while another pool's window
+for that account is active. Default Claude prices are est; renewal amounts that differ
+from the paid amount are marked renews.
 
 ## 2026-12-17 — one move after a linked Codex 502
 

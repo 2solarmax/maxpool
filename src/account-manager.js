@@ -12,7 +12,7 @@ import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity
 import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
-import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
+import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, refillFields, tankStatsFromCycles } from './capacity-ledger.js';
 // A1: the ONE shared grant-scope answer (display, routing, claim and lift all read it).
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
@@ -27,6 +27,7 @@ import {
 // Review r2 A: consecutive request-scoped faults before they count against the account.
 const REQUEST_FAULT_ESCALATE = 3;
 
+const CAPACITY_EXPORT_LIMIT = { wk: 12, ses: 60 };
 // Nominal window length per kind — mirrors capacity-ledger's WINDOW_MS (kept here as a
 // local table so account-manager does not import a private constant).
 const WINDOW_MS_BY_KIND = { ses: 5 * 3600_000, wk: 7 * 86400_000 };
@@ -673,6 +674,19 @@ export function sanitizePlan(plan) {
 /** Default plan of every Anthropic (OAuth) account when none is configured (owner 2026-11-06). */
 export const DEFAULT_CLAUDE_PLAN = { tier: 'Claude Max', cadence: 'monthly', priceUsd: 200, billingMonths: 1 };
 
+/** Name → provider kind for configured or saved providers that may not have loaded
+ *  this boot. A malformed config value is ignored, as every other reader ignores it. */
+export function expectedCapacityProviders(...lists) {
+  const pending = new Map();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const p of list) {
+      if (p?.name && p.provider && !pending.has(p.name)) pending.set(p.name, cacheProvider(p));
+    }
+  }
+  return pending;
+}
+
 /** Monthly-normalized USD from a plan, or null when it cannot be derived. */
 export function planMonthlyUSD(plan) {
   const p = sanitizePlan(plan);
@@ -1019,6 +1033,7 @@ export class AccountManager {
     // CAPACITY LEDGER (2026-08-22): observed tokens per completed window cycle, so
     // "true capacity" is comparable across providers. Restored from state on boot.
     this.capacity = new CapacityLedger();
+    this._bindCapacityIdentity();
     this.routingService = new RoutingServiceAnalytics();
     this.placementCounts = { since: Date.now(), observed: 0, comparable: 0, disagreed: 0, successful: 0, failed: 0 };
     this.placementTanks = new WeakMap();
@@ -7418,12 +7433,13 @@ export class AccountManager {
    *  accrual is far behind now) means maxpool was down for part of that cycle, so the
    *  cycle is no longer a truthful capacity observation — flag it partial (B2/SC6).
    *  It still displays; it is excluded from averages. */
-  restoreCapacityState(payload, now = Date.now(), downtimeMs = null) {
+  restoreCapacityState(payload, now = Date.now(), downtimeMs = null, { pending = null } = {}) {
     // Preserve the test seam across the ledger swap (fromSerialized returns a fresh
     // instance; without this the zero-floor harness override dies on any restore).
     const floorOverride = this.capacity?._readFloorOverride ?? null;
     this.capacity = CapacityLedger.fromSerialized(payload);
     this.capacity._readFloorOverride = floorOverride;
+    this._bindCapacityIdentity({ pending });
     // Partial is keyed on MAXPOOL'S OWN downtime, NEVER on the account's last request:
     // an account parked >10min mid-cycle is normal fleet rotation, and keying on its
     // last request discarded valid observations on every reload (red-team F3). The
@@ -7547,6 +7563,218 @@ export class AccountManager {
     return mergeCycles(local, remote);
   }
 
+  /** A shared quota needs every contributor: each local ledger name (a row, an alias, or a
+   *  mirror's pre-migration name), each linked pool, and the windows still open in any of
+   *  them. Reports only; placement keeps capacityHistory as it was. */
+  capacityReportHistory(a, window) {
+    const group = this.capacityGroupOf(a);
+    const length = WINDOW_MS_BY_KIND[window];
+    const localNames = new Set(this.accounts.filter(x => !x.remote).map(x => x.name));
+    const sources = [], held = [], seen = new Set();
+    let cutoff = -Infinity;
+    // Each window is this identity's ('mine'), provably another account's ('foreign': left
+    // out, it never shared this quota), or of unknown owner ('unknown': it may have, so
+    // an overlapping window elsewhere is withheld).
+    const add = (member, cycles, limit, owner, open) => {
+      if (Array.isArray(cycles)) {
+        // Either the ledger or the link can omit older windows. Apply a full
+        // source's boundary to all contributors, not just the laptop.
+        if (cycles.length >= limit) {
+          const keys = cycles.map(cycleKey).filter(Number.isFinite);
+          if (keys.length) cutoff = Math.max(cutoff, Math.min(...keys) - MERGE_TOLERANCE_MS);
+        }
+        const owned = [];
+        for (const c of cycles) {
+          const who = owner(c);
+          if (who === 'foreign') continue;
+          // A ledger window saved before refill stamps still carries its readings: mark
+          // the refill on the report's copy, so a merge never pairs two tanks.
+          if (who === 'mine') owned.push(member.remote ? c : { ...c, ...refillFields(c) });
+          // A window on the older token axis is use of the same quota that cannot be paired.
+          if (who !== 'mine' || c.axis !== 'all') held.push({ member, cycle: c, unproven: who !== 'mine' && c.axis === 'all' });
+        }
+        sources.push({ member, owned });
+      }
+      // A window still open in this source over the same span is use of that quota the
+      // report cannot see yet.
+      // A late first request leaves startedAt after the window began: the vendor's
+      // window start, when known, bounds the span so it never reaches into the next one.
+      const from = Number.isFinite(open?.windowStartedAt) ? open.windowStartedAt : open?.startedAt;
+      if (open?.tokensSoFar > 0 && Number.isFinite(from) && owner(open) !== 'foreign') {
+        held.push({ member, cycle: { startedAt: from, endedAt: from + length }, unproven: false });
+      }
+    };
+    for (const x of group) {
+      if (this.supersededMirror(x)) continue;
+      if (!x.remote) {
+        if (seen.has(x.name)) continue;
+        seen.add(x.name);
+        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW,
+          this._reportOwner(x, x.name), this.capacity.openCycle(x.name, window));
+        continue;
+      }
+      const proven = this.reportIdentityKnown(x);
+      add(x, x.remoteCycles?.[window], Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]),
+        c => c.owned === true && proven ? 'mine' : 'unknown', x.remoteOpen?.[window]);
+      // Placement also reads this ledger under a mirror's pre-migration name, left by the
+      // laptop account that moved to the pool. A name held now by another local account is
+      // that account's ledger, not this one's. Otherwise a window is this identity's only
+      // when its owner stamp, or the identity its name was bound to, is this mirror's own.
+      const old = x.remote.remoteName;
+      if (!old || localNames.has(old) || seen.has(old)) continue;
+      seen.add(old);
+      add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW,
+        this._reportOwner(x, old), this.capacity.openCycle(old, window));
+    }
+    // The same window, or any span the two share beyond the merge tolerance.
+    const overlaps = (w, c) => Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS
+      || (w.startedAt < c.endedAt - MERGE_TOLERANCE_MS && c.startedAt < w.endedAt - MERGE_TOLERANCE_MS);
+    let local = [], remote = [], withheld = held.some(h => h.unproven);
+    for (const { member, owned } of sources) {
+      const usable = owned.filter(c => {
+        if (c.axis !== 'all') return true;
+        if (cycleKey(c) >= cutoff && !held.some(h => h.member !== member && overlaps(h.cycle, c))) return true;
+        withheld = true;
+        return false;
+      });
+      if (member.remote) remote = mergeCycles(remote, usable);
+      else local = mergeCycles(local, usable);
+    }
+    return { history: mergeCycles(local, remote), withheld, unproven: held.some(h => h.unproven) };
+  }
+
+  /** One read-only ownership rule for history, open windows and link exports.
+   *  A bare login can already belong to a workspace no longer in the account list. */
+  _reportOwner(x, name, { exporting = false } = {}) {
+    const provider = cacheProvider(x);
+    const id = this.capacityIdentity(x) || (!x.remote && x.type === 'apikey' && credentialFp(x.credential));
+    const uuid = x.remote ? x.remoteUuid : x.accountUuid;
+    const known = new Set();
+    let org;
+    if (x.type === 'oauth' && uuid) {
+      const orgs = this._capacityOrgs(provider, uuid, { report: true });
+      org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
+      const bare = `uuid:${uuid}`;
+      // The receiver sees only the row's explicit organization, not this pool's
+      // other aliases. Never certify a workspace using evidence absent on the wire.
+      if (exporting && !x.organizationUuid && (orgs.size || org)) return () => 'unknown';
+      // Usage saved without a workspace is never credited to one learned later: a name
+      // can pass between logins, and a single binding cannot tell them apart. It counts
+      // only while no workspace is known for this user anywhere here, and only under a
+      // name whose first holder was this workspace-less login.
+      if (!org && !orgs.size && this.capacity.identityOf(name) === JSON.stringify([provider, bare])) known.add(bare);
+      if (org) {
+        known.add(`${bare}:${org}`);
+        const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
+        if (native) known.add(native);
+      }
+    } else if (id) known.add(id);
+    const classify = stamp => {
+      if (!id || typeof stamp !== 'string') return 'unknown';
+      let pair;
+      try { pair = JSON.parse(stamp); } catch { return 'unknown'; }
+      if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => typeof v === 'string' && v)) return 'unknown';
+      const [family, key] = pair;
+      if (family !== provider) return 'foreign';
+      if (known.has(key)) return 'mine';
+      if (uuid && key.startsWith('unknown-organization:')) {
+        const user = key.slice('unknown-organization:'.length);
+        return user && user !== uuid ? 'foreign' : 'unknown';
+      }
+      if (uuid && key.startsWith('uuid:')) {
+        const parts = key.split(':');
+        if (parts.length > 3 || !parts[1]) return 'unknown';
+        if (parts[1] !== uuid || (org && parts[2] && parts[2] !== org)) return 'foreign';
+      }
+      return 'unknown';
+    };
+    return c => {
+      const primary = c.owner === undefined ? this.capacity.identityOf(name) : c.owner;
+      const owners = [primary, ...(c.otherOwners || [])].map(classify);
+      if (owners.every(who => who === 'foreign')) return 'foreign';
+      return owners.every(who => who === 'mine') ? 'mine' : 'unknown';
+    };
+  }
+
+  /** A mirror the link no longer reports because the same login's slot now arrives with a
+   *  workspace it lacked before (an upstream login that learned its workspace). That is one
+   *  account, so the earlier copy is superseded and a report reads only the enabled one; its
+   *  stale snapshot would otherwise outvote the verified copy until a restart. It requires
+   *  the same login: a slot name reused for ANOTHER login leaves the retired account's mirror
+   *  its own last snapshot, which still counts. A link that is down disables every mirror of
+   *  that link at once, so none counts as superseded then. */
+  supersededMirror(x) {
+    if (!x?.remote || x.enabled !== false || x.remoteOrganizationUuid) return false;
+    const id = this.capacityIdentity(x);
+    return Boolean(id) && this.accounts.some(y => y !== x && y.remote && y.enabled !== false
+      && y.remote.linkName === x.remote.linkName && y.remote.remoteName === x.remote.remoteName
+      && y.provider === x.provider && this.capacityGroupOf(y).includes(x) && this.capacityIdentity(y) !== id);
+  }
+
+  // Neither local nor linked metadata can identify a workspace by elimination.
+  reportIdentityKnown(x) {
+    if (x.type !== 'oauth') return true;
+    const user = x.remote ? x.remoteUuid : x.accountUuid;
+    const org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
+    return !user || !!org || this._capacityOrgs(cacheProvider(x), user, { report: true }).size === 0;
+  }
+
+  _capacityOrgs(provider, uuid, { report = false } = {}) {
+    return new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === uuid)
+      .map(a => a.remoteOrganizationUuid || a.organizationUuid || (report && !a.remote && a.codexAccountId)).filter(Boolean));
+  }
+
+  /** Whether every identity that added tokens to a window is this row's. A window from
+   *  before stamps belongs to the identity bound to its name (bound once, at the first
+   *  boot or accrual after this change). A name alone is never identity evidence. */
+  capacityOwnedBy(account, cycle, name = account.name) {
+    return this._reportOwner(account, name)(cycle) === 'mine';
+  }
+
+  /** History saved before owner stamps belongs to the account configured under each
+   *  name when it is first bound. A name reused for ANOTHER KIND of account before that
+   *  binding cannot take it; the same kind under the same name cannot be told apart. */
+  _bindCapacityIdentity({ pending = null } = {}) {
+    const holder = name => this.accounts.find(x => !x.remote && x.name === name);
+    // A record created from now on belongs to the account holding its name.
+    this.capacity.identityFor = name => {
+      const a = holder(name);
+      return a ? this._capacityBinding(a) : null;
+    };
+    for (const name of this.capacity.accounts()) {
+      const a = holder(name);
+      // The kind is recorded once per name, on the ledger, and survives a restart.
+      // A configured kind outranks the holder at the first boot after an upgrade.
+      const kind = this.capacity.kindExpectedFor(name) ?? pending?.get(name) ?? (a ? cacheProvider(a) : null);
+      if (kind) this.capacity.expectKind(name, kind);
+      // Only a holder of that kind may bind the name now. A record whose name nobody
+      // holds or expects stays unattributed for good, so a later account with that name
+      // cannot inherit its windows. A name held by an account whose identity is not
+      // known yet, by another kind of account, or only expected from the config, waits.
+      const fits = a && cacheProvider(a) === this.capacity.kindExpectedFor(name);
+      const identity = fits ? this._capacityBinding(a) : null;
+      this.capacity.bindIdentity(name, identity || (kind ? null : 'unattributed'));
+    }
+  }
+
+
+  bindWaitingCapacityName(name) {
+    if (this.capacity.identityOf(name) != null || !this.capacity.kindExpectedFor(name)) return;
+    const a = this.accounts.find(x => !x.remote && x.name === name);
+    if (a && cacheProvider(a) === this.capacity.kindExpectedFor(name)) {
+      this.capacity.bindIdentity(name, this._capacityBinding(a));
+    }
+  }
+
+  _capacityBinding(account) {
+    const id = nativeCodexOwnerIdentity(account) || accountIdentity(account)
+      || (account.type === 'apikey' && credentialFp(account.credential));
+    if (!id) return null;
+    // Record the actual login even when its workspace is ambiguous. Otherwise a
+    // later restore could fill a missing binding from an unrelated workspace.
+    return JSON.stringify([cacheProvider(account), id]);
+  }
+
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with
    *  activity in the last 14 days, else where the live row routes). */
   capacityWhere(a, now = Date.now()) {
@@ -7558,8 +7786,6 @@ export class AccountManager {
       if (x.remote) {
         const rc = x.remoteCycles || {};
         if ([...(rc.ses || []), ...(rc.wk || [])].some(c => c.endedAt >= cutoff)) cloud = true;
-        const n = x.remote.remoteName || x.name;
-        if (this._ledgerActiveSince(n, cutoff)) laptop = true;
       } else if (this._ledgerActiveSince(x.name, cutoff)) laptop = true;
     }
     if (hasMirror) cloud = true;           // the live row routes through the cloud
@@ -7603,13 +7829,11 @@ export class AccountManager {
       const { primary, group, id } = g;
       const localRow = group.find(x => !x.remote);
       const withPrice = [primary, ...group].find(x => x && this.monthlyPriceFor(x) != null) || primary;
-      const withPlan = [primary, ...group].find(x => x && !x.remote && x.plan) || null;
       rows.push({
         index: primary.index, group: group.map(x => x.index), unresolved: !id,
         displayName: (localRow || primary).name.replace(/ ☁$/, ''),
         where: this.capacityWhere(primary),
         priceAccount: withPrice,
-        plan: withPlan ? sanitizePlan(withPlan.plan) : (localRow && isClaudeOAuthAccount(localRow) ? DEFAULT_CLAUDE_PLAN : null),
       });
     }
     return rows;
@@ -7631,23 +7855,24 @@ export class AccountManager {
     // window + day buckets (the 7d volume) are the real signals for such accounts.
     const windows = account.type === 'provider' && account.quota?.weeklyAbsent
       ? ['ses'] : ['ses', 'wk'];
-    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, account.remote ? false : this._localCacheKeys(account)[0]);
+    if (!account.remote) this.bindWaitingCapacityName(account.name);
+    // Placement may infer a cache bucket from another login. A measured window
+    // must use this login's own stamp, never that inferred workspace.
+    const cache = account.remote ? false : this._localCacheKeys(account)[0];
+    const owner = !account.remote && account.type === 'oauth' ? cacheOwnerKey(account) : cache;
+    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, cache, owner);
   }
 
-  _localCacheKeys(account) {
+  _localCacheKeys(account, { readOnly = false } = {}) {
     const key = cacheOwnerKey(account);
     if (account.type !== 'oauth' || !account.accountUuid || nativeCodexOwnerIdentity(account)) return [key];
     // The account/organization pair is often learned after the first request.
     // Scope the original observations once, only when one organization qualifies.
-    const orgs = new Set();
-    for (const a of this.accounts) {
-      if (cacheProvider(a) !== cacheProvider(account) || (a.remoteUuid || a.accountUuid) !== account.accountUuid) continue;
-      const org = a.remoteOrganizationUuid || a.organizationUuid;
-      if (org) orgs.add(org);
-    }
+    const orgs = this._capacityOrgs(cacheProvider(account), account.accountUuid);
     const bare = cacheOwnerKey({ ...account, organizationUuid: null });
     const single = orgs.size === 1 ? cacheOwnerKey({ ...account, organizationUuid: [...orgs][0] }) : null;
-    const assigned = this.capacity.assignCacheOwner(bare, single);
+    // A display read can project the same result without assigning the cache.
+    const assigned = readOnly ? (this.capacity.assignedCacheOwner(bare) || single) : this.capacity.assignCacheOwner(bare, single);
     const primary = account.organizationUuid ? key : single || (assigned
       ? JSON.stringify([cacheProvider(account), 'unknown-organization:' + account.accountUuid]) : bare);
     return assigned === primary ? [primary, bare] : [primary];
@@ -7662,7 +7887,7 @@ export class AccountManager {
       const stale = now - snapshot.asOf > STATUS_STALE_DOWN_MS;
       return account._remoteCacheOffline || stale ? { ...snapshot, offline: true } : snapshot;
     }
-    const observations = this._localCacheKeys(account).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
+    const observations = this._localCacheKeys(account, { readOnly: true }).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
     if (observations.length <= 1) return observations[0] || null;
     return { ...combineCacheWindows(observations), source: observations.at(-1).source };
   }
@@ -7680,7 +7905,7 @@ export class AccountManager {
     };
     for (const account of this.accounts) {
       if (account.remote) continue;
-      for (const key of this._localCacheKeys(account)) represented.add(key);
+      for (const key of this._localCacheKeys(account, { readOnly: true })) represented.add(key);
       add(cacheProvider(account), this._ownerCacheWindows(account, now));
     }
     // Keep unassigned organizations and removed accounts in the holder's total.
@@ -8366,6 +8591,7 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
+    this.bindWaitingCapacityName(acctData.name);
     if (this._savedLimits.has(acctData.name)) {
       this._restoreLimit(this.accounts[index], this._savedLimits.get(acctData.name), Date.now());
       this._savedLimits.delete(acctData.name);
@@ -8417,6 +8643,7 @@ export class AccountManager {
       account.consecutiveFailures = 0;
       account.refreshDead = false;
     }
+    this.bindWaitingCapacityName(account.name);
     return idx;
   }
 
@@ -9295,6 +9522,11 @@ export class AccountManager {
 
   getStatus() {
     const now = Date.now();
+    const ownership = new Map();
+    const owns = (a, c) => {
+      if (!ownership.has(a)) ownership.set(a, this._reportOwner(a, a.name, { exporting: true }));
+      return ownership.get(a)(c) === 'mine';
+    };
     return {
       // Owner-only means a linked pool never re-exports an upstream total.
       ownedProviderCache: this._ownedProviderCache(now),
@@ -9403,16 +9635,18 @@ export class AccountManager {
         // shows what its cloud reported (null from an older cloud — shown as "–").
         perPerson: a.remote ? (a.remoteAssignment || null) : (perPersonFamily(a) ? this.perPerson.accountStatus(a, now) : null),
         // Share bounded cycle observations for merging both workers’ history.
+        // `owned` tells a linked report whether this identity earned each stamped
+        // window. Owner keys stay here, and placement ignores the flag.
         cycles: a.remote ? null : {
-          wk: this.capacity?.exportCycles(a.name, 'wk', 12) || [],
-          ses: this.capacity?.exportCycles(a.name, 'ses', 60) || [],
+          wk: this.capacity?.exportCycles(a.name, 'wk', CAPACITY_EXPORT_LIMIT.wk, c => owns(a, c)) || [],
+          ses: this.capacity?.exportCycles(a.name, 'ses', CAPACITY_EXPORT_LIMIT.ses, c => owns(a, c)) || [],
         },
         // D3 (audit 2026-11-18): the OPEN window rides beside the closed ones so a
         // linked pool can show a LIVE Current for mirror rows — closed-only export
         // meant every cloud row could never show the running week.
         open: a.remote ? null : {
-          wk: this.capacity?.exportOpenCycle(a.name, 'wk') || null,
-          ses: this.capacity?.exportOpenCycle(a.name, 'ses') || null,
+          wk: this.capacity?.exportOpenCycle(a.name, 'wk', c => owns(a, c)) || null,
+          ses: this.capacity?.exportOpenCycle(a.name, 'ses', c => owns(a, c)) || null,
         },
         upstream: a.upstream,
         profiles: a.profiles,

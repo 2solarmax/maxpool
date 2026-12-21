@@ -22,7 +22,7 @@ import { TUI } from '../src/tui.js';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = s => new Promise(r => s.close(r));
-const oauth = (name = 'a1') => ({ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
+const oauth = (name = 'a1') => ({ name, type: 'oauth', accountUuid: `uuid-${name}`, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 
 const sse = (...events) => events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
 

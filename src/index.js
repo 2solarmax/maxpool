@@ -26,7 +26,7 @@ import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } 
 import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
-import { AccountManager, combineEfficiency } from './account-manager.js';
+import { AccountManager, combineEfficiency, expectedCapacityProviders } from './account-manager.js';
 import { routingSettingsStatusLines } from './routing-settings.js';
 import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
 import { sessionCapCommand } from './session-cap.js';
@@ -779,17 +779,18 @@ async function serverWorkerCommand() {
   if (savedState?.quota) accountManager.restoreQuotaState(savedState.quota);
   accountManager.restoreSessionProviders(savedState?.sessionProviders);
   accountManager.restoreNativeCodexConversationOwners(savedState?.nativeCodexConversationOwners);
+  // Measured maxpool downtime = state-file last write → boot. A seamless reload
+  // worker's state was handed over live (no gap) → null skips the partial check.
+  // Measured now; the ledger itself is restored after every provider has loaded.
+  const capacityBootAt = Date.now();
+  let capacityDowntimeMs = null;
   if (savedState?.capacity) {
-    // Measured maxpool downtime = state-file last write → boot. A seamless reload
-    // worker's state was handed over live (no gap) → null skips the partial check.
-    let downtimeMs = null;
     try {
       if (!isReloadWorker) {
         const st = await stat(getStatePath());
-        downtimeMs = Date.now() - st.mtimeMs;
+        capacityDowntimeMs = capacityBootAt - st.mtimeMs;
       }
-    } catch { downtimeMs = null; }
-    accountManager.restoreCapacityState(savedState.capacity, Date.now(), downtimeMs);
+    } catch { capacityDowntimeMs = null; }
   }
   // Runtime fallback providers (glm-fallback/kimi-fallback) are created lazily from
   // `cc all` request headers, not config — so without restoring them here a restart
@@ -837,6 +838,15 @@ async function serverWorkerCommand() {
     }
   }
 
+  // History saved before identity stamps is bound once to the account holding each
+  // name, so every source of accounts (config OAuth, runtime and config providers)
+  // must be loaded first. Nothing above reads or writes the ledger.
+  if (savedState?.capacity) {
+    // Configured or saved providers that did not load this boot keep their history
+    // waiting for a provider of the same kind instead of losing it to "unattributed".
+    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs,
+      { pending: expectedCapacityProviders(config.providers, savedState.runtimeProviders) });
+  }
   accountManager.restoreEfficiencyHours(savedState?.efficiencyHours);
   accountManager.restoreAccountCacheHours(savedState?.efficiencyHours);
 
@@ -1776,7 +1786,8 @@ async function serverWorkerCommand() {
     accountManager.routingService.restoreState(finalState?.routingService);
     accountManager.routingCapacity.restore(finalState?.routingCapacity);
     if (finalState?.capacity) {
-      accountManager.restoreCapacityState(finalState.capacity);
+      accountManager.restoreCapacityState(finalState.capacity, Date.now(), null,
+        { pending: expectedCapacityProviders(config.providers, finalState.runtimeProviders) });
       accountManager.restoreAccountCacheHours(finalState.efficiencyHours);
     }
     accountManager.restoreSessionProviders(finalState?.sessionProviders);
@@ -3094,6 +3105,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       if (mgr.status === 'error') mgr.status = 'active';
       console.log(`[Maxpool] Updated provider token for "${mgr.name}"`);
     }
+    accountManager.bindWaitingCapacityName(mgr.name);
   }
   // The terminal reads private registry paths from memory, not from link status.
   if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {
