@@ -570,6 +570,10 @@ const isClaudeAccount = (a) => (a?.type === 'oauth' || a?.type === 'apikey') && 
 // 4.9h): z.ai GLM->GLM hops re-wrote ~150-2.6k tokens vs ~190k per GLM->Claude hop.
 // Kimi is unmeasured, so it stays per account.
 const SHARED_CACHE_PROVIDERS = new Set(['zai']);
+// Per-person families with no Mac busy wait and one cache shared by every row: a linked pin
+// to a full row of these may be served on a sibling (cloud), and the Mac offers their
+// siblings whatever its own busy view says (2026-12-21 GLM full-row bounce).
+const LINK_SET_IGNORES_BUSY_FAMILIES = new Set(['zai']);
 const sharesProviderCache = (a, b) => Boolean(a && b && a.type === 'provider' && b.type === 'provider'
   && a.provider === b.provider && SHARED_CACHE_PROVIDERS.has(a.provider));
 // A Claude copy of a conversation that went to GLM is treated as dead after this long:
@@ -1598,8 +1602,23 @@ export class AccountManager {
     if (!this.perPerson.familyEnabled(ctx.cfg, family)) return null;
     const members = new Set([String(requestInfo.pinAccount)]);
     for (const n of set) if (perPersonFamily(own(n)) === family) members.add(n);
-    if (requestInfo.pinWarm && !this._perPersonReturnWanted(ctx, requestInfo, members, excludedIndexes, now)) return null;
+    if (requestInfo.pinWarm && !this._perPersonReturnWanted(ctx, requestInfo, members, excludedIndexes, now)
+      && !this._warmPinMayUseSet(pinned, family, requestInfo, now)) return null;
     return members;
+  }
+
+  /** LINK (cloud side): a warm pin stays a plain pin only so the Mac's busy wait works, and
+   *  the Mac busy-waits on Claude rows alone (holdsWarmConversation). A z.ai row has no such
+   *  wait and z.ai's cache is shared by every row (SHARED_CACHE_PROVIDERS), so a warm GLM pin
+   *  whose row is AT its pin depth (the exact test that would refuse it "busy") may use the
+   *  offered set instead: served on a sibling with room, not refused (2026-12-21 GLM
+   *  full-row bounce). With room on its row it stays a plain pin, as before. A row that is
+   *  unavailable without being full keeps today's "unavailable" answer, which cools the row
+   *  on the Mac; a row this person may not use keeps "ineligible". */
+  _warmPinMayUseSet(pinned, family, requestInfo = {}, now = Date.now()) {
+    return LINK_SET_IGNORES_BUSY_FAMILIES.has(family) && pinned != null && perPersonFamily(pinned) === family
+      && !this.perPerson.excludes(pinned, requestInfo)
+      && (pinned.inFlight || 0) >= this.pinDepthLimit(pinned, now);
   }
 
   /** At acquire: the PENDING placement of this attempt. A named caller always gets one (the
@@ -1661,7 +1680,8 @@ export class AccountManager {
 
   /** LINK (Mac side): the cloud rows a negotiated pin may be served on — the pick first,
    *  then every row of the same link, family and priority tier that this pool would accept
-   *  for the request now (exclusions, cooling and busy rows left out). Null when the Mac's
+   *  for the request now (exclusions and cooling left out; rows this pool thinks busy too,
+   *  except z.ai rows, whose depth only the cloud knows). Null when the Mac's
    *  own switch is off or the family is out of scope (then a bare pin is sent, as today). */
   linkEligibleNames(account, requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
     if (!account?.remote) return null;
@@ -1684,7 +1704,12 @@ export class AccountManager {
       const prereset = this._weeklyRawState(r) === 'critical' && this._preresetUnlock(r, now) != null;
       if (!this._isAvailable(r, { allowWeeklyReserve: true, allowWeeklyCritical: prereset, model: this._availabilityModel(r, requestInfo), now })) continue;
       if (this._effectivePriority(r, requestInfo, now) !== priority) continue;
-      if (this._softCooling(r, now) || this._pinBusyForNew(r, now)) continue;
+      if (this._softCooling(r, now)) continue;
+      // This pool's depth for a GLM mirror is a 30 s poll snapshot, and at a limit of 1 it
+      // calls a row "busy" after one request: offer it anyway. The cloud judges the set by
+      // its real depth and silently skips a full member; only the pick can be refused
+      // (2026-12-21 GLM full-row bounce). Other families keep the filter.
+      if (!LINK_SET_IGNORES_BUSY_FAMILIES.has(family) && this._pinBusyForNew(r, now)) continue;
       names.push(r.remote.remoteName);
     }
     return names;
