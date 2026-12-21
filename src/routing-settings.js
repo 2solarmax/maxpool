@@ -212,7 +212,7 @@ export function routingSettingsStatusLines(data) {
     ? `Custom${s.moveTable?.from ? ` (started from ${MODE[s.moveTable.from]})` : ''}`
     : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
   const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
-  const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`];
+  const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`;
   if (s.moveTable) {
     const label = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
     // From the reported CELLS, never the g/k keys: with a table in force the keys are inert,
