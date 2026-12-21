@@ -4,7 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
-import { editTable, newInstallMoveTable, presetMoveTable } from '../src/move-table.js';
+import { cellsFor, editTable, newInstallMoveTable, presetMoveTable } from '../src/move-table.js';
+import { crossProviderTable } from '../src/routing-settings.js';
 import { runRoutingSettingsScenarios, routingConfigurations } from './fixtures/routing-settings-scenarios.js';
 import { readFileSync } from 'node:fs';
 
@@ -126,7 +127,7 @@ test('the order switches are off unless set: an install that never set them read
   for (const k of ['orderedChoice', 'localFirst', 'wideBusyWait']) assert.equal(s[k]?.value, false, `${k} reports off`);
 });
 
-test('a table equal to its preset keeps the recorded decisions of that preset', () => {
+test('an equal table is not applied: the legacy router decides, decision for decision', () => {
   // Editing a cell and putting it back leaves a table on disk. It must route as the mode did.
   const baseline = JSON.parse(readFileSync(new URL('./fixtures/routing-settings-baseline.json', import.meta.url), 'utf8')).scenarios;
   const checked = [];
@@ -418,4 +419,35 @@ test('one edited cell changes only that move: every other recorded decision stay
   assert.equal(changedOthers.length, 0, `with Claude available nothing moves: ${changedOthers.map(r => r.scenario).join(', ')}`);
   const paused = sticky.filter(r => r.scenario.endsWith('claude-paused'));
   assert.ok(paused.some(r => baseline[r.scenario] !== r.picks.map(p => p ?? '-').join(',')), 'with Claude paused some Claude chats now reach GLM or Kimi');
+});
+
+test('the drawn table and the router agree cell for cell, in every mode and key', () => {
+  // The screen draws cellsFor(); the notices used to read crossProviderTable(), which runs the
+  // real router. They must not disagree, or the owner would see one table and be warned by another.
+  const differences = [];
+  for (const [label, options] of routingConfigurations()) {
+    const drawn = cellsFor({ ...options, providers: { ...(options.providers || {}), zai: { ...(options.providers?.zai || {}), peakWindows: [] }, kimi: { ...(options.providers?.kimi || {}), peakWindows: [] } } });
+    const routed = crossProviderTable(AccountManager, options);
+    for (const from of FAMILIES) for (const to of FAMILIES) {
+      if (from === to || routed[from]?.[to] == null) continue;
+      if (drawn[from]?.[to] !== routed[from][to]) differences.push(`${label} ${from}>${to} drawn=${drawn[from]?.[to]} router=${routed[from][to]}`);
+    }
+  }
+  console.log(`TABLE_DERIVATION_DIFFERENCES ${differences.length}`);
+  assert.equal(differences.length, 0, `${differences.length} cell(s) differ, e.g. ${differences.slice(0, 6).join('; ')}`);
+});
+
+test('a new-install cloud\'s reported table is applied to its rows on a Mac with no table of its own', () => {
+  const table = newInstallMoveTable();
+  const status = { routingSettings: { version: 1, mode: { value: 'sticky', source: 'default' },
+    claudeToGlm: { value: 'never', source: 'default' }, claudeToKimi: { value: 'never', source: 'default' },
+    moveTable: { value: { version: 1, from: 'sticky', cells: table.cells ?? table }, source: 'default' } } };
+  const link = { lastOkAt: Date.now() };
+  const cloud = { ...glm('g-cloud'), remote: { link, remoteName: 'g-cloud', linkName: 'team' } };
+  link.status = status;
+  const am = new AccountManager([oauth('a1'), cloud], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  ready(am);
+  assert.equal(turn(am), 'claude', 'Claude has room: When out keeps the chat on Claude');
+  spent(am, 'claude');
+  assert.equal(turn(am), 'zai', 'the cloud\'s own default table lets the chat move to its GLM row When out');
 });

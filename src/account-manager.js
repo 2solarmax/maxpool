@@ -4215,7 +4215,10 @@ export class AccountManager {
         const heldName = key ? this.conversationLastAccount.get(key) : null;
         const rank = (a) => {
           if (accountFamily(a) !== origin) return null;
-          if (a.name === heldName) return holdDeclined && holdCand?.account?.name === a.name ? null : 0;
+          if (a.name === heldName) {
+            if (this.identityHealth?.degraded || !requestInfo.affinityKey) return null;
+            return holdDeclined && holdCand?.account?.name === a.name ? null : 0;
+          }
           if (!a.remote && ppCtx && this.perPerson.routingOwnerOf(a.name) === ppCtx.person) return 1;
           return null;
         };
@@ -5586,7 +5589,7 @@ export class AccountManager {
       // The cloud's own edited cells, judged against the preset of ITS mode and keys. A cloud
       // that reports no edit leaves its rows to this pool's legacy rules, as before.
       const r = readReportedSettings(status);
-      const t = r?.mode?.value === 'custom' ? r.moveTable : null;
+      const t = r?.moveTable ?? null;
       const fb = (x) => (x?.value === 'never' || x?.value === 'when-exhausted' || x?.value === 'always' ? x.value : 'never');
       const preset = t?.from ? presetMoveTable(t.from, fb(r.claudeToGlm), fb(r.claudeToKimi),
         r.chatgptSessions?.value === 'same-provider' ? 'same-provider' : undefined) : null;
@@ -7688,19 +7691,17 @@ export class AccountManager {
   }
 
   /** Called by every writer that stores a 5-hour utilization. Stamps the reading's own time
-   *  only when the VALUE changed (a reply that repeats the same number refreshes nothing),
-   *  and hands each live reply on the account its baseline: the first reading its own
-   *  response applied, taken after its first upstream byte (design stage 6). */
+   *  whenever the writer received a 5-hour number (the same number again included: the stamp
+   *  says when the number was last measured), and hands each live reply on the account its
+   *  baseline: the first reading its own response applied, taken after its first upstream
+   *  byte (design stage 6). */
   _noteFiveHourReading(account, when = Date.now(), received) {
     const q = account.quota;
     // Every reading a writer received is a reading, the same number again included: the
     // stamp says when the account's 5-hour number was last MEASURED, which is what a
     // reading's age and a reply's own baseline mean. `received` is the value the writer
     // got; absent means "no 5-hour meter in it", which moves nothing.
-    if (Number.isFinite(received)) {
-      q.fiveHourReadValue = clamp01(received);
-      q.fiveHourReadAt = when;
-    }
+    if (Number.isFinite(received)) q.fiveHourReadAt = when;
     const live = this._quotaObsLeases?.get(account);
     if (!live) return;
     const reading = fiveHourReading(account);

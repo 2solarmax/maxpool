@@ -304,6 +304,9 @@ test('status lines: the typed table for a custom install; the g/k lines for a st
   const cells = editTable({ routingMode: 'prefer-kimi' }, 'kimi', 'zai', A).cells;
   assert.deepEqual(routingSettingsStatusLines({ routingSettings: { version: 1, mode: { value: 'custom', source: 'local' }, moveTable: { value: { version: 1, from: 'prefer-kimi', cells }, source: 'local' }, pausePoint: { value: 0.9, source: 'default' } } }), [
     'Routing mode:   Custom (started from Prefer Kimi) (local)',
+    // From the reported cells, never the inert g/k keys.
+    'Claude → GLM:   When out (local)',
+    'Claude → Kimi:  Anytime (local)',
     'Move-over table (local), row = where a chat started:',
     '  Claude  → GLM When out · → Kimi Anytime · → ChatGPT When out',
     '  GLM     → Claude Anytime · → Kimi Anytime · → ChatGPT When out',

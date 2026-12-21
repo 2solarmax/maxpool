@@ -156,16 +156,29 @@ export function editTable(scheduler, from, to, value) {
   return { version: MOVE_TABLE_VERSION, from: saved?.from ?? resolvedMode(scheduler), cells: withCell(cells, from, to, value) };
 }
 
-/** THE one predicate for "the table is edited". False with no saved table, false for a
- *  saved table whose cells equal the preset its mode and keys produce, and false for a
- *  new install's default table while `scheduler.moveTableDefaults` marks it (design 10.1:
- *  that table is the install's starting point, not an edit). Everything that labels, warns
- *  or restores reads this; nothing decides "edited" its own way. */
+/** True on an install that started life with the default table of design 10.1. */
+export function isNewInstall(scheduler) {
+  return Boolean(scheduler?.moveTableDefaults);
+}
+
+/** THE one predicate for "the default table is in force". True only when the install is a
+ *  new one AND a table is saved AND its cells equal the default: the marker alone says
+ *  nothing (a preset deletes the table, an edit changes it). */
+export function isDefaultTable(scheduler) {
+  return isNewInstall(scheduler) && Boolean(readMoveTable(scheduler))
+    && sameCells(readMoveTable(scheduler).cells, newInstallMoveTable().cells);
+}
+
+/** THE one predicate for "the table is edited", i.e. differs from what this install would
+ *  use on its own. Everything that labels, warns or restores reads it.
+ *    new install   edited unless the saved table IS the default (no table, a changed
+ *                  table, or a table left by a preset: all edited)
+ *    older install  edited only when a saved table differs from the preset its mode and
+ *                  keys produce; no table is the mode's own, not an edit */
 export function isCustomTable(scheduler) {
+  if (isNewInstall(scheduler)) return !isDefaultTable(scheduler);
   const saved = readMoveTable(scheduler);
-  if (!saved) return false;
-  if (scheduler.moveTableDefaults && sameCells(saved.cells, newInstallMoveTable().cells)) return false;
-  return !sameCells(saved.cells, cellsFor({ ...scheduler, moveTable: undefined }));
+  return Boolean(saved) && !sameCells(saved.cells, cellsFor({ ...scheduler, moveTable: undefined }));
 }
 
 /** The per-account pause point stored on an account's config entry (design 2.5): a real

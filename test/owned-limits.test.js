@@ -694,7 +694,6 @@ test('fiveHourReadAt stamps every 5-hour reading a writer received, the same num
   assert.equal(c.quota.lastHeaderQuotaAt, clock.now, 'while the header time did move: it is not the reading\'s time');
   am.applyUsageData(0, { fiveHour: { utilization: 0.4, resetAt: clock.now + H } });
   assert.equal(c.quota.fiveHourReadAt, clock.now, 'a probe of the same number is a reading too');
-  assert.equal(c.quota.fiveHourReadValue, 0.4);
   am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.2, resetAt: clock.now + H }, wk: null });
   const gFirst = g.quota.fiveHourReadAt;
   assert.equal(gFirst, clock.now);

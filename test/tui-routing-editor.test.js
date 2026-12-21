@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { TUI, __tuiTest, PANEL_LEGEND, PANEL_HINT } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-import { cellsFor, isCustomTable, presetMoveTable, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
+import { cellsFor, isCustomTable, isDefaultTable, presetMoveTable, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
 
 const { strip } = __tuiTest;
 const HOUR = 3_600_000;
@@ -614,10 +614,12 @@ test('new install: its default table is not an edit; r and a preset restore it, 
   await settle();
   assert.deepEqual(t.settings().at(-1), { scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable() } }, 'restore saves the default table and its mode, no clear');
   assert.equal(t.am.scheduler.moveTable.cells.claude.zai, 'when-out');
-  t.key('m'); t.key('down'); t.key('enter');
+  t.key('m'); t.key('down'); t.key('down'); t.key('enter');
+  assert.equal(t.tui.mode, 'confirm', 'a preset that would replace the default table asks first');
+  t.key('y');
   await settle();
   assert.equal(t.tui.mode, 'routingPanel');
-  assert.equal(t.settings().at(-1).clearMoveTable, true, 'an unedited default table is replaced by a preset without a warning');
+  assert.equal(t.settings().at(-1).clearMoveTable, true);
 });
 
 test('a pin that ended does not clear a newer pin in the file', async () => {
@@ -694,6 +696,9 @@ test('(1) isCustomTable is the one predicate: no table, a copy of the preset, an
   assert.equal(isCustomTable({ routingMode: 'balance', moveTable: { version: 1, from: 'balance', cells: presetMoveTable('balance') } }), false, 'equals the preset');
   assert.equal(isCustomTable({ routingMode: 'sticky', moveTable: newInstallMoveTable() }), true, 'without the marker it differs from sticky, so it is an edit');
   assert.equal(isCustomTable({ routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 }), false, 'the new install\'s default');
+  assert.equal(isCustomTable({ routingMode: 'sticky', moveTableDefaults: 1 }), true, 'a new install with no saved table (a preset took it) is edited');
+  assert.equal(isDefaultTable({ routingMode: 'sticky', moveTableDefaults: 1 }), false, 'the marker alone is not the default table');
+  assert.equal(isDefaultTable({ routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 }), true);
   const edited = newInstallMoveTable(); edited.cells.claude.zai = 'never';
   assert.equal(isCustomTable({ routingMode: 'sticky', moveTable: edited, moveTableDefaults: 1 }), true, 'a changed default is an edit');
 });
@@ -956,4 +961,104 @@ test('(15) a cloud account\'s own pause point is its bench: the row does not rea
   Object.assign(a.quota, { unified5h: 0.92, unified5hReset: Date.now() + HOUR, unified7d: 0.2, unified7dReset: Date.now() + 72 * HOUR });
   const row = strip(t.tui._renderAcct(0, 11, true));
   assert.doesNotMatch(row, /5h paused/, `92% is under the account\'s own 95%: ${row}`);
+});
+
+// ── council round 2 at a8fea62 ────────────────────────────────────────────────────────
+
+test('(B1) new install, unedited: preset, then r brings back the default table with its mode', async () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
+  assert.match(t.frame(), /Mode {2}One account per session · default table(?! · default)/, 'unedited: the default table is named');
+  t.key('m'); t.key('up'); t.key('up'); t.key('up'); t.key('up');      // the list opens on sticky: Balance all
+  assert.match(t.frame(), /replaces this install's default table/, 'the preset says the default table goes');
+  t.key('enter');
+  assert.equal(t.tui.mode, 'confirm', 'and asks first');
+  t.key('y');
+  await settle();
+  assert.deepEqual(t.settings().at(-1), { scheduler: { routingMode: 'balance' }, clearMoveTable: true });
+  assert.equal(t.am.scheduler.moveTable, undefined);
+  assert.doesNotMatch(t.frame(), /default table/, 'no saved table: not the default table');
+  t.key('r');
+  assert.equal(t.tui.mode, 'confirm', 'r is live: the table is edited (absent) on a new install');
+  t.key('y');
+  await settle();
+  assert.deepEqual(t.settings().at(-1), { scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable() } });
+  assert.equal(t.am.scheduler.routingMode, 'sticky');
+  assert.match(t.frame(), /Mode {2}One account per session · default table/, 'back to the default');
+  t.key('r');
+  assert.match(t.frame(), /Nothing edited: this is the default table/);
+});
+
+test('(B1) new install: Claude → GLM and Claude → Kimi both Never is not the default table; r restores', async () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
+  await choose(t, 'never');                 // cursor on Claude → GLM (When out → Never)
+  assert.doesNotMatch(t.frame(), /default table/, 'one cell changed: no longer the default table');
+  t.key('g'); t.key('right');              // Claude → Kimi
+  await choose(t, 'never');
+  const cells = t.am.scheduler.moveTable.cells;
+  assert.equal(cells.claude.zai, 'never');
+  assert.equal(cells.claude.kimi, 'never');
+  assert.equal(t.tui._defaultTable(), false);
+  assert.match(t.frame(), /Mode {2}custom \(started from One account per session\)/);
+  t.key('r'); t.key('y');
+  await settle();
+  assert.deepEqual(t.settings().at(-1), { scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable() } });
+  assert.deepEqual(t.am.scheduler.moveTable.cells.claude, { zai: 'when-out', kimi: 'when-out', codex: 'when-out' });
+});
+
+test('(B2) maxpool status prints Claude → GLM and Claude → Kimi from the reported cells, for a new install too', async () => {
+  const { routingSettingsStatusLines, readReportedSettings } = await import('../src/routing-settings.js');
+  const status = new AccountManager([], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never',
+    moveTable: newInstallMoveTable(), moveTableDefaults: 1 }).getStatus();
+  // The g/k keys still say never; the table says When out. The status must say what routes.
+  assert.equal(status.routingSettings.claudeToGlm.value, 'never');
+  const lines = routingSettingsStatusLines(status);
+  assert.equal(lines[0], 'Routing mode:   One account per session · default table (default)');
+  assert.equal(lines[1], 'Claude → GLM:   When out (local)');
+  assert.equal(lines[2], 'Claude → Kimi:  When out (local)');
+  const custom = new AccountManager([], 0.9, { routingMode: 'prefer-kimi', crossProviderFallbackPolicy: 'never' });
+  custom.scheduler.moveTable = { version: 1, from: 'prefer-kimi', cells: withCell(balance(), 'claude', 'zai', 'anytime') };
+  const customLines = routingSettingsStatusLines(custom.getStatus());
+  assert.equal(customLines[0], 'Routing mode:   Custom (started from Prefer Kimi) (local)');
+  assert.equal(customLines[1], 'Claude → GLM:   Anytime (local)');
+  assert.ok(customLines.some(l => l.startsWith('Move-over table (local)')), 'the full custom table is still listed');
+  assert.equal(readReportedSettings(status).moveTable.cells.claude.zai, 'when-out');
+});
+
+test('(C) a new install reports its default table and an honest mode, so a linked Mac applies the same cells', async () => {
+  const { describeRoutingSettings, readReportedSettings } = await import('../src/routing-settings.js');
+  const dflt = describeRoutingSettings(new AccountManager([], 0.9, { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 }), {});
+  assert.equal(dflt.mode.value, 'sticky', 'the mode is honest');
+  assert.equal(dflt.defaultTable, true, 'and flags the default table');
+  assert.equal(dflt.moveTable.source, 'local', 'a saved table is this pool\'s setting, reported for a linked Mac');
+  assert.deepEqual(dflt.moveTable.value.cells, newInstallMoveTable().cells);
+  const edited = describeRoutingSettings(new AccountManager([], 0.9, { routingMode: 'balance',
+    moveTable: { version: 1, from: 'balance', cells: withCell(balance(), 'claude', 'zai', 'never') } }), {});
+  assert.equal(edited.mode.value, 'custom');
+  assert.equal(edited.defaultTable, undefined);
+  assert.equal(edited.moveTable.value.cells.claude.zai, 'never');
+  const none = describeRoutingSettings(new AccountManager([], 0.9, { routingMode: 'balance' }), {});
+  assert.equal(none.moveTable.source, 'default', 'no saved table: the mode\'s projection');
+  const report = JSON.parse(JSON.stringify({ routingSettings: { version: 1, mode: dflt.mode, defaultTable: true, moveTable: dflt.moveTable, pausePoint: dflt.pausePoint } }));
+  assert.equal(readReportedSettings(report).defaultTable, true, 'the flag survives the link');
+  assert.equal(readReportedSettings(report).moveTable.cells.claude.kimi, 'when-out');
+});
+
+test('(N) the two derivations agree: cellsFor equals the router probe, cell for cell, in every configuration', async () => {
+  const { crossProviderTable } = await import('../src/routing-settings.js');
+  const { routingConfigurations } = await import('./fixtures/routing-settings-scenarios.js');
+  let checked = 0, compared = 0;
+  const mismatches = [];
+  for (const [label, scheduler] of routingConfigurations()) {
+    const a = cellsFor(scheduler);
+    const b = crossProviderTable(AccountManager, scheduler);
+    checked++;
+    for (const from of ['claude', 'zai', 'kimi', 'codex']) for (const to of ['claude', 'zai', 'kimi', 'codex']) {
+      if (from === to) continue;
+      if (b[from]?.[to] == null) continue;   // the probe cannot start a chat there
+      compared++;
+      if (a[from][to] !== b[from][to]) mismatches.push(`${label}: ${from}→${to} cellsFor=${a[from][to]} probe=${b[from][to]}`);
+    }
+  }
+  assert.deepEqual(mismatches, [], `${mismatches.length} of ${compared} cells differ`);
+  assert.ok(checked >= 5 && compared > 0, `${checked} configurations, ${compared} cells compared`);
 });

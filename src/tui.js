@@ -30,7 +30,7 @@ import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURAT
 // Namespace import: cellsFor / editTable / sessionThresholdOf are called, never linked by
 // name, so an older move-table.js fails at the call with a clear error, not at load.
 import * as moveTable from './move-table.js';
-import { isCustomTable } from './move-table.js';
+import { isCustomTable, isDefaultTable, isNewInstall } from './move-table.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -2175,19 +2175,22 @@ export class TUI {
 
   /** What restore means here: on a new install, back to its default table; elsewhere,
    *  back to the mode and keys. */
-  /** On a new install the default table is the starting point: r always has something to go back to. */
+  /** This install started life with the default table of design 10.1. */
   _newInstall() {
-    return Boolean(this.am.scheduler?.moveTableDefaults);
+    return isNewInstall(this.am.scheduler);
   }
 
-  /** What is in force, named for the Mode line. A new install's default table differs from
-   *  its mode's preset (design 10.1), so the mode alone would misname it. */
+  /** The default table is in force: a new install AND a saved table equal to the default.
+   *  The marker alone is not enough: a preset deletes the table, an edit changes it. */
+  _defaultTable() {
+    return isDefaultTable(this.am.scheduler);
+  }
+
+  /** What is in force, named for the Mode line. Only a saved table equal to the default
+   *  reads `default table`; its cells differ from the mode's preset (design 10.1). */
   _modeInForce() {
     const label = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
-    if (!this._newInstall() || this._tableEdited()) return label;
-    // The default table's cells differ from its mode's preset (design 10.1), so the mode
-    // alone would misname it.
-    return `${label} · default table`;
+    return this._defaultTable() ? `${label} · default table` : label;
   }
 
   async _restoreTable() {
@@ -2315,7 +2318,14 @@ export class TUI {
           const id = modes[st.pick].id;
           st.view = 'main';
           const apply = () => this._savePreset(id);
-          if (this._tableEdited()) this._confirm(`Replace your edited table with ${this._routingModeDef(id).label}?`, 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.', apply, 'routingPanel');
+          // Replacing the default table asks too: a preset deletes it (r brings it back on a new install).
+          if (this._tableEdited() || this._defaultTable()) {
+            const fresh = this._newInstall();
+            this._confirm(`Replace ${this._defaultTable() ? 'this install\'s default table' : 'your edited table'} with ${this._routingModeDef(id).label}?`,
+              fresh ? 'The preset replaces the table; r brings this install\'s default table back.'
+                : 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.',
+              apply, 'routingPanel');
+          }
           else apply();
         }
         return;
@@ -2371,8 +2381,9 @@ export class TUI {
       st.pick = Math.max(0, TUI.ROUTING_MODES.findIndex(m => m.id === (this.am.scheduler?.routingMode || 'sticky')));
     }
     else if (k === 'r') {
-      if (!this._tableEdited()) st.notice = this._newInstall() ? 'Nothing edited: this is the default table' : 'Nothing edited: the table is already what it started from';
-      else this._confirm('Restore the original settings?', this._newInstall() ? 'Your edits are removed; this install\'s default table applies again.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
+      // On a new install r is always live: the table is edited unless it IS the default.
+      if (!this._tableEdited()) st.notice = 'Nothing edited: this is the default table';
+      else this._confirm('Restore the original settings?', this._newInstall() ? 'This install\'s default table and its mode apply again; your edits and any preset you chose go.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
     }
     else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
     else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
@@ -2477,7 +2488,6 @@ export class TUI {
    *  description: it is this pool's own switch, so off reads `local` and on `default`. */
   _controlTags(fam) {
     const s = this.am.routingSettings?.() || {};
-    const pk = fam && s.peak?.[fam.family];
     return {
       pause: sourceTag(s.pausePoint?.source),
       peak: fam ? this._peakTag(fam) : '',
@@ -2532,7 +2542,7 @@ export class TUI {
     const saved = edited ? this.am.scheduler.moveTable : null;
     const started = saved?.from ? this._routingModeDef(saved.from).label : null;
         // A new install's default table is the shipped state: no second "default" after its name.
-    const modeTag = this._newInstall() && !edited ? '' : ` ${sourceTag(s?.mode?.source)}`;
+    const modeTag = this._defaultTable() ? '' : ` ${sourceTag(s?.mode?.source)}`;
     out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))}${modeTag} ${dim('· m presets · r restore')}`);
     const finish = () => {
       const fit = (l) => truncLine(l, W);
@@ -2540,7 +2550,7 @@ export class TUI {
     };
     switch (st.view) {
       case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
-      case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, Boolean(saved))); break;
+      case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, this._defaultTable() ? 'this install\'s default table' : edited ? 'your edited cells' : '')); break;
       case 'threshold':
         out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
         out.push(...this._cloudLines());
@@ -3066,7 +3076,7 @@ export class TUI {
     const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
     const sticky = s.mode.value === 'sticky';
     const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())}${this._newInstall() && !savedTable ? '' : ` ${sourceTag(s.mode.source)}`}`, W));
+    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())}${this._defaultTable() ? '' : ` ${sourceTag(s.mode.source)}`}`, W));
     if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
       out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
         + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));

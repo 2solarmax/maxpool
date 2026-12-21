@@ -198,8 +198,8 @@ export function cellChoiceLines(pair, current, pick) {
   return out;
 }
 
-export function presetChoiceLines(modes, current, pick, edited) {
-  const out = [` ${bold('Preset')}  ${dim('fills the whole table')}${edited ? yellow(' · replaces your edited cells') : ''}`];
+export function presetChoiceLines(modes, current, pick, replaces) {
+  const out = [` ${bold('Preset')}  ${dim('fills the whole table')}${replaces ? yellow(` · replaces ${replaces}`) : ''}`];
   modes.forEach((m, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${m.label}${m.id === current ? dim('  (in force)') : ''}`));
   if (modes[pick]) out.push(...wrap(modes[pick].help));
   return out;

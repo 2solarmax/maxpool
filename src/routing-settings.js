@@ -12,7 +12,7 @@
 
 import { resolveStickyBusyBudget } from './account-manager.js';
 import { DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
-import { isCustomTable, MOVE_MODES, MOVE_ROWS, cellsFor, validCells } from './move-table.js';
+import { isCustomTable, isDefaultTable, isNewInstall, MOVE_MODES, MOVE_ROWS, cellsFor, readMoveTable, validCells } from './move-table.js';
 
 export const ROUTING_SETTINGS_VERSION = 1;
 export const PROVIDERS = ['claude', 'zai', 'kimi', 'codex'];
@@ -67,14 +67,20 @@ export function describeRoutingSettings(am, bands = {}, env = process.env) {
   // table says which mode it started from. With none, the cells are what the mode and the
   // keys g, k, o produce today (a projection), and no raw snapshot is ever sent.
   const edited = isCustomTable(s);
+  const saved = readMoveTable(s);
+  const defaultTable = isDefaultTable(s);
   const cells = cellsFor(s);
   const flag = (key) => ({ value: s[key] === true, source: s[key] === true ? 'local' : 'default' });
   return {
     version: ROUTING_SETTINGS_VERSION,
-    // `custom` only for an edited table: a saved default (new install) or a saved copy of the
-    // preset reads as the mode in force.
-    mode: edited ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
-    moveTable: cells ? { value: { version: 1, from: mode, cells }, source: edited ? 'local' : 'default' } : null,
+    // The mode stays honest (`sticky` on a new install, edited or not); `custom` names an
+    // edited table on an older install.
+    mode: edited && !isNewInstall(s) ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
+    ...(defaultTable ? { defaultTable: true } : {}),
+    // ANY saved table is reported, default or edited: it is what the router applies, so a
+    // linked Mac applies the same cells to the cloud's rows. With none saved the cells are
+    // the mode's own projection, marked default.
+    moveTable: cells ? { value: { version: 1, from: saved?.from ?? mode, cells }, source: saved ? 'local' : 'default' } : null,
     orderedChoice: flag('orderedChoice'),
     localFirst: flag('localFirst'),
     wideBusyWait: flag('wideBusyWait'),
@@ -114,8 +120,10 @@ export function readReportedSettings(status) {
     ? { source: r.moveTable.source, from: MODES.has(t.from) ? t.from : null,
         cells: Object.fromEntries(MOVE_ROWS.map(a => [a, { ...t.cells[a] }])) }
     : null;
+  const defaultTable = r.defaultTable === true;
   return {
     moveTable: table,
+    ...(defaultTable ? { defaultTable: true } : {}),
     orderedChoice: setting(r.orderedChoice, (v) => typeof v === 'boolean'),
     localFirst: setting(r.localFirst, (v) => typeof v === 'boolean'),
     wideBusyWait: setting(r.wideBusyWait, (v) => typeof v === 'boolean'),
@@ -199,17 +207,29 @@ export function routingSettingsStatusLines(data) {
   const MODE = { balance: 'Balance all', 'prefer-claude': 'Prefer Claude', 'prefer-zai': 'Prefer GLM', 'prefer-kimi': 'Prefer Kimi', sticky: 'One account per session' };
   const v = (x, text) => (x ? `${text} (${x.source})` : 'not reported');
   const custom = s.mode?.value === 'custom';
-  const lines = [`Routing mode:   ${v(s.mode, custom ? `Custom${s.moveTable?.from ? ` (started from ${MODE[s.moveTable.from]})` : ''}` : MODE[s.mode?.value])}`];
-  if (custom && s.moveTable) {
+  const arrow = '\u2192';   // the same character the screen uses: "Claude → GLM"
+  const modeText = custom
+    ? `Custom${s.moveTable?.from ? ` (started from ${MODE[s.moveTable.from]})` : ''}`
+    : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
+  const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
+  const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`];
+  if (s.moveTable) {
     const label = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
-    lines.push(`Move-over table (${s.moveTable.source}), row = where a chat started:`);
-    for (const from of MOVE_ROWS) {
-      lines.push(`  ${PROVIDER_LABEL[from].padEnd(8)}${MOVE_ROWS.filter(to => to !== from).map(to => `→ ${PROVIDER_LABEL[to]} ${label[s.moveTable.cells[from][to]]}`).join(' · ')}`);
+    // From the reported CELLS, never the g/k keys: with a table in force the keys are inert,
+    // and a new install's table (Claude → GLM and Kimi When out) would read "never".
+    lines.push(`Claude ${arrow} GLM:   ${label[s.moveTable.cells.claude.zai]} (${s.moveTable.source})`);
+    lines.push(`Claude ${arrow} Kimi:  ${label[s.moveTable.cells.claude.kimi]} (${s.moveTable.source})`);
+    if (custom) {
+      lines.push(`Move-over table (${s.moveTable.source}), row = where a chat started:`);
+      for (const from of MOVE_ROWS) {
+        lines.push(`  ${PROVIDER_LABEL[from].padEnd(8)}${MOVE_ROWS.filter(to => to !== from).map(to => `${arrow} ${PROVIDER_LABEL[to]} ${label[s.moveTable.cells[from][to]]}`).join(' \u00b7 ')}`);
+      }
     }
-  } else if (s.mode?.value === 'sticky') {
-    lines.push(`Claude → GLM:   ${v(s.claudeToGlm, FB[s.claudeToGlm?.value])}`);
-    lines.push(`Claude → Kimi:  ${v(s.claudeToKimi, FB[s.claudeToKimi?.value])}`);
+    return [...lines, pause];
   }
-  lines.push(`Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`);
-  return lines;
+  if (s.mode?.value === 'sticky') {
+    lines.push(`Claude ${arrow} GLM:   ${v(s.claudeToGlm, FB[s.claudeToGlm?.value])}`);
+    lines.push(`Claude ${arrow} Kimi:  ${v(s.claudeToKimi, FB[s.claudeToKimi?.value])}`);
+  }
+  return [...lines, pause];
 }
