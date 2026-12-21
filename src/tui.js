@@ -1391,6 +1391,7 @@ export class TUI {
     this.forceRender();
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPINNER.length;
+      this._expirePinIfDue();   // an ended pin leaves the file even when no frame is drawn
       this.requestRender();
     }, 500);
     if (rawWhenDrained && modeSwitcher) {
@@ -2207,7 +2208,11 @@ export class TUI {
     if (gone.mode === 'preferred' || gone.pinExpiresAt != null) {
       this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
       delete this.config.routing.pinExpiresAt;
-      Promise.resolve(this.saveConfig(this.config)).catch(e => this._addLog(`Could not save: ${e.message}`));
+      // The normal save; a failed one is retried on the next tick, so the file never keeps a dead pin.
+      Promise.resolve(this.saveConfig(this.config)).catch(e => {
+        this._seenPinEnd = null;
+        this._addLog(`Could not save: ${e.message}`);
+      });
     }
   }
 
@@ -2360,11 +2365,11 @@ export class TUI {
       const t = st.target;
       if (st.buf === '') {
         if (t.isDefault) { st.notice = 'Type 1-100'; return; }
-        st.typing = false; this._saveAccountThreshold(t.account, null); return;
+        st.typing = false; st.view = 'main'; this._saveAccountThreshold(t.account, null); return;
       }
       const pct = Number(st.buf);
       if (!(pct >= 1 && pct <= 100)) { st.notice = 'Pause point must be 1-100%'; return; }
-      st.typing = false;
+      st.typing = false; st.view = 'main';
       if (t.isDefault) this._saveDefaultThreshold(pct / 100); else this._saveAccountThreshold(t.account, pct / 100);
     }
   }
@@ -2420,8 +2425,8 @@ export class TUI {
       default: {
         out.push(...tableLines(cells, st.cell));
         try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
-        hint.push(` ${dim('Never: waits for its own provider · When out: moves only when its own is out · Anytime: any turn')}`);
-        hint.push(` ${dim('Arrows move · Enter changes the cell · g k o jump to Claude → GLM, Claude → Kimi, ChatGPT → Claude · [ ] provider')}`);
+        hint.push(` ${dim('Never: waits for its own provider · When out: only when it is out · Anytime: any turn')}`);
+        hint.push(` ${dim('Arrows move · Enter changes · g k o jump to Claude→GLM, Claude→Kimi, ChatGPT row')}`);
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
         out.push(...controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
@@ -4071,8 +4076,18 @@ export class TUI {
       return;
     }
 
+    this._expirePinIfDue();
     if (this.mode === 'analytics') {
-      this._writeScreen(this._renderAnalyticsPage(W, H), W, H);
+      const page = this._renderAnalyticsPage(W, H);
+      const pin = this._panelPins();
+      // The pin banner is on every screen: it takes the row under the page title.
+      if (pin && Array.isArray(page)) {
+        page.splice(1, 0, truncLine(pinBanner(pin), W));
+        const footer = page.pop();
+        page.length = Math.max(1, H - 1);
+        page.push(footer);
+      }
+      this._writeScreen(page, W, H);
       return;
     }
 
@@ -4201,7 +4216,6 @@ export class TUI {
       if (provReq > 0) xpText += `  ${dim('·')}  ${yellow(`providers: ${provReq} req/15m`)}`;
     }
     lines.push(this._routingLine(routing, xpText));
-    this._expirePinIfDue();
     // The pin banner is on every screen; the routing screen draws its own, with its notice.
     const bannerPin = !panelOpen && this._panelPins();
     if (bannerPin) lines.push(truncLine(pinBanner(bannerPin), W));

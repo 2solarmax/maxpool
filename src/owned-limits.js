@@ -139,9 +139,10 @@ export class QuotaObservations {
       const age = Math.max(0, snap.t0 - snap.at);
       c.readingAge[AGE_BUCKETS.find(([, max]) => age < max)[0]]++;
     }
-    // A reading counts as new only when it was TAKEN after the one the dispatch saw.
-    const fresh = end?.at != null && (snap.at == null || end.at > snap.at);
-    if (!fresh) return;
+    // The reading must have been taken DURING the reply, not merely after the last reading
+    // dispatch saw: a poll taken before dispatch and delivered late is not a new reading
+    // during the reply. A missing stamp or one exactly at dispatch proves nothing either.
+    if (!(Number.isFinite(end?.at) && end.at > snap.t0)) return;
     if (end.util == null) { c.noReadingAtRelease++; return; }
     c.newReadingDuringReply++;
     const rolled = snap.resetAt != null && end.resetAt != null && Math.abs(end.resetAt - snap.resetAt) > WINDOW_MOVE_MS;

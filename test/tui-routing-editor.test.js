@@ -317,7 +317,7 @@ test('t edits the pause point: 1-100 typed, 100 accepted, with lag, running repl
   key('t');
   assert.match(frame(), /Claude and ChatGPT default {2}90%/);
   key('enter');
-  const edit = frame();
+  const edit = frame().replace(/\s+/g, ' ');   // explanations wrap: match across line breaks
   assert.match(edit, /Type 1-100/);
   assert.match(edit, /lag about a minute/);
   assert.match(edit, /running reply/);
@@ -347,7 +347,7 @@ test('t: out-of-range input is refused with a reason; an empty edit writes nothi
 test('t: an account\'s own pause point is saved through the account change as a fraction; blank removes it', async () => {
   const t = terminal({ accounts: [oauth('a1'), oauth('a2')] });
   const a2 = t.am.accounts[1];
-  t.key('t'); t.key('down'); t.key('enter');
+  t.key('t'); t.key('down'); t.key('down'); t.key('enter');   // default, a1, a2
   t.key('9'); t.key('5'); t.key('enter');
   await settle();
   const change = t.saved[0].accountChange;
@@ -357,23 +357,24 @@ test('t: an account\'s own pause point is saved through the account change as a 
   assert.equal(sessionThresholdOf(change.after), 0.95);
   assert.equal(a2.sessionThreshold, 0.95);
   assert.equal(t.config.accounts[1].sessionThreshold, 0.95);
-  t.key('t'); t.key('down'); t.key('enter'); t.key('enter');
+  t.key('t'); t.key('down'); t.key('down'); t.key('enter'); t.key('enter');
   await settle();
   const again = t.saved[1].accountChange;
   assert.equal('sessionThreshold' in again.after, false, 'omitted resets it');
   assert.equal(sessionThresholdOf(again.after), null);
-  assert.equal(a2.sessionThreshold, null);
+  assert.equal(a2.sessionThreshold ?? null, null);
 });
 
 test('t: a rejected account save leaves the entry and the account as they were', async () => {
   const t = terminal({ accounts: [oauth('a1'), oauth('a2')], reject: true });
-  t.key('t'); t.key('down'); t.key('enter');
+  t.key('t'); t.key('down'); t.key('down'); t.key('enter');
   for (const d of '95') t.key(d);
   t.key('enter');
   await settle();
   assert.equal(t.saved.length, 1);
   assert.equal('sessionThreshold' in t.config.accounts[1], false, 'rolled back');
-  assert.equal(t.am.accounts[1].sessionThreshold, undefined);
+  // Unset and null both mean "the pool default"; the manager reads `?? null`.
+  assert.equal(t.am.accounts[1].sessionThreshold ?? null, null);
   assert.match(t.frame(), /Could not save: fixture disk full/);
 });
 
@@ -563,4 +564,30 @@ test('the old routing detail (behind the panel) still carries its stage-1 lines'
   assert.ok(lines.some(l => /^ m Mode {2}Balance all · local$/.test(l)), lines.join('\n'));
   assert.ok(lines.some(l => /Where a chat may move/.test(l)));
   assert.ok(lines.some(l => /Wait for busy account {2}60s/.test(l)));
+});
+
+test('the pin banner is also on the analytics page', () => {
+  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a2' } });
+  t.am.setRoutingMode('preferred', 'a2', Date.now() + 2 * HOUR);
+  t.key('esc');
+  t.key('v');
+  assert.equal(t.tui.mode, 'analytics');
+  const lines = t.frame().split('\n');
+  assert.equal(lines.length, 24);
+  assert.match(lines[1], /Pinned to a2 · ends \d\d:\d\d/);
+  assert.match(lines[23], /Esc Back/, 'the footer is kept');
+});
+
+test('a pin that ends is removed from the file by the normal save, without a keypress or a panel', async () => {
+  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a2', pinExpiresAt: Date.now() + 1000 } });
+  t.am.setRoutingMode('preferred', 'a2', Date.now() + 1000);
+  t.key('esc');
+  assert.equal(t.am.expirePin(Date.now() + 2000), true);
+  t.tui._expirePinIfDue();          // what the one-second tick calls
+  await settle();
+  assert.equal(t.saved.length, 1);
+  assert.deepEqual(t.saved[0].proposed.routing, { mode: 'automatic', preferredAccount: null });
+  t.tui._expirePinIfDue();
+  await settle();
+  assert.equal(t.saved.length, 1, 'once only');
 });

@@ -147,7 +147,15 @@ for (const [initial, before, expected, after] of [
     }));
     await checkTerminal(configPath, before, async term => {
       assert.equal((await readJson(configPath)).scheduler.routingMode, initial);
+      // The preset menu, the way a person drives it: f opens it on the mode in force, the
+      // arrows move to the wanted one, Enter picks it (an unedited table needs no confirmation).
+      const ids = ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky'];
+      const here = ids.indexOf(initial ?? 'sticky');
       term.key('f');
+      await until(async () => (await term.screen()).includes('fills the whole table'), 10_000, 'the preset menu');
+      for (let i = here; i < ids.indexOf(expected); i++) term.key('\x1b[B');
+      for (let i = here; i > ids.indexOf(expected); i--) term.key('\x1b[A');
+      term.key('\r');
       await until(async () => (await readJson(configPath)).scheduler.routingMode === expected, 10_000, 'the mode on disk');
       const saved = (await readJson(configPath)).scheduler;
       assert.equal(saved.stickyBusyBudgetMs, 15000, 'an unrelated scheduler setting survives the save');

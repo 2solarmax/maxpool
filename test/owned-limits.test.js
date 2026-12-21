@@ -494,16 +494,37 @@ test('crossing: a new reading during the reply, the window rolling, and the rise
 });
 
 test('unknown: a reading with no time at release, or taken before the dispatch, is not a new reading', () => {
-  const q = new QuotaObservations();
+  // One dispatch per case. Each release reading is HIGHER than the one its dispatch saw, so
+  // "newer than the last reading seen" would count every one of them as taken during the reply.
   const now = MONDAY_10_UTC;
-  const snap = q.dispatch('claude', { util: 0.5, resetAt: now + H, at: now - 10_000 }, 0.9, now);
-  q.book(snap, { util: 0.9, resetAt: now + H, at: null }, now + 1000);
-  q.book(snap, { util: 0.9, resetAt: now + H, at: now - 5000 }, now + 1000);
+  const run = (end) => {
+    const q = new QuotaObservations();
+    q.book(q.dispatch('claude', { util: 0.5, resetAt: now + H, at: now - 10_000 }, 0.9, now), end, now + 1000);
+    return q.summary(now).total;
+  };
+  let t = run({ util: 0.9, resetAt: now + H, at: null });
+  assert.equal(t.dispatches, 1);
+  assert.equal(t.newReadingDuringReply, 0, 'a release reading with no time of its own proves nothing');
+  assert.equal(t.noReadingAtRelease, 0, 'it has a value: it is not a missing reading either');
+  assert.equal(t.crossedDuringReply, 0);
+  t = run({ util: 0.9, resetAt: now + H, at: now - 5000 });
+  assert.equal(t.newReadingDuringReply, 0, 'a reading taken BEFORE the dispatch (a late poll) is not a reading during the reply');
+  assert.equal(t.crossedDuringReply, 0, 'so the pause point was already crossed when the chat started, not during it');
+  t = run({ util: 0.9, resetAt: now + H, at: now });
+  assert.equal(t.newReadingDuringReply, 0, 'taken exactly at dispatch: not during');
+});
+
+test('a reading TAKEN during the reply is new, even when the dispatch saw no reading time', () => {
+  // The comparison is against DISPATCH time, never against the previous reading's time.
+  const now = MONDAY_10_UTC;
+  const q = new QuotaObservations();
+  q.book(q.dispatch('claude', { util: 0.5, resetAt: now + H, at: null }, 0.9, now), { util: 0.9, resetAt: now + H, at: now + 500 }, now + 1000);
+  q.book(q.dispatch('claude', { util: 0.6, resetAt: now + H, at: now - 500 }, 0.9, now), { util: 0.9, resetAt: now + H, at: now + 1500 }, now + 2000);
   const t = q.summary(now).total;
   assert.equal(t.dispatches, 2);
-  assert.equal(t.newReadingDuringReply, 0, 'only a reading TAKEN after the dispatch counts');
-  assert.equal(t.crossedDuringReply, 0);
-  assert.equal(t.noReadingAtRelease, 0);
+  assert.equal(t.newReadingDuringReply, 2);
+  assert.equal(t.crossedDuringReply, 2);
+  assert.equal(t.rise.upTo5 + t.rise.over5, 2, 'both rises are booked');
 });
 
 test('no double count: one lease books once however many times it is released; a bounced or link-faulted lease books nothing', () => quiet(() => {
@@ -581,6 +602,39 @@ test('the window is bounded: counts older than 24 hours leave the summary and me
   assert.equal(q._hours.size, 1, 'the old bucket is dropped');
   assert.equal(s.since, new Date(Math.floor(later / H) * H).toISOString());
 });
+
+test('reading quotaObservations changes no routing state: getStatus() and summary() leave every account as it was', () => quiet(() => {
+  const am = scoringManager([claude('c', { sessionThreshold: 0.6, capUtilization: 0.5 }), glm('g'), claude('d')]);
+  const [c, g, d] = am.accounts;
+  read5h(c, 0.3); read5h(g, 0.4); read5h(d, 0.2);
+  // One finished dispatch, so the summary has something to read.
+  const lease = am.acquireAccount({ ...inference, now: clock.now, pinAccount: 'c', onlyProvider: 'claude' });
+  assert.equal(lease.account, c, 'precondition');
+  am.releaseAccount(lease, { success: true, status: 200 });
+  // Then: past its cap, with a stored lift past its grace (the one piece of state a display
+  // read used to end).
+  read5h(c, 0.55);
+  c.capLift = { active: true, since: clock.now - 1000, graceUntil: clock.now - 1, mode: 'full', sourceEndsAt: clock.now + 30 * DAY, reason: 'test' };
+  // A first status read may create per-account bookkeeping it keeps (the clock is frozen, so
+  // nothing else moves between reads): compare the reads after it.
+  am.getStatus();
+  assert.equal(c.capLift.active, true, 'even the first status read does not end the lift');
+  const snapshot = () => JSON.stringify(am.accounts);
+  const before = snapshot();
+  const settings = am.routingSettings();
+  const peakBefore = am.peakSummary(clock.now);
+  for (let i = 0; i < 3; i++) {
+    const s = am.getStatus().quotaObservations;
+    assert.equal(s.total.dispatches, 1, 'the counts are read');
+    assert.deepEqual(am.quotaObservations.summary(clock.now), s, 'and getStatus() exposes the summary as it is');
+  }
+  assert.equal(snapshot(), before, 'no account field was written: readings, status, cooldowns, capLift and bindings all as they were');
+  assert.equal(c.capLift.active, true, 'the expired lift was not ended by the read');
+  assert.equal(am._isAvailable(c, { peek: true, now: clock.now }), false, 'and the router still reads the same verdict: capped at 0.5 with the lift expired');
+  assert.deepEqual(am.routingSettings(), settings);
+  assert.deepEqual(am.peakSummary(clock.now), peakBefore);
+  assert.equal(am.quotaObservations.summary(clock.now).total.dispatches, 1, 'reading books nothing either');
+}));
 
 test('an unknown family or an unusable pause point records nothing', () => {
   const q = new QuotaObservations();

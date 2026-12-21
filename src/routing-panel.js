@@ -48,6 +48,17 @@ const red = (s) => S(31, s);
 const green = (s) => S(32, s);
 const yellow = (s) => S(33, s);
 const cyan = (s) => S(36, s);
+/** Word-wrap plain text to `w` columns, each line dimmed with `indent`. Explanations are
+ *  wrapped, never cut: a sentence cut at the edge explains nothing. */
+export function wrap(text, w = 78, indent = ' ') {
+  const out = []; let line = '';
+  for (const word of String(text).split(/\s+/)) {
+    if (line && indent.length + line.length + 1 + word.length > w) { out.push(line); line = word; }
+    else line = line ? `${line} ${word}` : word;
+  }
+  if (line) out.push(line);
+  return out.map(l => `${indent}${dim(l)}`);
+}
 const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
 const title = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
 
@@ -163,20 +174,21 @@ export function controlLines(ctx) {
 export function cellChoiceLines(pair, current, pick) {
   const out = [` ${bold(`${PROVIDER_LABEL[pair.from]} → ${PROVIDER_LABEL[pair.to]}`)}  ${dim('up/down choose · Enter next · Esc cancel')}`];
   CELL_VALUES.forEach((v, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${CELL_LABEL[v]}${v === current ? dim('  (in force)') : ''}`));
-  out.push(` ${dim('Never: waits for its own provider · When out: moves only when its own is out · Anytime: any turn')}`);
+  out.push(...wrap('Never: waits for its own provider. When out: moves only when its own provider is out. Anytime: may move on any turn.'));
   return out;
 }
 
 export function presetChoiceLines(modes, current, pick, edited) {
   const out = [` ${bold('Preset')}  ${dim('fills the whole table')}${edited ? yellow(' · replaces your edited cells') : ''}`];
-  modes.forEach((m, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${m.label}${m.id === current ? dim('  (in force)') : ''}  ${dim(m.help)}`));
+  modes.forEach((m, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${m.label}${m.id === current ? dim('  (in force)') : ''}`));
+  if (modes[pick]) out.push(...wrap(modes[pick].help));
   return out;
 }
 
 /** The pause-point editor. Pick a target, then type a percentage 1-100. */
 export function thresholdLines(targets, st) {
   const pct = (x) => `${Math.round(x * 100)}%`;
-  const out = [` ${bold('5-hour pause point')}  ${dim('an account stops taking NEW chats at this share of its 5-hour window')}`];
+  const out = [` ${bold('5-hour pause point')}`, ...wrap('An account stops taking new chats at this share of its 5-hour window.')];
   if (!st.typing) {
     targets.forEach((t, i) => out.push(` ${i === st.pick ? cyan('›') : ' '} ${t.label}  ${cyan(pct(t.value))}${t.own ? dim(' · its own') : t.isDefault ? '' : dim(' · default')}`));
     out.push(` ${dim('up/down choose · Enter type a percentage · Esc back')}`);
@@ -184,10 +196,7 @@ export function thresholdLines(targets, st) {
   }
   const t = st.target;
   out.push(` ${bold(t.label)}  ${dim('now')} ${cyan(pct(t.value))}${t.isDefault ? '' : dim(' · blank removes its own value')}`);
-  out.push(` ${dim('New turns stop at this point; a reply already running is not cut by it.')}`);
-  out.push(` ${dim('Readings lag about a minute and parallel chats keep using the window,')}`);
-  out.push(` ${dim('so at 100% a running reply can end on a provider refusal.')}`);
-  out.push(` ${dim('The ceiling rises toward this point as the window nears its reset.')}`);
+  out.push(...wrap('New turns stop at this point; a reply already running is not cut by it. Readings lag about a minute and parallel chats keep using the window, so at 100% a running reply can end on a provider refusal. The ceiling rises toward this point as the window nears its reset.'));
   out.push(` Type 1-100: ${cyan(st.buf)}${dim(st.buf ? '%' : ' e.g. 90')}   ${dim('Enter save · Esc cancel')}`);
   return out;
 }
@@ -200,12 +209,12 @@ export function capLines(accounts, st) {
     out.push(` ${dim('up/down choose · Enter type a cap · Esc back')}`);
     return out;
   }
-  return [` ${bold(`Cap for ${st.target.name}`)}  ${dim('1-99 keeps the rest free early in each window; f before it means fixed; blank removes')}`,
+  return [` ${bold(`Cap for ${st.target.name}`)}`, ...wrap('1-99 keeps the rest free early in each window and opens up near the reset. A leading f makes it fixed. Blank removes the cap.'),
     ` Type: ${cyan(st.buf)}   ${dim('Enter save · Esc cancel')}`];
 }
 
 export function pinAccountLines(accounts, pick) {
-  const out = [` ${bold('Pin one Claude account')}  ${dim('it gets every request it can take; the others only cover for it')}`];
+  const out = [` ${bold('Pin one Claude account')}`, ...wrap('It gets every request it can take; the others only cover for it.')];
   accounts.forEach((a, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${a.name}`));
   out.push(` ${dim('up/down choose · Enter next: how long · Esc cancel')}`);
   return out;
@@ -214,15 +223,15 @@ export function pinAccountLines(accounts, pick) {
 export function pinDurationLines(account, pick) {
   const out = [` ${bold(`How long should the pin on ${account} last?`)}  ${dim('a choice is required')}`];
   PIN_DURATIONS.forEach((d, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${d.label}`));
-  out.push(` ${dim('Enter pin it · Esc cancel. The end time survives a restart; a paused or capped pinned account is skipped.')}`);
+  out.push(...wrap('Enter pins it, Esc cancels. The end time survives a restart. A paused or capped pinned account is skipped.'));
   return out;
 }
 
 export function switchesLines(switches, pick) {
-  const out = [` ${bold('Order of choice')}  ${dim('each switch is off on a fresh install; off keeps today\'s routing')}`];
+  const out = [` ${bold('Order of choice')}`, ...wrap('Each switch is off on a fresh install; off keeps today\'s routing.')];
   SWITCHES.forEach((sw, i) => {
     out.push(` ${i === pick ? cyan('›') : ' '} ${switches?.[sw.id] ? green('on ') : yellow('off')} ${sw.label}`);
-    if (i === pick) out.push(`       ${dim(sw.help)}`);
+    if (i === pick) out.push(...wrap(sw.help, 78, '     '));
   });
   out.push(` ${dim('up/down choose · Enter flip · Esc back')}`);
   return out;

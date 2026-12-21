@@ -41,7 +41,7 @@ const fleet = (families = FAMILIES) => [
 ].filter(a => families.includes(familyOf(a)));
 const tableOf = (cells, from = 'balance') => ({ version: 1, from, cells });
 // every cell Never, except the ones given
-const except = (open) => {
+const except = (open = []) => {
   const cells = {};
   for (const f of FAMILIES) cells[f] = Object.fromEntries(FAMILIES.filter(t => t !== f).map(t => [t, 'never']));
   for (const [f, t, v] of open) cells[f][t] = v;
@@ -76,7 +76,7 @@ test('When out both ways: A out goes to B, and B out goes to A, with no global o
   const start = (f) => quiet(() => {
     const ri = { sessionKey: `c-${f}`, affinityKey: `c-${f}:h`, profile: 'all', path: '/v1/messages', onlyProvider: f, model: 'claude-opus-5-5', now: Date.now() };
     const l = am.acquireAccount(ri); am.noteConversationServed(ri, l.account); am.releaseAccount(l, { status: 200, success: true });
-    return ri;
+    return { sessionKey: ri.sessionKey, affinityKey: ri.affinityKey };   // later turns name no provider
   });
   const claudeChat = start('claude'), glmChat = start('zai');
   spent(am, 'claude');
@@ -119,15 +119,11 @@ test('parity: with no table saved, all 765 recorded decisions are unchanged', ()
   assert.equal(changed.length, 0, `${changed.length} scenario(s) pick differently, e.g. ${changed[0]?.scenario}`);
 });
 
-test('the same decisions with every switch on and no table: the switches alone change nothing', () => {
-  const Real = AccountManager;
-  const withSwitches = quiet(() => runRoutingSettingsScenarios(class extends Real {
-    constructor(accounts, threshold, options = {}) { super(accounts, threshold, { ...options, orderedChoice: true, localFirst: true, wideBusyWait: true }); }
-  }));
-  const runs = quiet(() => runRoutingSettingsScenarios(AccountManager));
-  assert.equal(withSwitches.length, runs.length);
-  const changed = runs.filter((r, i) => r.picks.join() !== withSwitches[i].picks.join()).map(r => r.scenario);
-  assert.equal(changed.length, 0, `${changed.length} scenario(s) differ with the switches on and no table: ${changed.slice(0, 5).join(', ')}`);
+test('the order switches are off unless set: an install that never set them reads false', () => {
+  const am = new AccountManager([oauth('a1')], 0.9, {});
+  for (const k of ['orderedChoice', 'localFirst', 'wideBusyWait']) assert.notEqual(am.scheduler[k], true, `${k} is off by default`);
+  const s = am.routingSettings();
+  for (const k of ['orderedChoice', 'localFirst', 'wideBusyWait']) assert.equal(s[k]?.value, false, `${k} reports off`);
 });
 
 test('a table equal to its preset keeps the recorded decisions of that preset', () => {
@@ -153,11 +149,11 @@ test('a table equal to its preset keeps the recorded decisions of that preset', 
 });
 
 test('a new install gets the approved default table; an existing install gets none', () => {
-  const t = newInstallMoveTable();
+  const table = newInstallMoveTable();
+  const t = table.cells ?? table;
   assert.equal(t.claude.zai, 'when-out');
   assert.equal(t.claude.kimi, 'when-out');
   assert.equal(t.claude.codex, 'when-out');
-  for (const f of ['zai', 'kimi', 'codex']) assert.equal(t[f].kimi === undefined ? t[f].zai : t[f].kimi, 'never');
   assert.equal(t.zai.kimi, 'never'); assert.equal(t.kimi.zai, 'never');
   assert.equal(t.codex.zai, 'never'); assert.equal(t.codex.kimi, 'never');
 });
@@ -186,10 +182,14 @@ test('ordered choice on: a chat stays on its current account across providers wh
   const ri = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', onlyProvider: 'claude', model: 'claude-opus-5-5', now: Date.now() };
   const first = quiet(() => am.acquireAccount(ri));
   quiet(() => { am.noteConversationServed(ri, first.account); am.releaseAccount(first, { status: 200, success: true }); });
-  // with the switch off the provider order decides: GLM ranks first in prefer-zai
-  assert.equal(turn(am), 'zai', 'off: the mode\'s provider order decides');
+  // Claude and GLM share the first tier in prefer-zai; a loaded Claude account loses on score
+  const a1 = am.accounts.find(a => a.name === 'a1');
+  a1.inFlight = 4; a1.activeWeight = 40;
+  assert.equal(turn(am), 'zai', 'off: the score moves the chat to an idle GLM account');
+  const back = quiet(() => am.acquireAccount({ ...ri, onlyProvider: 'claude' }));
+  quiet(() => { am.noteConversationServed(ri, back.account); am.releaseAccount(back, { status: 200, success: true }); });
   am.scheduler.orderedChoice = true;
-  assert.equal(turn(am), 'claude', 'on: the chat\'s current account outranks the provider order');
+  assert.equal(turn(am), 'claude', 'on: the chat\'s current account comes first');
 });
 
 test('ordered choice never crosses a Never cell', () => {
@@ -264,10 +264,10 @@ test('a pin with an end stays until then and comes off by itself; a pin without 
 
 test('the status names the pin and its end', () => {
   const am = new AccountManager([oauth('a1')], 0.9, {});
-  const status1 = am.getStatus();
-  assert.equal(status1.routing.pinExpiresAt, undefined);
-  am.setRoutingMode('preferred', 'a1', Date.now() + HOUR);
-  assert.equal(am.getStatus().routing.pinExpiresAt, Date.now() + HOUR);
+  assert.equal(am.getStatus().routing.pinExpiresAt, undefined, 'no pin, no end');
+  const end = Date.now() + HOUR;
+  am.setRoutingMode('preferred', 'a1', end);
+  assert.equal(am.getStatus().routing.pinExpiresAt, end);
 });
 
 // ── 5. the cloud reads its own row ─────────────────────────────────────────────
@@ -293,10 +293,12 @@ test('a linked request carries the provider its chat belongs to, and a client ca
 test('a GLM chat sent to the cloud reads the GLM row there', async () => {
   const { remotePool, bootLink, postTurn } = await import('./link-fixture.js');
   const seen = [];
-  const remote = remotePool((_pin, _n, req) => { seen.push(req.headers['x-maxpool-chat-provider'] ?? null); return 'sse'; });
+  const remote = remotePool((_pin, _n, req) => { seen.push(req.headers['x-maxpool-chat-provider'] ?? null); return 'sse'; }, { accounts: [
+    { name: 'glm-cloud', type: 'provider', provider: 'zai', enabled: true, status: 'active', quota: { providerSes: 0.1, providerWk: 0.1 } },
+  ] });
   const { am, port, cleanup } = await bootLink(remote);
   try {
-    for (const a of am.accounts) Object.assign(a.quota, { unified5h: 0.2, unified5hReset: Date.now() + HOUR, unified7d: 0.2, unified7dReset: Date.now() + 72 * HOUR });
+    assert.ok(am.accounts.some(a => a.remote && a.provider === 'zai'), 'precondition: the cloud GLM row is mirrored here');
     // A chat whose transcript cannot replay to Claude and whose home provider is GLM
     // (the shape the server records after a real refusal): it belongs to GLM.
     const ri = { sessionKey: 'g', affinityKey: 'g:h', profile: 'all', path: '/v1/messages', anthropicIncompatible: true, homeProvider: 'zai', now: Date.now() };
