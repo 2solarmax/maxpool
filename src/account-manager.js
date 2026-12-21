@@ -5574,7 +5574,15 @@ export class AccountManager {
       if (!fresh) continue;
       const wkCeiling = this._effectiveCap(p, 'wk', now) ?? 1;
       if (!roomLeft(q.unified7d, wkCeiling, POLICY.holdPeerWeeklyRoom)) continue;
-      if (!(family === 'codex' && q.codexFiveHourAbsent === true)
+      // A peer whose provider reports no five-hour window has no session limit to keep
+      // room under, so its weekly alone decides. Codex: codexFiveHourAbsent. Claude:
+      // fiveHourAbsent with no 5h reading on record (measured 2026-12-21: Anthropic's
+      // headers and usage read carry the weekly window only). Without the Claude half no
+      // Claude peer ever counted, and every banked reset was spent at the weekly wall.
+      const noSessionLimit = family === 'codex'
+        ? q.codexFiveHourAbsent === true
+        : q.fiveHourAbsent === true && q.unified5h == null;
+      if (!noSessionLimit
         && !roomLeft(q.unified5h, this._sessionBenchThreshold(p, now), POLICY.holdPeerSessionRoom)) continue;
       if (family === 'codex' && Object.values(q.codexScopedFiveHour || {}).some(e => e && !roomLeft(e.utilization, 1, POLICY.holdPeerSessionRoom))) continue;
       const buckets = Object.values(q.scopedWeekly || {}).filter(e => e && e.isActive !== false);
