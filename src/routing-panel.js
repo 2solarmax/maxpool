@@ -175,7 +175,6 @@ export function controlLines(ctx) {
   const out = [];
   const pp = ctx.pausePoint;
   out.push(` ${bold('t')} Pause point  Claude and ChatGPT ${cyan(pct(pp?.value ?? 0.9))}${tag('pause')} ${dim('· GLM and Kimi 100%')}`);
-  out.push(` ${dim(APPLIES_TO)}`);
   out.push(` ${bold('u')} Account cap  ${dim('this Mac\'s accounts only; cloud caps are set on the cloud')}`);
   const pk = ctx.peak;
   const share = pk.cap >= 1 ? 'off' : pct(pk.cap);

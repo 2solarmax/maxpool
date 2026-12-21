@@ -18,6 +18,7 @@ import { describeLinkError } from './pool-link.js';
 import { AccountManager, normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
 import { crossProviderTable, readReportedSettings, PROVIDERS, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
+import { DEFAULT_PEAK_CAP, DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
@@ -1779,10 +1780,13 @@ export class TUI {
    *  `Cross-provider: GLM when out · Kimi when out`. The old g/k keys no longer decide, so
    *  saying "never" beside a table that lets a chat move contradicted the screen. */
   _tableCrossProviderText() {
-    const cells = moveTable.cellsFor(this.am.scheduler || {}).claude;
-    const word = { never: 'never', 'when-out': 'when out', anytime: 'anytime' }[cells?.zai] ?? 'never';
+    const row = moveTable.cellsFor(this.am.scheduler || {}).claude;
+    const has = (p) => this.am.accounts.some(a => a.type === 'provider' && a.provider === p);
+    const targets = has('zai') || has('kimi') ? [['zai', 'GLM'], ['kimi', 'Kimi']].filter(([p]) => has(p)) : [['zai', 'GLM']];
+    const word = { never: 'never', 'when-out': 'when out', anytime: 'anytime' };
     const colour = v => (v === 'never' ? yellow(v) : v === 'anytime' ? green(v) : cyan(v));
-    return `  ${dim('·')}  ${dim('Cross-provider:')} ${colour(word)}`;
+    const parts = targets.map(([p, label]) => `${label} ${colour(word[row?.[p]] ?? 'never')}`);
+    return `  ${dim('·')}  ${dim('Cross-provider:')} ${parts.join(dim(' · '))}`;
   }
 
   /** The peak fragment for the routing header: `GLM peak · ends in 2h05m` while any
@@ -2181,9 +2185,9 @@ export class TUI {
   _modeInForce() {
     const label = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
     if (!this._newInstall() || this._tableEdited()) return label;
-    const cells = this._panelCells();
-    const same = moveTable.sameCells(cells, moveTable.presetMoveTable(this.am.scheduler?.routingMode || 'sticky'));
-    return same ? label : `${label} · default table`;
+    // The default table's cells differ from its mode's preset (design 10.1), so the mode
+    // alone would misname it.
+    return `${label} · default table`;
   }
 
   async _restoreTable() {
@@ -2476,12 +2480,22 @@ export class TUI {
     const pk = fam && s.peak?.[fam.family];
     return {
       pause: sourceTag(s.pausePoint?.source),
-      peak: pk ? sourceTag(pk.cap.source) : '',
+      peak: fam ? this._peakTag(fam) : '',
       busy: sourceTag(s.busyWaitMs?.source),
       weekly: sourceTag(s.weeklyAware?.source),
       perPerson: sourceTag(this.am.perPerson?.config?.().enabled === false ? 'local' : 'default'),
       switches: this._switchesTag(),
     };
+  }
+
+  /** The peak row's tag. The settings description covers GLM and Kimi only; another
+   *  family (Claude, ChatGPT) is read from its own settings against the shipped cap. */
+  _peakTag(fam) {
+    const s = this.am.routingSettings?.() || {};
+    const described = s.peak?.[fam.family];
+    if (described) return sourceTag(described.cap.source);
+    const shipped = (DEFAULT_PEAK_PROVIDERS[fam.family] || {}).peakCap ?? DEFAULT_PEAK_CAP;
+    return sourceTag(fam.cap === shipped ? 'default' : 'local');
   }
 
   _switchesTag() {
@@ -2517,7 +2531,9 @@ export class TUI {
     const edited = this._tableEdited();
     const saved = edited ? this.am.scheduler.moveTable : null;
     const started = saved?.from ? this._routingModeDef(saved.from).label : null;
-    out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))} ${sourceTag(s?.mode?.source)} ${dim('· m presets · r restore')}`);
+        // A new install's default table is the shipped state: no second "default" after its name.
+    const modeTag = this._newInstall() && !edited ? '' : ` ${sourceTag(s?.mode?.source)}`;
+    out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))}${modeTag} ${dim('· m presets · r restore')}`);
     const finish = () => {
       const fit = (l) => truncLine(l, W);
       return [out.map(fit), hint.map(fit)];
@@ -3050,7 +3066,7 @@ export class TUI {
     const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
     const sticky = s.mode.value === 'sticky';
     const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())} ${sourceTag(s.mode.source)}`, W));
+    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())}${this._newInstall() && !savedTable ? '' : ` ${sourceTag(s.mode.source)}`}`, W));
     if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
       out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
         + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
