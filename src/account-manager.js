@@ -931,6 +931,9 @@ export class AccountManager {
     // 5-hour readings at dispatch and during replies on this pool's own accounts (design
     // stage 6): anonymous counts, last 24 h, in getStatus().quotaObservations.
     this.quotaObservations = new QuotaObservations();
+    // Live leases carrying a snapshot, by account: the reply's own first quota write sets
+    // each one's baseline. Emptied at release, so it never outgrows what is in flight.
+    this._quotaObsLeases = new Map();
     this.perPerson = new PerPersonRouter({
       getAccounts: () => this.accounts,
       seedUse: () => new Map([...this.callerWindowStats()].map(([n, w]) => [n, w?.d7?.req || 0])),
@@ -1030,6 +1033,7 @@ export class AccountManager {
     // next turn is balanced fresh.
     this.conversationLastAccount = new Map();
     this.conversationProvider = new Map();
+    this.conversationOrigin = new Map();   // key -> the provider a chat belongs to (move-over table)
     this.pendingSessionProviders = new Map();
     this.sessionProviderDrain = false;
     this.nativeCodexConversationOwners = new Map();
@@ -1430,6 +1434,14 @@ export class AccountManager {
     lease.quotaObs = !account.remote && isInference(requestInfo)
       ? this.quotaObservations.dispatch(accountFamily(account), fiveHourReading(account), this._pausePointFor(account), requestInfo.now ?? Date.now())
       : null;
+    if (lease.quotaObs) {
+      // A failover's earlier attempt left its own first-byte stamp on the shared request:
+      // this lease's reply has started only once that stamp changes.
+      lease.quotaObsFirstByteBefore = requestInfo._firstUpstreamByteAt ?? null;
+      let live = this._quotaObsLeases.get(account);
+      if (!live) this._quotaObsLeases.set(account, live = new Set());
+      live.add(lease);
+    }
     if (isClaudeAccount(account) && !account.remote) {
       account.lastAdaptiveLeaseSeq = lease.seq;
       this._cancelPendingRefusal(account);
@@ -1979,6 +1991,8 @@ export class AccountManager {
     // Book the dispatch's reading beside the reading now (design stage 6). A bounced or
     // link-faulted lease never reached the account, so it books nothing. Booked once.
     if (lease.quotaObs) {
+      const live = this._quotaObsLeases.get(account);
+      if (live) { live.delete(lease); if (!live.size) this._quotaObsLeases.delete(account); }
       if (!outcome.bounced && !outcome.linkFault && !outcome.neutral) {
         this.quotaObservations.book(lease.quotaObs, fiveHourReading(account), Date.now());
       }
@@ -4024,6 +4038,7 @@ export class AccountManager {
     for (const weeklyOptions of weeklyPasses) {
       if (placement) placement.candidates.length = 0;
       const ppCands = ppCtx ? [] : null;
+      const orderCands = (this.scheduler.localFirst || this.scheduler.orderedChoice) ? [] : null;
       best = null;
       bestScore = Infinity;
       bestPriority = Infinity;
@@ -4069,6 +4084,7 @@ export class AccountManager {
         }
         if (placement) placement.candidates.push({ account, priority, score });
         if (ppCands) ppCands.push({ account, priority, score, critUnlock });
+        if (orderCands) orderCands.push({ account, priority, score, critUnlock });
         if (priority < bestPriority || (priority === bestPriority && score < bestScore)) {
           bestPriority = priority;
           bestScore = score;
@@ -4151,42 +4167,36 @@ export class AccountManager {
 
       // MAC BEFORE CLOUD (design 5.2, scheduler.localFirst — off by default): among the
       // candidates this pass accepted, a local account beats a cloud copy of the same
-      // provider in the same priority tier.
-      if (this.scheduler.localFirst && best?.remote) {
-        const local = (ppCands || []).find(c => !c.account.remote && accountFamily(c.account) === accountFamily(best) && c.priority === bestPriority);
-        if (local) { best = local.account; bestScore = local.score; }
+      // provider in the same priority tier. Never against the chat's warm holder or the home
+      // return just chose: keeping the chat on its account comes first (design 5, step 1).
+      const keptHere = (holdCand && best === holdCand.account) || (home && requestInfo.returnedHome && best?.name === home.name);
+      const swapTo = (cand, why) => {
+        best = cand.account; bestPriority = cand.priority; bestScore = cand.score;
+        if (cand.critUnlock) bestUnlockMap.set(best.name, cand.critUnlock); else bestUnlockMap.delete(best.name);
+        if (requestInfo.returnedHome && requestInfo.returnedHome.name !== best.name) requestInfo.returnedHome = null;
+        requestInfo._moveWhy = why;
+      };
+      if (orderCands && this.scheduler.localFirst && best?.remote && !keptHere) {
+        const local = orderCands.find(c => !c.account.remote && accountFamily(c.account) === accountFamily(best) && c.priority === bestPriority);
+        if (local) swapTo(local, 'mac-first');
       }
 
-      // ORDER OF CHOICE (design 5, scheduler.orderedChoice — off by default): the chat's
-      // current account, then this person's own accounts, outrank the provider order. A cell
-      // that is Never still bars a cross-provider pick: that was decided in
-      // _isRequestCompatible, so every account listed here is one the table allows. With the
-      // switch off this block does not run, and the mode's order decides as today.
-      if (this.scheduler.orderedChoice && best) {
+      // ORDER OF CHOICE (design 5, scheduler.orderedChoice — off by default): inside the chat's
+      // OWN provider, its current account and then this person's own accounts outrank the
+      // provider order. Across providers the table and the mode decide, as without the switch,
+      // so a chat that moved under Anytime is not held on the other provider.
+      if (orderCands && this.scheduler.orderedChoice && best && !(home && requestInfo.returnedHome)) {
+        const origin = this._chatProvider(requestInfo);
         const key = this._affinityKey(requestInfo);
         const heldName = key ? this.conversationLastAccount.get(key) : null;
-        const ownerOf = a => (ppCtx ? this.perPerson.routingOwnerOf(a.name) : null);
         const rank = (a) => {
-          if (heldName === a.name) return 0;                       // the chat's current account
-          if (!a.remote && ownerOf(a) === ppCtx?.person) return 1; // this person's own account
-          if (!a.remote && this._holdsRequest(a, requestInfo)) return 0;
+          if (accountFamily(a) !== origin) return null;
+          if (a.name === heldName) return 0;
+          if (!a.remote && ppCtx && this.perPerson.routingOwnerOf(a.name) === ppCtx.person) return 1;
           return null;
         };
-        const ordered = [];
-        for (const account of this.accounts) {
-          if (excludedIndexes.has(account.index)) continue;
-          if (!this._matchesRequest(account, profile, requestInfo)) continue;
-          if (!this._isAvailable(account, { ...weeklyOptions, model: this._availabilityModel(account, requestInfo), now })) continue;
-          const r = rank(account);
-          if (r == null) continue;
-          if ((this._softCooling(account, now) || this._providerRowDeep(account, requestInfo)) && !this._holdsRequest(account, requestInfo)) continue;
-          ordered.push({ account, r });
-        }
-        const pick = ordered.sort((x, y) => x.r - y.r)[0];
-        if (pick && pick.account !== best) {
-          best = pick.account;
-          requestInfo._moveWhy = 'ordered-choice';
-        }
+        const pick = orderCands.map(c => ({ c, r: rank(c.account) })).filter(x => x.r != null).sort((x, y) => x.r - y.r)[0];
+        if (pick && pick.c.account !== best) swapTo(pick.c, 'ordered-choice');
       }
 
       // PER-PERSON STEP (owner 2026-12-10): a separate step AFTER the loop, the return home
@@ -4435,8 +4445,10 @@ export class AccountManager {
 
   expirePin(now = Date.now()) {
     if (this.pinExpiresAt == null || now < this.pinExpiresAt) return false;
-    this.setRoutingMode('automatic');
+    // Which pin ended, so a caller clears its saved copy only if it is still that pin.
+    this.lastPinEnded = { at: now, account: this.preferredAccountName, expiresAt: this.pinExpiresAt };
     this.lastPinEndedAt = now;
+    this.setRoutingMode('automatic');
     return true;
   }
 
@@ -5148,14 +5160,21 @@ export class AccountManager {
   _chatProvider(requestInfo = {}) {
     // A linked pool that sent the pin knows the whole chat: its answer wins on this pool.
     if (requestInfo.linkOrigin) return requestInfo.linkOrigin;
-    // A real refusal by Claude moves the chat to its provider for good (design 3.1).
     const refusal = this._effectiveIncompatible(requestInfo);
     if (refusal.incompatible && (refusal.homeProvider === 'zai' || refusal.homeProvider === 'kimi')) return refusal.homeProvider;
     const key = this._providerConversationKey(requestInfo);
-    const served = key && this.conversationProvider.get(key);
-    if (served) return served;
+    const recorded = key && this.conversationOrigin.get(key);
+    if (recorded) return recorded;
+    return this._requestedProvider(requestInfo);
+  }
+
+  /** The provider a request itself names: a real refusal's home, a named provider, a Codex
+   *  profile, else Claude. Never the account that serves it. */
+  _requestedProvider(requestInfo = {}) {
+    const refusal = this._effectiveIncompatible(requestInfo);
+    if (refusal.incompatible && (refusal.homeProvider === 'zai' || refusal.homeProvider === 'kimi')) return refusal.homeProvider;
     if (requestInfo.onlyProvider) return requestInfo.onlyProvider;
-    if ((requestInfo.profile || '') === 'codex') return 'codex';
+    if ((requestInfo.profile || '') === 'codex' || requestInfo.nativeCodexClient) return 'codex';
     return 'claude';
   }
 
@@ -5423,7 +5442,15 @@ export class AccountManager {
   _isRequestCompatible(account, profile, requestInfo = {}) {
     const family = accountFamily(account);
     const table = this._movePolicy(account);
-    if (table && !this._moveAllowed(table, family, requestInfo)) return false;
+    if (table) {
+      const refused = this._effectiveIncompatible(requestInfo);
+      const unknownHome = refused.incompatible && !refused.homeProvider && account.type === 'provider';
+      if (!unknownHome && !this._moveAllowed(table, family, requestInfo)) {
+        // A table refusal is about this chat, never the row: a linked pool must not cool it.
+        if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) requestInfo.pinRefusal ??= 'ineligible';
+        return false;
+      }
+    }
     const pinnedFamily = table ? null : this.pinnedSessionProvider(requestInfo);
     const only = pinnedFamily === 'codex' ? pinnedFamily : requestInfo.onlyProvider || (requestInfo.pinAccount ? null : pinnedFamily);
     if (only && family !== only) return false;
@@ -5548,6 +5575,7 @@ export class AccountManager {
           && !(ri.pinAccount != null && a.remote)
           && this._matchesRequest(a, ri.profile || 'claude', probe)
           && !this._recentlyRefusedBusy(a, scan.now)
+          && (ri.pinAccount == null || (a.inFlight || 0) < this.pinDepthLimit(a, scan.now))
           // A provider kept for last resort (weekly critical) counts as out, as the mode
           // ladders always treated it: its first pass admits healthy and reserve rows only.
           && this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false,
@@ -6118,11 +6146,13 @@ export class AccountManager {
     // at the first deliverable payload.
     const providerKey = accountFamily(account);
     const providerKeyForConversation = this._providerConversationKey(requestInfo);
+    // The provider the chat BELONGS to (design 3.1), recorded once from the request itself,
+    // never from the account that served it: a detour does not change it.
+    if (providerKeyForConversation && !this.conversationOrigin.has(providerKeyForConversation)) {
+      lruSet(this.conversationOrigin, providerKeyForConversation, this._requestedProvider(requestInfo));
+    }
     if (providerKeyForConversation && !this.conversationProvider.has(providerKeyForConversation)) {
-      // With a table in force the record is the chat's own provider (design 3.1: a detour
-      // grants nothing); without one it is the family that served, exactly as before.
-      const origin = this._moveTable() || this._movePolicy(account) ? this._chatProvider(requestInfo) : providerKey;
-      lruSet(this.conversationProvider, providerKeyForConversation, origin);
+      lruSet(this.conversationProvider, providerKeyForConversation, providerKey);
     }
     const key = this._affinityKey(requestInfo);
     const prev = key ? this.conversationLastAccount.get(key) : undefined;
@@ -6150,7 +6180,7 @@ export class AccountManager {
    *  served within the cache window). A one-shot retry-same onto ANOTHER account (D3)
    *  keeps its own scoring. Availability and release gates are checked per pass. */
   _claudeWarmHolder(requestInfo = {}) {
-    if (!this.scheduler.claudeWarmHold || this.scheduler.routingMode === 'sticky') return null;
+    if (!this.scheduler.claudeWarmHold || (this.scheduler.routingMode === 'sticky' && !this._moveTable())) return null;
     // TERMINAL-WIDE KEY IS NOT A CONVERSATION (red team F2, 2026-11-19): when identity
     // is degraded _affinityKey falls back to the per-terminal sessionKey, and "warm"
     // would mean "this terminal was served anything in the last hour" — pinning every
@@ -6380,7 +6410,7 @@ export class AccountManager {
     // applies in sticky mode too: pulling the turn back to that account IS the intent,
     // for exactly one acquire.
     const retrySame = requestInfo.retrySameAccountName != null && requestInfo.retrySameAccountName === account.name;
-    if (base <= 0 || (this.scheduler.routingMode === 'sticky' && !retrySame)) return 0;
+    if (base <= 0 || (this.scheduler.routingMode === 'sticky' && !this._moveTable() && !retrySame)) return 0;
     if (!retrySame) {
       const key = this._affinityKey(requestInfo);
       const holder = key ? (holderName ?? this.conversationLastAccount.get(key)) : null;
@@ -7134,6 +7164,7 @@ export class AccountManager {
         q.unified5hReset = usage.fiveHour.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.fiveHour.resetAt);
       }
+      this._noteFiveHourReading(account);
     }
     if (usage.sevenDay) {
       if (usage.sevenDay.utilization != null) q.unified7d = clamp01(usage.sevenDay.utilization);
@@ -7282,6 +7313,8 @@ export class AccountManager {
       modelBuckets: parsed.modelBuckets,
       modelFiveHourBuckets: parsed.modelFiveHourBuckets,
     }, { sentAt, partial: true });
+    // The reply's own quota write also when it carried no 5-hour meter.
+    this._noteFiveHourReading(account);
   }
 
   /**
@@ -7533,6 +7566,7 @@ export class AccountManager {
         q.providerSesReset = usage.ses.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.ses.resetAt);
       }
+      this._noteFiveHourReading(account);
     }
     if (usage.wk) {
       if (sameZaiWindow(q.zaiWeekRedeemedUntil, usage.wk.resetAt)) q.providerWk = null;
@@ -7583,6 +7617,28 @@ export class AccountManager {
   _noteAccountResponse(account) {
     account.usage.totalRequests++;
     account.usage.lastUsed = new Date().toISOString();
+  }
+
+  /** Called by every writer that stores a 5-hour utilization. Stamps the reading's own time
+   *  only when the VALUE changed (a reply that repeats the same number refreshes nothing),
+   *  and hands each live reply on the account its baseline: the first reading its own
+   *  response applied, taken after its first upstream byte (design stage 6). */
+  _noteFiveHourReading(account, when = Date.now()) {
+    const q = account.quota;
+    const value = account.type === 'provider' ? q.providerSes : q.unified5h;
+    // A number that differs from the last one stamped. A cleared value (null) is no reading.
+    if (Number.isFinite(value) && q.fiveHourReadValue !== value) {
+      q.fiveHourReadValue = value;
+      q.fiveHourReadAt = when;
+    }
+    const live = this._quotaObsLeases?.get(account);
+    if (!live) return;
+    const reading = fiveHourReading(account);
+    for (const lease of live) {
+      const firstByteAt = lease.requestInfo?._firstUpstreamByteAt;
+      if (!(Number.isFinite(firstByteAt) && firstByteAt !== lease.quotaObsFirstByteBefore)) continue;
+      this.quotaObservations.setBaseline(lease.quotaObs, reading, firstByteAt);
+    }
   }
 
   /**
@@ -7656,6 +7712,9 @@ export class AccountManager {
     const r5h = headers['anthropic-ratelimit-unified-5h-reset'];
     const r7d = headers['anthropic-ratelimit-unified-7d-reset'];
     if (r5h) account.quota.unified5hReset = parseResetHeader(r5h);
+    // A reply's own quota write, header or not: stamps a changed 5-hour value and sets the
+    // baseline of the reply it belongs to (GLM and Kimi replies carry no 5-hour header).
+    this._noteFiveHourReading(account);
     if (r7d) {
       account.quota.unified7dReset = parseResetHeader(r7d);
       this.observeRoutingQuota(account, 'wk', { utilization: u7d, resetAt: account.quota.unified7dReset });
@@ -8960,6 +9019,9 @@ export class AccountManager {
       account.capUtilization = _sanitizeCap(acctData.capUtilization, account.name);
       account.capMode = _capMode(acctData.capMode ?? account.capMode, account.capUtilization, account.name);
     }
+    // The account's own 5-hour pause point, by the same guard: config load and the restore
+    // path carry it (null = none); the header path omits it and never clears it.
+    if (acctData.sessionThreshold !== undefined) account.sessionThreshold = sessionThresholdOf(acctData);
     if (account.status === 'error' && changed) {
       account.status = 'active';
       account.lastError = null;
@@ -9002,6 +9064,8 @@ export class AccountManager {
         // the restart AND the next `cc all` header re-send (the upsert guard).
         capUtilization: a.capUtilization ?? null,
         capMode: a.capMode ?? null,
+        // And the account's own 5-hour pause point (null = the pool default).
+        sessionThreshold: a.sessionThreshold ?? null,
       }));
   }
 
@@ -9091,6 +9155,9 @@ export class AccountManager {
         // An explicitly-disabled provider in config stays benched across restarts —
         // a second GLM account you keep configured but off (a teammate's, a spare).
         enabled: entry.enabled !== false,
+        // Config is the source of truth for a config provider's own pause point: an entry
+        // without one (or with an invalid one) is set back to the pool default.
+        sessionThreshold: sessionThresholdOf(entry),
       });
       if (!entry.token) {
         const a = this.accounts.find(a => a.name === entry.name);
@@ -9117,6 +9184,8 @@ export class AccountManager {
         modelMap: a.modelMap,
         model: a.model,
         enabled: a.enabled !== false,
+        // Carried so adding ONE provider (which reloads this whole list) keeps the others'.
+        ...(a.sessionThreshold != null ? { sessionThreshold: a.sessionThreshold } : {}),
         ...(a.secretName ? { secretName: a.secretName } : {}),
       }));
   }
@@ -9851,7 +9920,7 @@ export class AccountManager {
 
   getStatus() {
     const now = Date.now();
-    this.expirePin(now);
+    const pinOver = this.pinExpiresAt != null && now >= this.pinExpiresAt;
     const ownership = new Map();
     const owns = (a, c) => {
       if (!ownership.has(a)) ownership.set(a, this._reportOwner(a, a.name, { exporting: true }));
@@ -9896,9 +9965,9 @@ export class AccountManager {
       // cloud's values as `cloud` instead of guessing (routing-settings stage 1).
       routingSettings: this.routingSettings(),
       routing: {
-        mode: this.routingMode,
-        preferredAccount: this.preferredAccountName,
-        ...(this.pinExpiresAt != null ? { pinExpiresAt: this.pinExpiresAt } : {}),
+        mode: pinOver ? 'automatic' : this.routingMode,
+        preferredAccount: pinOver ? null : this.preferredAccountName,
+        ...(this.pinExpiresAt != null && !pinOver ? { pinExpiresAt: this.pinExpiresAt } : {}),
         crossProviderFallbackPolicy: this._crossProviderFallbackPolicy(),
       },
       accounts: this.accounts.map(a => ({

@@ -74,13 +74,17 @@ const RISE_BUCKETS = [['none', 0], ['upTo1', 0.01], ['upTo3', 0.03], ['upTo5', 0
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
 /** The 5-hour reading of one account as it stands: utilization, its window's reset stamp and
- *  when the reading was taken (the later of the last header and the last probe). Reads only. */
+ *  when that VALUE was taken: `fiveHourReadAt`, stamped by the pool's own quota writers only
+ *  when the 5-hour number itself changed. A header or probe that repeats the same number, or
+ *  carries no 5-hour meter, leaves it alone, so it never makes an old reading look new. A
+ *  reading this pool never stamped (restored from before the stamp existed) has no time.
+ *  Reads only. */
 export function fiveHourReading(account) {
   const q = account?.quota || {};
   const provider = account?.type === 'provider';
   const util = provider ? q.providerSes : q.unified5h;
   const resetAt = provider ? q.providerSesReset : q.unified5hReset;
-  const at = Math.max(Number(q.lastHeaderQuotaAt) || 0, Number(q.lastProbeOkAt) || 0);
+  const at = Number(q.fiveHourReadAt) || 0;
   return {
     util: typeof util === 'number' && Number.isFinite(util) ? clamp01(util) : null,
     resetAt: typeof resetAt === 'number' && Number.isFinite(resetAt) ? resetAt : null,
@@ -98,6 +102,7 @@ const emptyCounts = () => ({
   rise: { none: 0, upTo1: 0, upTo3: 0, upTo5: 0, over5: 0 },
   crossedDuringReply: 0,
   noReadingAtRelease: 0,
+  noReplyBaseline: 0,
 });
 
 const addCounts = (into, from) => {
@@ -118,9 +123,21 @@ export class QuotaObservations {
   }
 
   /** The snapshot to keep on a lease at dispatch: numbers and the family only. */
+  /** The snapshot to keep on a lease at dispatch: numbers and the family only. `util` is
+   *  the reading ADMISSION saw; the reply's own first reading is set on it later as
+   *  `base` (see setBaseline), and "during the reply" is measured from that. */
   dispatch(family, reading, pausePoint, now = Date.now()) {
     if (!FAMILIES.has(family) || !(Number.isFinite(pausePoint) && pausePoint > 0)) return null;
-    return { family, util: reading?.util ?? null, resetAt: reading?.resetAt ?? null, at: reading?.at ?? null, pause: pausePoint, t0: now };
+    return { family, util: reading?.util ?? null, resetAt: reading?.resetAt ?? null, at: reading?.at ?? null, pause: pausePoint, t0: now, base: null };
+  }
+
+  /** The reply's own first reading (the first quota write of the lease that serves it, which
+   *  the proxy applies right after the first upstream byte). Taken once per snapshot: the
+   *  admission-time headers a reply carries describe the window BEFORE this reply, so they
+   *  are where the reply starts, not a reading taken while it ran. */
+  setBaseline(snap, reading, firstByteAt) {
+    if (!snap || snap.base || !Number.isFinite(firstByteAt)) return;
+    snap.base = { util: reading?.util ?? null, resetAt: reading?.resetAt ?? null, at: reading?.at ?? null, firstByteAt };
   }
 
   /** Book one finished dispatch: its snapshot and the reading as it stands at release. Each
@@ -139,19 +156,25 @@ export class QuotaObservations {
       const age = Math.max(0, snap.t0 - snap.at);
       c.readingAge[AGE_BUCKETS.find(([, max]) => age < max)[0]]++;
     }
-    // The reading must have been taken DURING the reply, not merely after the last reading
-    // dispatch saw: a poll taken before dispatch and delivered late is not a new reading
-    // during the reply. A missing stamp or one exactly at dispatch proves nothing either.
-    if (!(Number.isFinite(end?.at) && end.at > snap.t0)) return;
+    // "During the reply" is measured from the reply's own first reading (base), and only for
+    // a reading TAKEN after both the first upstream byte and that baseline. Without a
+    // baseline the proxy applied no quota write for this reply (no first byte, a refusal
+    // before any header), so nothing can be said about it: counted apart, never as "no new
+    // reading". Measuring from dispatch instead counted the reply's own admission-time
+    // headers as a reading taken during it.
+    if (!snap.base) { c.noReplyBaseline++; return; }
+    const b = snap.base;
+    const since = Math.max(snap.t0, Number.isFinite(b.at) ? b.at : -Infinity, Number.isFinite(b.firstByteAt) ? b.firstByteAt : -Infinity);
+    if (!(Number.isFinite(end?.at) && end.at > since)) return;
     if (end.util == null) { c.noReadingAtRelease++; return; }
     c.newReadingDuringReply++;
-    const rolled = snap.resetAt != null && end.resetAt != null && Math.abs(end.resetAt - snap.resetAt) > WINDOW_MOVE_MS;
+    const rolled = b.resetAt != null && end.resetAt != null && Math.abs(end.resetAt - b.resetAt) > WINDOW_MOVE_MS;
     if (rolled) { c.windowRolled++; return; }
-    if (snap.util == null) return;
-    const rise = end.util - snap.util;
+    if (b.util == null) return;
+    const rise = end.util - b.util;
     // A hair of slack so float noise (0.92 − 0.88 = 0.04000000000000004) never flips a bucket.
     c.rise[RISE_BUCKETS.find(([, max]) => rise <= max + 1e-9)[0]]++;
-    if (snap.util < snap.pause && end.util >= snap.pause) c.crossedDuringReply++;
+    if (b.util < snap.pause && end.util >= snap.pause) c.crossedDuringReply++;
   }
 
   _bucket(family, now) {

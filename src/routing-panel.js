@@ -59,6 +59,17 @@ export function wrap(text, w = 78, indent = ' ') {
   if (line) out.push(line);
   return out.map(l => `${indent}${dim(l)}`);
 }
+/** A window of at most `max` rows around the cursor, with how many are hidden each side.
+ *  `row(item, index)` renders one; the lists never run past a short terminal. */
+export function listWindow(items, pick, max, row) {
+  const n = items.length;
+  if (!(max >= 1) || n <= max) return items.map(row);
+  const start = Math.max(0, Math.min(n - max, pick - Math.floor(max / 2)));
+  const out = items.slice(start, start + max).map((it, i) => row(it, start + i));
+  if (start > 0) out.unshift(` ${dim(`↑ ${start} more`)}`);
+  if (start + max < n) out.push(` ${dim(`↓ ${n - start - max} more`)}`);
+  return out;
+}
 const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
 const title = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
 
@@ -118,17 +129,19 @@ export const SWITCHES = [
     help: 'The chat\'s current account and each person\'s own accounts outrank the provider order.' },
   { id: 'localFirst', label: 'Use this Mac\'s accounts before cloud',
     help: 'When a local and a cloud account can both serve, the local one wins.' },
-  { id: 'wideBusyWait', label: 'Wait for a busy account on every account type',
-    help: 'Today only a warm Claude chat on a cloud account waits. This extends the wait to all.' },
+  { id: 'wideBusyWait', label: 'Wait for a busy cloud account: any chat already on it, any size',
+    help: 'A chat already on a busy cloud account waits for it, whatever its size. Today only a large warm Claude chat does. Accounts on this Mac do not wait yet.' },
 ];
 
 export const PEAK_FAMILIES = ['claude', 'zai', 'kimi', 'codex'];
 
 /** The pin banner, on every screen: `Pinned to <account> · ends 15:40 · 39m left`. A pin
- *  saved before pins had an end has none; it ends when the pool restarts (design 8.4). */
-export function pinBanner({ account, endAt }, now = Date.now(), unpinKey = true) {
-  const end = endAt != null ? `ends ${clock(endAt)} · ${remaining(endAt - now)} left` : 'ends when the pool restarts';
-  return ` ${yellow(`Pinned to ${account}`)} ${dim(`· ${end}`)}${unpinKey ? `${dim(' · ')}${bold('a')} Unpin` : ''}`;
+ *  saved before pins had an end has none; it shows `no end set` and a restart keeps it. */
+export function pinBanner({ account, endAt }, now = Date.now(), where = 'routing') {
+  const end = endAt != null ? `ends ${clock(endAt)} · ${remaining(endAt - now)} left` : 'no end set';
+  // `a` unpins only on the routing screen; elsewhere it opens Accounts.
+  const how = where === 'routing' ? `${bold('a')} Unpin` : `${bold('m')} then ${bold('a')} to unpin`;
+  return ` ${yellow(`Pinned to ${account}`)} ${dim(`· ${end}`)}${dim(' · ')}${how}`;
 }
 
 /** The move-over table, the cursor cell in brackets. */
@@ -186,11 +199,11 @@ export function presetChoiceLines(modes, current, pick, edited) {
 }
 
 /** The pause-point editor. Pick a target, then type a percentage 1-100. */
-export function thresholdLines(targets, st) {
+export function thresholdLines(targets, st, max = 8) {
   const pct = (x) => `${Math.round(x * 100)}%`;
   const out = [` ${bold('5-hour pause point')}`, ...wrap('An account stops taking new chats at this share of its 5-hour window.')];
   if (!st.typing) {
-    targets.forEach((t, i) => out.push(` ${i === st.pick ? cyan('›') : ' '} ${t.label}  ${cyan(pct(t.value))}${t.own ? dim(' · its own') : t.isDefault ? '' : dim(' · default')}`));
+    out.push(...listWindow(targets, st.pick, max, (t, i) => ` ${i === st.pick ? cyan('›') : ' '} ${t.label}  ${cyan(pct(t.value))}${t.own ? dim(' · its own') : t.isDefault ? '' : dim(' · default')}`));
     out.push(` ${dim('up/down choose · Enter type a percentage · Esc back')}`);
     return out;
   }
@@ -201,11 +214,11 @@ export function thresholdLines(targets, st) {
   return out;
 }
 
-export function capLines(accounts, st) {
+export function capLines(accounts, st, max = 8) {
   if (!st.typing) {
     const out = [` ${bold('Usage cap')}  ${dim('this Mac\'s accounts only')}`];
     if (!accounts.length) out.push(` ${dim('No local account to cap. Cloud accounts are capped on the cloud.')}`);
-    accounts.forEach((a, i) => out.push(` ${i === st.pick ? cyan('›') : ' '} ${a.name}${a.cap != null ? dim(`  cap ${Math.round(a.cap * 100)}%`) : ''}`));
+    out.push(...listWindow(accounts, st.pick, max, (a, i) => ` ${i === st.pick ? cyan('›') : ' '} ${a.name}${a.cap != null ? dim(`  cap ${Math.round(a.cap * 100)}%`) : ''}`));
     out.push(` ${dim('up/down choose · Enter type a cap · Esc back')}`);
     return out;
   }
@@ -213,9 +226,9 @@ export function capLines(accounts, st) {
     ` Type: ${cyan(st.buf)}   ${dim('Enter save · Esc cancel')}`];
 }
 
-export function pinAccountLines(accounts, pick) {
+export function pinAccountLines(accounts, pick, max = 8) {
   const out = [` ${bold('Pin one Claude account')}`, ...wrap('It gets every request it can take; the others only cover for it.')];
-  accounts.forEach((a, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${a.name}`));
+  out.push(...listWindow(accounts, pick, max, (a, i) => ` ${i === pick ? cyan('›') : ' '} ${a.name}`));
   out.push(` ${dim('up/down choose · Enter next: how long · Esc cancel')}`);
   return out;
 }

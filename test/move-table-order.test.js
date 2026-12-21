@@ -174,7 +174,7 @@ test('editing one cell leaves the other eleven exactly as the preset had them', 
 });
 
 // ── 3. the order of choice (opt-in) ────────────────────────────────────────────
-test('ordered choice on: a chat stays on its current account across providers when the cell allows', () => {
+test('ordered choice on: the chat\'s current account outranks the provider order', () => {
   const cells = except([['claude', 'zai', 'anytime']]);
   const scheduler = { routingMode: 'prefer-zai', moveTable: tableOf(cells, 'prefer-zai') };
   const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, scheduler);
@@ -312,4 +312,85 @@ test('a GLM chat sent to the cloud reads the GLM row there', async () => {
     assert.ok(seen.length >= 1);
     assert.equal(seen.at(-1), 'zai');
   } finally { await cleanup(); }
+});
+
+// ── 6. findings of the independent review (2026-12-21) ───────────────────────
+test('a status read does not end a pin; it reports it as ended', () => {
+  const am = new AccountManager([oauth('a1'), oauth('a2')], 0.9, {});
+  const end = Date.now() + 50;
+  am.setRoutingMode('preferred', 'a1', end);
+  const real = Date.now;
+  try {
+    Date.now = () => end + 1;
+    const st = am.getStatus();
+    assert.equal(st.routing.mode, 'automatic', 'the status says the pin is over');
+    assert.equal(am.routingMode, 'preferred', 'but reading the status changed nothing');
+    assert.equal(am.preferredAccountName, 'a1');
+    assert.equal(am.expirePin(end + 1), true, 'the routing path ends it');
+    assert.deepEqual(am.lastPinEnded, { at: end + 1, account: 'a1', expiresAt: end }, 'and says which pin ended');
+  } finally { Date.now = real; }
+});
+
+test('a chat Claude refused with no known home may use any provider even where the table says Never', () => {
+  const am = new AccountManager(fleet(['claude', 'zai']), 0.9, { routingMode: 'balance', moveTable: tableOf(except()) });
+  ready(am);
+  const got = turn(am, { anthropicIncompatible: true, homeProvider: null });
+  assert.equal(got, 'zai', 'the refusal overrides the table (design 3.3)');
+});
+
+test('a refused chat with a known home reads that provider\'s row', () => {
+  const am = new AccountManager(fleet(['claude', 'zai', 'kimi']), 0.9, { routingMode: 'balance', moveTable: tableOf(except([['zai', 'kimi', 'when-out']])) });
+  ready(am);
+  spent(am, 'zai');
+  assert.equal(turn(am, { anthropicIncompatible: true, homeProvider: 'zai' }), 'kimi', 'GLM out, GLM → Kimi When out');
+});
+
+test('a detour does not change the provider a chat belongs to', () => {
+  const am = new AccountManager(fleet(['claude', 'zai']), 0.9, { routingMode: 'balance', moveTable: tableOf(except([['claude', 'zai', 'when-out']])) });
+  ready(am);
+  assert.equal(turn(am, { onlyProvider: 'claude' }), 'claude');
+  spent(am, 'claude');
+  assert.equal(turn(am), 'zai', 'the detour');
+  assert.equal(am._chatProvider({ sessionKey: 'chat', affinityKey: 'chat:h' }), 'claude', 'still a Claude chat');
+  assert.equal(am.conversationProvider.get(am._providerConversationKey({ sessionKey: 'chat', affinityKey: 'chat:h' })), 'claude', 'the legacy record keeps its meaning: the family that served first');
+});
+
+test('with a table from the default mode, a Claude chat keeps its warm Claude account', () => {
+  const am = new AccountManager([oauth('a1'), oauth('a2'), glm('g1')], 0.9, { routingMode: 'sticky', moveTable: tableOf(except([['claude', 'zai', 'when-out']]), 'sticky') });
+  ready(am);
+  const first = turn(am, { onlyProvider: 'claude' });
+  assert.equal(first, 'claude');
+  const held = am.conversationLastAccount.get('chat:h');
+  const other = am.accounts.find(a => familyOf(a) === 'claude' && a.name !== held);
+  // the other Claude account is idle and the held one carries some load: the score alone would move the chat
+  const h = am.accounts.find(a => a.name === held);
+  h.inFlight = 2; h.activeWeight = 20; other.inFlight = 0;
+  turn(am);
+  assert.equal(am.conversationLastAccount.get('chat:h'), held, 'the chat stays on its warm account inside Claude');
+});
+
+test('a cloud pin refused by the cloud\'s table is refused as ineligible, never as unavailable', () => {
+  // On the cloud: Claude → GLM When out, and a Claude row with room. A linked pin to a GLM row
+  // for a Claude chat is refused per chat, so the Mac does not cool the GLM row for everyone.
+  const am = new AccountManager([oauth('c1'), glm('g1')], 0.9, { routingMode: 'balance', moveTable: tableOf(except([['claude', 'zai', 'when-out']])) });
+  ready(am);
+  const ri = { sessionKey: 's', affinityKey: 's:h', profile: 'all', path: '/v1/messages', model: 'claude-opus-5-5', pinAccount: 'g1', linkOrigin: 'claude', now: Date.now() };
+  const lease = quiet(() => am.acquireAccount(ri));
+  assert.equal(lease, null, 'Claude still has room on the cloud, so the move is not open');
+  assert.equal(ri.pinRefusal, 'ineligible');
+  // the same pin once Claude is out on the cloud is served
+  spent(am, 'claude');
+  const ri2 = { ...ri, pinRefusal: undefined };
+  const served = quiet(() => am.acquireAccount(ri2));
+  assert.equal(served?.account?.name, 'g1');
+});
+
+test('the order steps never pull a chat off its warm holder or home', () => {
+  const am = new AccountManager([oauth('a1'), oauth('a2')], 0.9, { routingMode: 'balance', localFirst: true, orderedChoice: true });
+  ready(am);
+  const first = turn(am);
+  const held = am.conversationLastAccount.get('chat:h');
+  for (let i = 0; i < 3; i++) turn(am);
+  assert.equal(am.conversationLastAccount.get('chat:h'), held, 'the chat stays where it is warm');
+  assert.equal(first, 'claude');
 });

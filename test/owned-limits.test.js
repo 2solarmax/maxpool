@@ -409,12 +409,16 @@ const inference = { profile: 'all', modelRequest: true, _service: {} };
 const SCORING = { routingMode: 'balance', crossProviderFallbackPolicy: 'when-exhausted' };
 const scoringManager = (accounts, cutoff = 0.9, options = {}) => manager(accounts, cutoff, { ...SCORING, ...options });
 
-test('fiveHourReading: utilization, reset and reading time for a Claude row and a provider row; null when absent', () => {
+test('fiveHourReading: utilization, reset and the time the 5-hour VALUE was taken; null when absent', () => {
   const am = manager([claude('c'), glm('g')]);
   const [c, g] = am.accounts;
   assert.deepEqual(fiveHourReading(c), { util: null, resetAt: null, at: null }, 'no reading at all');
-  read5h(c, 0.7, 2 * H); c.quota.lastHeaderQuotaAt = clock.now - 30_000; c.quota.lastProbeOkAt = clock.now - 5000;
-  assert.deepEqual(fiveHourReading(c), { util: 0.7, resetAt: clock.now + 2 * H, at: clock.now - 5000 }, 'the later of header and probe is when the reading was taken');
+  read5h(c, 0.7, 2 * H); c.quota.fiveHourReadAt = clock.now - 5000;
+  assert.deepEqual(fiveHourReading(c), { util: 0.7, resetAt: clock.now + 2 * H, at: clock.now - 5000 });
+  c.quota.lastHeaderQuotaAt = clock.now; c.quota.lastProbeOkAt = clock.now;
+  assert.equal(fiveHourReading(c).at, clock.now - 5000, 'a later header or probe that left the number as it was does not make it newer');
+  delete c.quota.fiveHourReadAt;
+  assert.equal(fiveHourReading(c).at, null, 'a value this pool never stamped has no time (no stand-in from header or probe times)');
   read5h(g, 0.4);
   assert.equal(fiveHourReading(g).util, 0.4);
   read5h(c, 1.2);
@@ -469,62 +473,86 @@ test('freshness: reading age buckets, unknown when the reading has no time', () 
   assert.deepEqual(q.summary(now).total.readingAge, { under1m: 2, under5m: 2, under30m: 2, older: 1, unknown: 1 });
 });
 
-test('crossing: a new reading during the reply, the window rolling, and the rise from dispatch to release', () => {
+// A finished reply in pure form: dispatched at `now` with the reading admission saw, its own
+// first quota write (the baseline) at first byte, and the reading as it stands at release.
+function reply(q, { now = MONDAY_10_UTC, admitted = 0.5, admittedAt = MONDAY_10_UTC - 10_000, own, ownAt, firstByteAt = MONDAY_10_UTC + 100, resetAt = MONDAY_10_UTC + 3 * H, ownResetAt, end }) {
+  const snap = q.dispatch('claude', { util: admitted, resetAt, at: admittedAt }, 0.9, now);
+  if (own !== undefined) q.setBaseline(snap, { util: own, resetAt: ownResetAt ?? resetAt, at: ownAt ?? firstByteAt }, firstByteAt);
+  q.book(snap, end, now + 30_000);
+}
+
+test('crossing: a new reading during the reply, the window rolling, and the rise from the reply\'s own first reading', () => {
   const q = new QuotaObservations();
   const now = MONDAY_10_UTC;
-  const snap = (util, at) => q.dispatch('claude', { util, resetAt: now + 3 * H, at: at ?? now - 10_000 }, 0.9, now);
+  const later = (util, resetAt = now + 3 * H) => ({ util, resetAt, at: now + 20_000 });
   // Rose 4 points during the reply, still under the point.
-  q.book(snap(0.80), { util: 0.84, resetAt: now + 3 * H, at: now + 20_000 }, now + 30_000);
+  reply(q, { own: 0.80, end: later(0.84) });
   // Crossed the point while the reply ran (4 points: 88 → 92).
-  q.book(snap(0.88), { util: 0.92, resetAt: now + 3 * H, at: now + 20_000 }, now + 30_000);
+  reply(q, { own: 0.88, end: later(0.92) });
   // Rose 6 points and crossed: more than five.
-  q.book(snap(0.85), { util: 0.91, resetAt: now + 3 * H, at: now + 20_000 }, now + 30_000);
+  reply(q, { own: 0.85, end: later(0.91) });
   // The 5-hour window rolled: a new reading, not a rise.
-  q.book(snap(0.70), { util: 0.02, resetAt: now + 8 * H, at: now + 20_000 }, now + 30_000);
-  // Reading unchanged in value but taken again later: a new reading, no rise.
-  q.book(snap(0.50), { util: 0.50, resetAt: now + 3 * H, at: now + 20_000 }, now + 30_000);
+  reply(q, { own: 0.70, end: later(0.02, now + 8 * H) });
+  // A new reading of the same value: a new reading, no rise.
+  reply(q, { own: 0.50, end: later(0.50) });
   // Reading at release missing: counted as such.
-  q.book(snap(0.60), { util: null, resetAt: null, at: now + 20_000 }, now + 30_000);
+  reply(q, { own: 0.60, end: { util: null, resetAt: null, at: now + 20_000 } });
   const t = q.summary(now).total;
   assert.equal(t.newReadingDuringReply, 5, 'every fresh reading with a value, the rolled one included; the null one is counted apart');
   assert.equal(t.windowRolled, 1);
   assert.equal(t.crossedDuringReply, 2, 'two replies carried their account across its pause point');
   assert.deepEqual(t.rise, { none: 1, upTo1: 0, upTo3: 0, upTo5: 2, over5: 1 }, 'the rolled window is not a rise; the unchanged reading is a new reading with none');
   assert.equal(t.noReadingAtRelease, 1);
+  assert.equal(t.noReplyBaseline, 0);
 });
 
-test('unknown: a reading with no time at release, or taken before the dispatch, is not a new reading', () => {
-  // One dispatch per case. Each release reading is HIGHER than the one its dispatch saw, so
-  // "newer than the last reading seen" would count every one of them as taken during the reply.
+test('the reply\'s own admission-time reading is its starting point, never a reading during it', () => {
   const now = MONDAY_10_UTC;
-  const run = (end) => {
-    const q = new QuotaObservations();
-    q.book(q.dispatch('claude', { util: 0.5, resetAt: now + H, at: now - 10_000 }, 0.9, now), end, now + 1000);
-    return q.summary(now).total;
-  };
-  let t = run({ util: 0.9, resetAt: now + H, at: null });
-  assert.equal(t.dispatches, 1);
-  assert.equal(t.newReadingDuringReply, 0, 'a release reading with no time of its own proves nothing');
-  assert.equal(t.noReadingAtRelease, 0, 'it has a value: it is not a missing reading either');
+  const total = (args) => { const q = new QuotaObservations(); reply(q, args); return q.summary(now).total; };
+  // Admission saw 86%; the reply's own headers report 92% (this reply's admission put it
+  // over the line). Nothing after that: nothing happened DURING the reply.
+  let t = total({ admitted: 0.86, own: 0.92, end: { util: 0.92, resetAt: now + 3 * H, at: now + 100 } });
+  assert.deepEqual(t.atDispatch, { below: 0, near: 1, atOrPast: 0 }, 'the dispatch counts still describe admission');
+  assert.equal(t.newReadingDuringReply, 0, 'the reply\'s own reading is where it starts');
+  assert.equal(t.crossedDuringReply, 0, 'measured from dispatch this read as a crossing during the reply');
+  // A later reading, from 92% to 95%: a rise of 3 points from the reply's own reading, not 9
+  // from admission, and no crossing (the reply started past the point).
+  t = total({ admitted: 0.86, own: 0.92, end: { util: 0.95, resetAt: now + 3 * H, at: now + 20_000 } });
+  assert.equal(t.newReadingDuringReply, 1);
+  assert.deepEqual(t.rise, { none: 0, upTo1: 0, upTo3: 1, upTo5: 0, over5: 0 });
   assert.equal(t.crossedDuringReply, 0);
-  t = run({ util: 0.9, resetAt: now + H, at: now - 5000 });
-  assert.equal(t.newReadingDuringReply, 0, 'a reading taken BEFORE the dispatch (a late poll) is not a reading during the reply');
-  assert.equal(t.crossedDuringReply, 0, 'so the pause point was already crossed when the chat started, not during it');
-  t = run({ util: 0.9, resetAt: now + H, at: now });
-  assert.equal(t.newReadingDuringReply, 0, 'taken exactly at dispatch: not during');
 });
 
-test('a reading TAKEN during the reply is new, even when the dispatch saw no reading time', () => {
-  // The comparison is against DISPATCH time, never against the previous reading's time.
+test('a reading counts as during the reply only if taken after the first byte and after the reply\'s own reading', () => {
+  const now = MONDAY_10_UTC;
+  const total = (args) => { const q = new QuotaObservations(); reply(q, args); return q.summary(now).total; };
+  const base = { admitted: 0.5, own: 0.5, firstByteAt: now + 1000, ownAt: now + 1000 };
+  assert.equal(total({ ...base, end: { util: 0.95, resetAt: now + 3 * H, at: null } }).newReadingDuringReply, 0, 'no time of its own proves nothing');
+  assert.equal(total({ ...base, end: { util: 0.95, resetAt: now + 3 * H, at: now - 5000 } }).newReadingDuringReply, 0, 'taken before the dispatch (a late poll)');
+  assert.equal(total({ ...base, end: { util: 0.95, resetAt: now + 3 * H, at: now + 500 } }).newReadingDuringReply, 0, 'after dispatch but before the first byte: still admission');
+  assert.equal(total({ ...base, end: { util: 0.95, resetAt: now + 3 * H, at: now + 1000 } }).newReadingDuringReply, 0, 'the reply\'s own reading itself');
+  // An own reading whose number did not move keeps its OLD time: the first byte still bounds.
+  assert.equal(total({ ...base, ownAt: now - 60_000, end: { util: 0.95, resetAt: now + 3 * H, at: now + 500 } }).newReadingDuringReply, 0);
+  const t = total({ ...base, end: { util: 0.95, resetAt: now + 3 * H, at: now + 1001 } });
+  assert.equal(t.newReadingDuringReply, 1, 'taken after both: during the reply');
+  assert.equal(t.crossedDuringReply, 1);
+});
+
+test('a reply with no own reading (no first byte, no quota write) is counted apart, never as quiet', () => {
   const now = MONDAY_10_UTC;
   const q = new QuotaObservations();
-  q.book(q.dispatch('claude', { util: 0.5, resetAt: now + H, at: null }, 0.9, now), { util: 0.9, resetAt: now + H, at: now + 500 }, now + 1000);
-  q.book(q.dispatch('claude', { util: 0.6, resetAt: now + H, at: now - 500 }, 0.9, now), { util: 0.9, resetAt: now + H, at: now + 1500 }, now + 2000);
+  reply(q, { end: { util: 0.95, resetAt: now + 3 * H, at: now + 20_000 } });
   const t = q.summary(now).total;
-  assert.equal(t.dispatches, 2);
-  assert.equal(t.newReadingDuringReply, 2);
-  assert.equal(t.crossedDuringReply, 2);
-  assert.equal(t.rise.upTo5 + t.rise.over5, 2, 'both rises are booked');
+  assert.equal(t.dispatches, 1, 'it was still a dispatch');
+  assert.equal(t.noReplyBaseline, 1);
+  assert.equal(t.newReadingDuringReply, 0);
+  assert.equal(t.crossedDuringReply, 0);
+  const snap = q.dispatch('claude', { util: 0.5 }, 0.9, now);
+  q.setBaseline(snap, { util: 0.6, at: now + 1 }, NaN);
+  assert.equal(snap.base, null, 'a baseline needs a first-byte time');
+  q.setBaseline(snap, { util: 0.6, at: now + 1 }, now + 1);
+  q.setBaseline(snap, { util: 0.7, at: now + 2 }, now + 2);
+  assert.equal(snap.base.util, 0.6, 'the FIRST own reading is the baseline; later ones are readings during the reply');
 });
 
 test('no double count: one lease books once however many times it is released; a bounced or link-faulted lease books nothing', () => quiet(() => {
@@ -645,4 +673,165 @@ test('an unknown family or an unusable pause point records nothing', () => {
   q.book(null, null, now); q.book({ family: 'nope' }, null, now);
   assert.equal(q.summary(now).total.dispatches, 0);
   assert.deepEqual(q.summary(now).families, {});
+});
+
+// ── The 5-hour reading time moves only with the number ───────────────────────────────────
+const H5 = 'anthropic-ratelimit-unified-5h-utilization';
+
+test('fiveHourReadAt moves only when the 5-hour number changes: repeats, weekly-only headers and same-value probes leave it', () => quiet(() => {
+  const am = manager([claude('c'), glm('g')]);
+  const [c, g] = am.accounts;
+  am.updateQuota(0, { [H5]: '0.4' });
+  const first = c.quota.fiveHourReadAt;
+  assert.equal(first, clock.now, 'a first reading is stamped');
+  clock.now += 60_000;
+  am.updateQuota(0, { [H5]: '0.4' });
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.3' });
+  am.applyUsageData(0, { fiveHour: { utilization: 0.4, resetAt: clock.now + H } });
+  assert.equal(c.quota.fiveHourReadAt, first, 'the same number again is not a new reading');
+  assert.equal(c.quota.lastHeaderQuotaAt, clock.now, 'while the header time did move (the old stand-in)');
+  clock.now += 1000;
+  am.updateQuota(0, { [H5]: '0.41' });
+  assert.equal(c.quota.fiveHourReadAt, clock.now, 'a changed number is');
+  am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.2, resetAt: clock.now + H }, wk: null });
+  const gFirst = g.quota.fiveHourReadAt;
+  assert.equal(gFirst, clock.now);
+  clock.now += 30_000;
+  am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.2, resetAt: g.quota.providerSesReset }, wk: null });
+  am.updateQuota(1, {});
+  assert.equal(g.quota.fiveHourReadAt, gFirst, 'a GLM probe of the same number and a header-less GLM reply change nothing');
+}));
+
+// ── Live replies: the baseline is the reply's own first quota write ──────────────────────
+test('a live reply takes its own first quota write as its baseline; another reply\'s later reading is during it', () => quiet(() => {
+  const am = scoringManager([claude('c')]);
+  const [c] = am.accounts;
+  read5h(c, 0.86);
+  const ri = { ...inference, now: clock.now, pinAccount: 'c', onlyProvider: 'claude' };
+  const lease = am.acquireAccount(ri);
+  assert.equal(lease.account, c, 'precondition');
+  clock.now += 2000;
+  ri._firstUpstreamByteAt = clock.now;                 // the proxy stamps the first byte ...
+  am.updateQuota(0, { [H5]: '0.88' });                 // ... then applies this reply's own headers
+  assert.equal(lease.quotaObs.base.util, 0.88);
+  assert.equal(lease.quotaObs.base.firstByteAt, clock.now);
+  clock.now += 20_000;
+  am.updateQuota(0, { [H5]: '0.91' });                 // a concurrent reply's headers while this one streams
+  assert.equal(lease.quotaObs.base.util, 0.88, 'only the first write after the first byte is the baseline');
+  am.releaseAccount(lease, { success: true, status: 200 });
+  const t = am.quotaObservations.summary(clock.now).total;
+  assert.deepEqual(t.atDispatch, { below: 0, near: 1, atOrPast: 0 }, 'admission saw 86%');
+  assert.equal(t.newReadingDuringReply, 1);
+  assert.equal(t.crossedDuringReply, 1, '88% at its own first reading, 91% while it ran');
+  assert.equal(t.rise.upTo3, 1, '3 points from its own reading, not 5 from admission');
+  assert.equal(t.noReplyBaseline, 0);
+}));
+
+test('a reply whose own headers are its only reading shows no crossing during it, even when they crossed the point', () => quiet(() => {
+  const am = scoringManager([claude('c')]);
+  read5h(am.accounts[0], 0.86);
+  const ri = { ...inference, now: clock.now, pinAccount: 'c', onlyProvider: 'claude' };
+  const lease = am.acquireAccount(ri);
+  clock.now += 2000;
+  ri._firstUpstreamByteAt = clock.now;
+  am.updateQuota(0, { [H5]: '0.92' });
+  clock.now += 20_000;
+  am.releaseAccount(lease, { success: true, status: 200 });
+  const t = am.quotaObservations.summary(clock.now).total;
+  assert.equal(t.newReadingDuringReply, 0, 'the reply\'s own admission-time headers are where it starts');
+  assert.equal(t.crossedDuringReply, 0);
+}));
+
+test('no first byte, or a first-byte stamp left by an earlier attempt: the reply has no baseline yet', () => quiet(() => {
+  const am = scoringManager([claude('c'), claude('d')]);
+  read5h(am.accounts[0], 0.5); read5h(am.accounts[1], 0.5);
+  // First attempt, on c: refused before any byte (no first byte at all): counted apart.
+  const ri = { ...inference, now: clock.now, pinAccount: 'c', onlyProvider: 'claude' };
+  let lease = am.acquireAccount(ri);
+  assert.equal(lease.account.name, 'c', 'precondition');
+  clock.now += 1000;
+  am.updateQuota(0, { [H5]: '0.55' });                 // another reply's headers, before this one started
+  assert.equal(lease.quotaObs.base, null);
+  am.releaseAccount(lease, { status: 500, error: 'upstream_error' });
+  assert.equal(am.quotaObservations.summary(clock.now).total.noReplyBaseline, 1);
+  // The failover to d reuses the same request, which still carries a first-byte stamp from
+  // an earlier answer (here: c answered, then the stream broke before the body).
+  ri._firstUpstreamByteAt = clock.now - 500;
+  ri.pinAccount = 'd';
+  lease = am.acquireAccount(ri);
+  assert.equal(lease.account.name, 'd', 'precondition');
+  clock.now += 1000;
+  am.updateQuota(1, { [H5]: '0.57' });
+  assert.equal(lease.quotaObs.base, null, 'the earlier attempt\'s stamp is not this reply\'s first byte');
+  ri._firstUpstreamByteAt = clock.now;
+  am.updateQuota(1, { [H5]: '0.58' });
+  assert.equal(lease.quotaObs.base.util, 0.58, 'this attempt\'s own first byte is');
+  am.releaseAccount(lease, { success: true, status: 200 });
+  assert.equal(am.quotaObservations.summary(clock.now).total.noReplyBaseline, 1, 'unchanged: this one had a baseline');
+  assert.equal(am._quotaObsLeases.size, 0, 'released leases leave no trace on the account');
+}));
+
+test('a GLM reply carries no 5-hour header: its own quota write still sets the baseline, and a probe while it runs is during it', () => quiet(() => {
+  const am = scoringManager([glm('g')]);
+  const [g] = am.accounts;
+  read5h(g, 0.5);
+  const ri = { ...inference, now: clock.now, onlyProvider: 'zai' };
+  const lease = am.acquireAccount(ri);
+  assert.equal(lease.account, g, 'precondition');
+  clock.now += 2000;
+  ri._firstUpstreamByteAt = clock.now;
+  am.updateQuota(0, {});
+  assert.equal(lease.quotaObs.base.util, 0.5);
+  clock.now += 60_000;
+  am.applyProviderUsage(0, { source: 'zai', ses: { utilization: 0.62, resetAt: g.quota.providerSesReset }, wk: null });
+  am.releaseAccount(lease, { success: true, status: 200 });
+  const t = am.quotaObservations.summary(clock.now).families.zai;
+  assert.equal(t.newReadingDuringReply, 1);
+  assert.equal(t.rise.over5, 1);
+  assert.equal(t.crossedDuringReply, 0, 'GLM pauses at 100%');
+}));
+
+// ── A GLM/Kimi pause point survives restart and re-sync ─────────────────────────────────
+test('a config GLM/Kimi pause point survives a re-sync and adding another provider, and leaves when config drops it', () => {
+  const am = manager([claude('c')]);
+  const kimiEntry = { name: 'kimi 1', provider: 'kimi', token: 'k2' };
+  am.loadConfigProviders([{ name: 'glm 1', provider: 'zai', token: 'k1', sessionThreshold: 0.7 }, kimiEntry]);
+  const g = am.accounts.find(a => a.name === 'glm 1');
+  const k = am.accounts.find(a => a.name === 'kimi 1');
+  assert.equal(g.sessionThreshold, 0.7);
+  assert.equal(am._pausePointFor(g), 0.7);
+  assert.equal(k.sessionThreshold, null);
+  assert.equal(am._pausePointFor(k), 1);
+  am.loadConfigProviders([{ name: 'glm 1', provider: 'zai', token: 'k1', sessionThreshold: 0.7 }, kimiEntry]);
+  assert.equal(g.sessionThreshold, 0.7, 're-sync of an existing provider keeps it');
+  am.loadConfigProviders([...am.configProviderEntries(), { name: 'glm 2', provider: 'zai', token: 'k3' }]);
+  assert.equal(am.accounts.find(a => a.name === 'glm 1').sessionThreshold, 0.7, 'adding one provider (the whole list reloads) keeps the others\'');
+  const list = () => [kimiEntry, { name: 'glm 2', provider: 'zai', token: 'k3' }];
+  am.loadConfigProviders([{ name: 'glm 1', provider: 'zai', token: 'k1' }, ...list()]);
+  assert.equal(g.sessionThreshold, null, 'config dropped it: back to the default');
+  am.loadConfigProviders([{ name: 'glm 1', provider: 'zai', token: 'k1', sessionThreshold: 0.6 }, ...list()]);
+  assert.equal(g.sessionThreshold, 0.6, 'and an edit on disk applies to the live account');
+  am.loadConfigProviders([{ name: 'glm 1', provider: 'zai', token: 'k1', sessionThreshold: 1.5 }, ...list()]);
+  assert.equal(g.sessionThreshold, null, 'an invalid value is the default, never coerced');
+});
+
+test('a runtime GLM provider keeps its pause point across a restart, and a header re-send never clears it', () => {
+  const am = manager([claude('c')]);
+  am.upsertRuntimeAccount({ name: 'glm-fallback', type: 'provider', provider: 'zai', authToken: 'tok' });
+  const g = am.accounts.find(a => a.name === 'glm-fallback');
+  assert.equal(g.sessionThreshold, null);
+  g.sessionThreshold = 0.8;                                            // set in the terminal
+  am.upsertRuntimeAccount({ name: 'glm-fallback', type: 'provider', provider: 'zai', authToken: 'tok2' });   // `cc all` re-sends the key
+  assert.equal(g.sessionThreshold, 0.8, 'the header path omits the field and clears nothing');
+  const saved = JSON.parse(JSON.stringify(am.exportRuntimeProviders()));
+  assert.equal(saved.find(p => p.name === 'glm-fallback').sessionThreshold, 0.8, 'written to state with the provider');
+  const restarted = manager([claude('c')]);
+  restarted.restoreRuntimeProviders(saved);
+  const r = restarted.accounts.find(a => a.name === 'glm-fallback');
+  assert.equal(r.sessionThreshold, 0.8);
+  assert.equal(restarted._pausePointFor(r), 0.8);
+  g.sessionThreshold = null;
+  const again = manager([claude('c')]);
+  again.restoreRuntimeProviders(JSON.parse(JSON.stringify(am.exportRuntimeProviders())));
+  assert.equal(again._pausePointFor(again.accounts.find(a => a.name === 'glm-fallback')), 1, 'none saved, none restored: GLM\'s 100%');
 });

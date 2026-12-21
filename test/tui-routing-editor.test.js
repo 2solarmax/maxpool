@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { TUI, __tuiTest } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-import { cellsFor, sessionThresholdOf } from '../src/move-table.js';
+import { cellsFor, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
 
 const { strip } = __tuiTest;
 const HOUR = 3_600_000;
@@ -432,7 +432,7 @@ test('s lists the three switches off on a fresh install; Enter flips one and sav
   const { key, frame, settings, am } = terminal();
   key('s');
   const screen = frame();
-  for (const label of ['Keep a chat on its account first', "Use this Mac's accounts before cloud", 'Wait for a busy account on every account type']) {
+  for (const label of ['Keep a chat on its account first', "Use this Mac's accounts before cloud", 'Wait for a busy cloud account: any chat already on it, any size']) {
     assert.match(screen, new RegExp(`off ${label}`), label);
   }
   key('enter');
@@ -579,8 +579,9 @@ test('the pin banner is also on the analytics page', () => {
 });
 
 test('a pin that ends is removed from the file by the normal save, without a keypress or a panel', async () => {
-  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a2', pinExpiresAt: Date.now() + 1000 } });
-  t.am.setRoutingMode('preferred', 'a2', Date.now() + 1000);
+  const endsAt = Date.now() + 1000;
+  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a2', pinExpiresAt: endsAt } });
+  t.am.setRoutingMode('preferred', 'a2', endsAt);
   t.key('esc');
   assert.equal(t.am.expirePin(Date.now() + 2000), true);
   t.tui._expirePinIfDue();          // what the one-second tick calls
@@ -590,4 +591,90 @@ test('a pin that ends is removed from the file by the normal save, without a key
   t.tui._expirePinIfDue();
   await settle();
   assert.equal(t.saved.length, 1, 'once only');
+});
+
+// ── review fixes ──────────────────────────────────────────────────────────────────────
+
+test('new install: its default table is not an edit; r and a preset restore it, never Never-for-Claude→GLM', async () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
+  assert.match(t.frame(), /Mode {2}One account per session/, 'not shown as custom');
+  t.key('r');
+  assert.match(t.frame(), /Nothing edited/);
+  await choose(t, 'never');
+  assert.match(t.frame(), /Mode {2}custom/);
+  t.key('r'); t.key('y');
+  await settle();
+  assert.deepEqual(t.settings().at(-1), { scheduler: { moveTable: newInstallMoveTable() } }, 'restore saves the default table, no clear');
+  assert.equal(t.am.scheduler.moveTable.cells.claude.zai, 'when-out');
+  t.key('m'); t.key('down'); t.key('enter');
+  await settle();
+  assert.equal(t.tui.mode, 'routingPanel');
+  assert.equal(t.settings().at(-1).clearMoveTable, true, 'an unedited default table is replaced by a preset without a warning');
+});
+
+test('a pin that ended does not clear a newer pin in the file', async () => {
+  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a1', pinExpiresAt: 5_000 } });
+  t.am.lastPinEnded = { at: 9_000, account: 'a2', expiresAt: 8_000 };
+  t.am.lastPinEndedAt = 9_000;
+  t.tui._expirePinIfDue();
+  await settle();
+  assert.deepEqual(t.saved, [], 'the file holds a different pin: untouched');
+  assert.equal(t.config.routing.preferredAccount, 'a1');
+  t.am.lastPinEnded = { at: 9_500, account: 'a1', expiresAt: 5_000 };
+  t.am.lastPinEndedAt = 9_500;
+  t.tui._expirePinIfDue();
+  await settle();
+  assert.equal(t.saved.length, 1);
+  assert.deepEqual(t.saved[0].proposed.routing, { mode: 'automatic', preferredAccount: null });
+});
+
+test('a pin with no end says "no end set"; outside routing the banner says how to unpin', async () => {
+  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a2' } });
+  t.am.setRoutingMode('preferred', 'a2');
+  assert.match(t.frame(), /Pinned to a2 · no end set · a Unpin/);
+  assert.doesNotMatch(t.frame(), /pool restarts/);
+  t.key('esc');
+  const normal = t.frame();
+  assert.match(normal, /Pinned to a2 · no end set · m then a to unpin/);
+  assert.doesNotMatch(normal, /a Unpin/);
+});
+
+test('a failed per-person toggle and a rejected cap entry show on the routing screen', async () => {
+  const t = terminal({ reject: true });
+  t.key('e');
+  await settle();
+  assert.match(t.frame(), /Could not save: fixture disk full/);
+  const c = terminal();
+  c.key('u'); c.key('enter');
+  for (const d of 'x') c.key(d);
+  c.key('9'); c.key('9'); c.key('9'); c.key('9'); c.key('enter');
+  await settle();
+  assert.match(c.frame(), /Could not save: usage cap must be 1-99/);
+});
+
+test('long lists scroll at 80x24: a window around the cursor with how many are hidden', () => {
+  const many = [oauth('a1'), ...Array.from({ length: 14 }, (_, i) => oauth(`acct-${String(i).padStart(2, '0')}`))];
+  const t = terminal({ accounts: many });
+  t.key('t');
+  let screen = t.frame();
+  assert.equal(screen.split('\n').length, 24);
+  assert.match(screen, /↓ \d+ more/);
+  assert.doesNotMatch(screen, /↑ \d+ more/);
+  for (let i = 0; i < 12; i++) t.key('down');
+  screen = t.frame();
+  assert.match(screen, /↑ \d+ more/);
+  assert.match(screen, /› acct-1\d/, 'the cursor row is on screen');
+  assert.match(screen, /Esc Cancel/, 'the footer stays');
+  t.key('esc');
+  t.key('p');
+  assert.match(t.frame(), /Pin one Claude account/);
+});
+
+test('drawing the weekly policy text never ends a cap lift (it peeks)', () => {
+  const { am } = terminal();
+  const calls = [];
+  const orig = am._weeklyState.bind(am);
+  am._weeklyState = (a, now, opts) => { calls.push(opts); return orig(a, now, opts); };
+  __tuiTest.weeklyPolicyText(am, am.accounts[0]);
+  assert.deepEqual(calls.map(o => o?.peek), [true]);
 });

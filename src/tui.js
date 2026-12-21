@@ -1088,7 +1088,7 @@ function capBenched(am, a) {
 
 export function weeklyPolicyText(am, account) {
   if (!am?._weeklyState || !account || account.type === 'provider') return '';
-  const state = am._weeklyState(account);
+  const state = am._weeklyState(account, Date.now(), { peek: true });   // a redraw must not end a cap lift
   // USAGE CAP: the reservation outranks every tier label — a capped account is NOT
   // exhausted, it's deliberately held, and labelling it "Wk exhausted 50%" (red team)
   // while the bar shows half-full misstates the owner's own setting.
@@ -2153,8 +2153,32 @@ export class TUI {
     });
   }
 
+  /** A new install ships with a saved table (design 10.1): that table is the install's
+   *  starting point, not an edit. Only a table that differs from it counts as edited. */
+  _tableEdited() {
+    const saved = this.am.scheduler?.moveTable;
+    if (!saved) return false;
+    if (this.am.scheduler.moveTableDefaults && typeof moveTable.newInstallMoveTable === 'function') {
+      return !moveTable.sameCells(saved.cells, moveTable.newInstallMoveTable().cells);
+    }
+    return true;
+  }
+
+  /** What restore means here: on a new install, back to its default table; elsewhere,
+   *  back to the mode and keys. */
+  _restorable() {
+    return this._tableEdited() || (Boolean(this.am.scheduler?.moveTableDefaults) && !this.am.scheduler?.moveTable);
+  }
+
   async _restoreTable() {
     return this._panelWrite(async () => {
+      if (this.am.scheduler?.moveTableDefaults && typeof moveTable.newInstallMoveTable === 'function') {
+        const table = moveTable.newInstallMoveTable();
+        if (!await this._saveSettings({ scheduler: { moveTable: table } })) return false;
+        this.am.scheduler.moveTable = table;
+        this._addLog('Routing restored to this install\'s default table');
+        return true;
+      }
       if (!await this._saveSettings({ clearMoveTable: true })) return false;
       delete this.am.scheduler.moveTable;
       this._addLog('Routing restored to the mode and keys it started from');
@@ -2200,16 +2224,20 @@ export class TUI {
     // The router also ends a pin itself while routing, so the signal is the end time it
     // records, not this call's return value: each end is handled once.
     this.am.expirePin?.(now);
-    const ended = this.am.lastPinEndedAt;
-    if (!ended || ended === this._seenPinEnd) return;
-    this._seenPinEnd = ended;
-    this._pinEndedFor = ended;
+    const info = this.am.lastPinEnded;
+    const at = info?.at ?? this.am.lastPinEndedAt;
+    if (!at || at === this._seenPinEnd) return;
+    this._seenPinEnd = at;
+    this._pinEndedFor = at;
+    // Rewrite the file only for the pin that ended: a newer pin set since is not ours to clear.
     const gone = this.config.routing || {};
-    if (gone.mode === 'preferred' || gone.pinExpiresAt != null) {
+    const same = info && gone.preferredAccount === info.account && (gone.pinExpiresAt ?? null) === (info.expiresAt ?? null);
+    if (same) {
       this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
       delete this.config.routing.pinExpiresAt;
       // The normal save; a failed one is retried on the next tick, so the file never keeps a dead pin.
       Promise.resolve(this.saveConfig(this.config)).catch(e => {
+        this.config.routing = gone;
         this._seenPinEnd = null;
         this._addLog(`Could not save: ${e.message}`);
       });
@@ -2252,7 +2280,7 @@ export class TUI {
           const id = modes[st.pick].id;
           st.view = 'main';
           const apply = () => this._savePreset(id);
-          if (this.am.scheduler?.moveTable) this._confirm(`Replace your edited table with ${this._routingModeDef(id).label}?`, 'Your edited cells are removed. r restores the original settings instead.', apply, 'routingPanel');
+          if (this._tableEdited()) this._confirm(`Replace your edited table with ${this._routingModeDef(id).label}?`, 'Your edited cells are removed. r restores the original settings instead.', apply, 'routingPanel');
           else apply();
         }
         return;
@@ -2308,8 +2336,8 @@ export class TUI {
       st.pick = Math.max(0, TUI.ROUTING_MODES.findIndex(m => m.id === (this.am.scheduler?.routingMode || 'sticky')));
     }
     else if (k === 'r') {
-      if (!this.am.scheduler?.moveTable) st.notice = 'Nothing edited: the table is the mode\'s own';
-      else this._confirm('Restore the original settings?', 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
+      if (!this._restorable()) st.notice = 'Nothing edited: the table is the mode\'s own';
+      else this._confirm('Restore the original settings?', this.am.scheduler?.moveTableDefaults ? 'Your edits are removed; this install\'s default table applies again.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
     }
     else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
     else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
@@ -2346,7 +2374,7 @@ export class TUI {
         return true;
       });
     }
-    else if (k === 'e' || k === 'E') this._panelWrite(async () => { await this._togglePerPerson(); return true; });
+    else if (k === 'e' || k === 'E') this._panelWrite(async () => { this._saveError = null; await this._togglePerPerson(); return this._saveError ? false : true; });
   }
 
   _panelThreshold(k, st) {
@@ -2390,13 +2418,14 @@ export class TUI {
       const idx = this.am.accounts.indexOf(st.target);
       const raw = st.buf;
       st.typing = false; st.view = 'main';
-      this._panelWrite(async () => { await this._doSetCap(idx, raw); return true; });
+      this._panelWrite(async () => { this._saveError = null; await this._doSetCap(idx, raw); return this._saveError ? false : true; });
     }
   }
 
   /** The screen's body as [essential lines, hint lines]. The renderer drops the hints
    *  first when the terminal is short, so the controls stay on screen at 80x24. */
-  _renderPanelBody(W) {
+  _renderPanelBody(W, H = 24) {
+    const listMax = Math.max(3, H - 16);
     const st = this._panel || (this._panel = createPanelState());
     const out = [];
     const hint = [];
@@ -2407,9 +2436,9 @@ export class TUI {
     const s = this.am.routingSettings?.();
     const cells = this._panelCells();
     const preset = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
-    const saved = this.am.scheduler?.moveTable;
+    const saved = this._tableEdited() ? this.am.scheduler.moveTable : null;
     const started = saved?.from ? this._routingModeDef(saved.from).label : null;
-    out.push(` ${bold('Mode')}  ${cyan(modeWord(this.am.scheduler, preset, started))} ${sourceTag(s?.mode?.source)} ${dim('· m presets · r restore')}`);
+    out.push(` ${bold('Mode')}  ${cyan(modeWord(saved ? { moveTable: saved } : {}, preset, started))} ${sourceTag(s?.mode?.source)} ${dim('· m presets · r restore')}`);
     const finish = () => {
       const fit = (l) => truncLine(l, W);
       return [out.map(fit), hint.map(fit)];
@@ -2417,9 +2446,9 @@ export class TUI {
     switch (st.view) {
       case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
       case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, Boolean(saved))); break;
-      case 'threshold': out.push(...thresholdLines(this._thresholdTargets(), st)); break;
-      case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st)); break;
-      case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick)); break;
+      case 'threshold': out.push(...thresholdLines(this._thresholdTargets(), st, listMax)); break;
+      case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
+      case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
       case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
       case 'switches': out.push(...switchesLines(Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])])), st.pick)); break;
       default: {
@@ -2914,9 +2943,11 @@ export class TUI {
       await this.saveConfig(this.config);
     } catch (e) {
       this.config.routing = previous;
+      this._saveError = e.message;   // the routing screen shows it
       this._addLog(`Could not save: ${e.message}`);
       return;
     }
+    this._saveError = null;
     // SCOPE (TUI-01): `e` sets THIS pool's switch. A linked team pool keeps its own, set on
     // its host (`maxpool per-person on|off`); say so, with the state it reports.
     const team = this._teamPerPerson?.() ?? [];
@@ -2938,7 +2969,7 @@ export class TUI {
     const out = [];
     const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
     const sticky = s.mode.value === 'sticky';
-    const savedTable = this.am.scheduler?.moveTable;
+    const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
     out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
     if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
       out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
@@ -3627,6 +3658,7 @@ export class TUI {
       const digits = v.replace(/[fd]/g, '');
       pct = parseInt(digits, 10);
       if (!Number.isInteger(pct) || pct < 1 || pct > 99) {
+        this._saveError = `usage cap must be 1-99, optionally f-prefixed for fixed (0 to remove), not "${raw}"`;
         this._addLog(`Usage cap must be 1-99, optionally f-prefixed for fixed (0 to remove) — got "${raw}"`);
         return;
       }
@@ -4082,7 +4114,7 @@ export class TUI {
       const pin = this._panelPins();
       // The pin banner is on every screen: it takes the row under the page title.
       if (pin && Array.isArray(page)) {
-        page.splice(1, 0, truncLine(pinBanner(pin), W));
+        page.splice(1, 0, truncLine(pinBanner(pin, Date.now(), 'other'), W));
         const footer = page.pop();
         page.length = Math.max(1, H - 1);
         page.push(footer);
@@ -4169,7 +4201,7 @@ export class TUI {
       // and cross-provider fragments off the right edge at 120 columns.
       routing = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
       // A saved table is its own mode: name it, and the mode it started from.
-      const savedTable = this.am.scheduler?.moveTable;
+      const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
       if (savedTable) routing = `custom (started from ${this._routingModeDef(savedTable.from).label})`;
     }
     if (ppOff) routing += `  ·  ${yellow(ppOff)}`;
@@ -4218,7 +4250,7 @@ export class TUI {
     lines.push(this._routingLine(routing, xpText));
     // The pin banner is on every screen; the routing screen draws its own, with its notice.
     const bannerPin = !panelOpen && this._panelPins();
-    if (bannerPin) lines.push(truncLine(pinBanner(bannerPin), W));
+    if (bannerPin) lines.push(truncLine(pinBanner(bannerPin, Date.now(), 'other'), W));
     const efficiencyNow = Date.now();
     const cacheLine = panelOpen ? null : this._cacheLine(W, efficiencyNow);
     if (cacheLine != null) lines.push(cacheLine);
@@ -4264,7 +4296,7 @@ export class TUI {
       // The controls are the point of this screen. The body comes as [essential lines,
       // hint lines]: on a short terminal the hints are dropped first, from the bottom.
       const room = Math.max(0, H - lines.length - (confirming ? 3 : 2));
-      const [essential, hints = []] = this._renderPanelBody(W);
+      const [essential, hints = []] = this._renderPanelBody(W, H);
       lines.push(...essential.slice(0, room));
       lines.push(...hints.slice(0, Math.max(0, room - essential.length)));
       while (lines.length < H - (confirming ? 3 : 2)) lines.push('');
