@@ -348,6 +348,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-21 · #17 — Claude rows Anthropic reports no five-hour window for
+
+Since 2026-12-20, Anthropic's answers for the pool's Claude accounts carry the weekly window and no five-hour window: no `-5h-` header on live responses, and no `session` entry in the usage read. Record that as positive knowledge (`quota.fiveHourAbsent`), the twin of `weeklyAbsent`. A 5h reading or a five-hour refusal clears it. A window name this build does not know leaves it as it was, and is logged once by name. The row reads `active` with `Ses none`. "Unchecked", and its note, stay only on a row with no usable answer. Routing and reset decisions are unchanged. Window names (never values) are kept in the status for checking.
+
 ### 2026-12-20 · #16 — Separate own-account waits from capacity waits
 
 Headroom still reports every router wait, but a request waiting only for its own account is not evidence of a shortage. Use queue waits for the waited share, slowest 5%, live hold age and minimum lasting waits for the refusal share. A request held for both reasons counts once as a queue wait. Any refusal still makes headroom at least tight. Network recovery holds are described as queue waits, not waits for free accounts. Only workers that advertise reason accounting show the own-account explanation. Routing is unchanged.
