@@ -152,6 +152,24 @@ test('ROOM: two healthy fresh peers count; self never counts — even when self 
   assert.equal(count(am), 2, 'identity-less roomy self still does not count');
 });
 
+test('ROOM: a Claude peer Anthropic reports no five-hour window for counts by its weekly alone (2026-12-21)', () => {
+  const now = Date.now();
+  const am = pool(3, now);
+  for (const a of am.accounts.slice(1)) { a.quota.unified5h = null; a.quota.unified5hReset = null; }
+  assert.equal(count(am, now), 0, 'no five-hour reading and no answer about it: unknown room, as before');
+  for (const a of am.accounts.slice(1)) a.quota.fiveHourAbsent = true;
+  assert.equal(count(am, now), 2, 'no five-hour window: the weekly decides');
+  assert.equal(why(acct({ now }), listing({ grants: [G({}, now)], now }), { peersWithRoom: () => count(am, now) }, now).reason, HOLD,
+    'the real counter now lets the hold keep the banked reset');
+  Object.assign(am.accounts[2].quota, { unified5h: 0.99, unified5hReset: now + H });
+  assert.equal(count(am, now), 1, 'a five-hour reading on record still counts against room');
+  am.accounts[1].quota.unified7d = 0.99;
+  assert.equal(count(am, now), 0, 'the weekly room still applies');
+  const codexOnly = pool(3, now);
+  for (const a of codexOnly.accounts.slice(1)) { a.quota.unified5h = null; a.quota.unified5hReset = null; a.quota.codexFiveHourAbsent = true; }
+  assert.equal(count(codexOnly, now), 0, "Codex's flag never stands in for a Claude account's");
+});
+
 test('RT2-4 (minor): a peer whose identity cannot be resolved is not counted (unknown identity = unknown capacity)', () => {
   const now = Date.now();
   const am = pool(3, now);
