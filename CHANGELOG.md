@@ -5,6 +5,23 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.153] - 2026-12-21
+
+### Changed
+
+- Build the mirror and plan fixtures the tests describe
+- Read the renewal-quote registry files as a local account does
+- Exercise the merged renewal-quote row, and keep one mark
+
+### Fixed
+
+- Report every term source for linked rows and plans without one
+- Supersede a stale mirror only for the same login
+- Never assemble a plan price from incomplete rows
+- Keep a renewal-quote mark through merged plan rows
+- Let the amounts alone decide whether plan terms conflict
+- Compare every plan row across the accounts of a row
+
 ## [1.24.152] - 2026-12-20
 
 ### Changed
@@ -13,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep workspace-less usage out of learned workspaces
+- Keep report fixes off the routing path
 - Headroom shows waits for a chat own account separately from waits for capacity
 - Require a successful extra request before raising a reduced account limit
 - Let a queued request run a due recovery trial without skipping the queue
@@ -86,14 +105,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Sync the capacity draft with main and keep both decision records
+- Pin the merged refill window, the narrow-row check and typed provider fixtures
 - A GLM row that refused a request is eased back in, not stampeded
 - A body too large to replay is still held while it waits for capacity
 - Queued requests take a reopened GLM row one slot at a time
 - The large-body hold on a plain account's short refusal
 - The bounded network hold gets a limit that outlasts its own 45 seconds
 
+### Documentation
+
+- Say that only the merged refill week is withheld
+
 ### Fixed
 
+- Keep provider history on a cold start and the price column on narrow terminals
+- Wait for a provider identity that was not known at boot
+- Bind waiting capacity history only to a holder of the same provider kind
+- Withhold the estimate of a merged laptop-and-cloud week that spans a refill
+- Withhold a shared week whose other half is unproven and keep the expected provider kind across restarts
+- Explain a blank current figure and the plan placeholders in the capacity legend
+- Exclude incomplete shared windows and mark withheld capacity history
+- Withhold capacity weeks any pool, axis or open window shares, and price aliases in any order
+- Read a moved account history only by its owner, and keep the price basis beside the price
+- Treat an unresolved account owner as unknown, never as another account
+- Keep capacity reads separate from workspace assignment and reconcile partial plan records
+- Persist workspace assignments and reconcile linked subscription terms
+- Keep pre-workspace history with the login that saved it
+- Keep inferred cache workspaces out of usage and prices
 - Ease a GLM row back in after a refusal, hold large bodies, and name the busy side
 - Bound a reopened GLM row before and after a refusal, and log the provider's refusal code
 - Keep the learned GLM limit conservative, and hold an un-replayable body only while an account can free
@@ -122,8 +161,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.24.146] - 2026-12-18
 
+### Changed
+
+- Keep both release notes after merging main
+
 ### Fixed
 
+- Keep capacity history labels tied to the correct account
 - Add opt-in Wi-Fi discovery and distinguish unavailable network names
 - Preserve failed-network cooldowns and report inconclusive scans
 - Never infer the current Wi-Fi name from channel or signal strength
@@ -138,6 +182,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reconcile capacity notes with the latest release
+- Pin linked reports to the exported refill reading
 - Reproduce a Codex stream error on a pinned cloud turn
 - Check negotiated search safety and single-pin recovery across linked workers
 - Exercise timeout retry and cloud-local recovery across the replay boundary
@@ -148,6 +194,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prove window ownership before linked reports use it
+- Bind legacy capacity to its first identity and reject stale or unpaired readings
+- Keep placement exports unchanged and bind legacy history to the account
+- Read a shared ledger name once and keep organizations apart in legacy history
+- Carry the refill reading in a report-only export field
 - Let a linked pool move a Codex 502 that came before any output
 - Allow one safe move per linked Codex 502 and keep the client alive through it
 - Keep linked Codex recovery to one alternate and avoid replaying hosted searches
@@ -161,6 +212,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pin capacity history, projected windows and private billing on the terminal page
 - Hold a five-hour GLM reset for a refused session, pending the fix
 - Exercise GLM fallback and a nearly full window before card expiry
 - Check reset history changes and throttles during redemption
@@ -171,6 +223,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report measured window capacity and period-adjusted subscription costs
+- Keep endpoint estimates on long windows with modest usage
+- Report only identity-matched measurements and verified billing periods
+- Restart paired capacity readings after small refills
+- Ignore one-point rounding when finding refill breaks
+- Keep reused names, shared windows and default prices out of measured costs
+- Keep a learned organization and an in-flight window with their account
 - Separate tunnel outages from Wi-Fi loss and rediscover saved networks
 - Recheck automatic joins and respect active split VPNs
 - Hold on incomplete VPN reads and serialize manual takeover
