@@ -5,6 +5,17 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.154] - 2026-12-21
+
+### Changed
+
+- A Claude row Anthropic reports no five-hour window for is not unchecked
+
+### Fixed
+
+- Show a Claude row Anthropic reports no five-hour window for as active, not unchecked
+- Keep the five-hour change display-only; reset holds stay as they were
+
 ## [1.24.153] - 2026-12-21
 
 ### Changed
