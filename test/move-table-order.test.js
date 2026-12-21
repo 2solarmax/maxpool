@@ -186,8 +186,11 @@ test('ordered choice on: a chat stays on its current account across providers wh
   const a1 = am.accounts.find(a => a.name === 'a1');
   a1.inFlight = 4; a1.activeWeight = 40;
   assert.equal(turn(am), 'zai', 'off: the score moves the chat to an idle GLM account');
-  const back = quiet(() => am.acquireAccount({ ...ri, onlyProvider: 'claude' }));
-  quiet(() => { am.noteConversationServed(ri, back.account); am.releaseAccount(back, { status: 200, success: true }); });
+  // A fresh request for the turn back: noteConversationServed books each request once.
+  const backRi = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', onlyProvider: 'claude', model: 'claude-opus-5-5', now: Date.now() };
+  const back = quiet(() => am.acquireAccount(backRi));
+  quiet(() => { am.noteConversationServed(backRi, back.account); am.releaseAccount(back, { status: 200, success: true }); });
+  assert.equal(am.conversationLastAccount.get('chat:h'), 'a1', 'precondition: the chat is back on its Claude account');
   am.scheduler.orderedChoice = true;
   assert.equal(turn(am), 'claude', 'on: the chat\'s current account comes first');
 });

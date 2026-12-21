@@ -153,9 +153,13 @@ for (const [initial, before, expected, after] of [
       const here = ids.indexOf(initial ?? 'sticky');
       term.key('f');
       await until(async () => (await term.screen()).includes('fills the whole table'), 10_000, 'the preset menu');
-      for (let i = here; i < ids.indexOf(expected); i++) term.key('\x1b[B');
-      for (let i = here; i > ids.indexOf(expected); i--) term.key('\x1b[A');
-      term.key('\r');
+      // One key per read, as a person types: a terminal read that carries more than
+      // MAX_COALESCED_KEYS keys is treated as a paste and dropped whole (src/tui.js), so
+      // four arrows and Enter sent back to back would all be ignored.
+      const press = async k => { term.key(k); await sleep(150); };
+      for (let i = here; i < ids.indexOf(expected); i++) await press('\x1b[B');
+      for (let i = here; i > ids.indexOf(expected); i--) await press('\x1b[A');
+      await press('\r');
       await until(async () => (await readJson(configPath)).scheduler.routingMode === expected, 10_000, 'the mode on disk');
       const saved = (await readJson(configPath)).scheduler;
       assert.equal(saved.stickyBusyBudgetMs, 15000, 'an unrelated scheduler setting survives the save');
