@@ -911,6 +911,9 @@ function noReadingText(a) {
   const q = a.quota || {};
   if (q.unified5h != null || (q.tokensLimit != null && q.tokensRemaining != null)
       || (q.requestsLimit != null && q.requestsRemaining != null)) return '';
+  // Anthropic itself reported no five-hour window: there is nothing to check and
+  // nothing to pause on, so the row is not "unchecked" (owner 2026-12-21).
+  if (q.fiveHourAbsent === true) return '';
   return '5h unchecked';   // truthy: the caller decides how to show it
 }
 
@@ -4097,6 +4100,9 @@ export class TUI {
 
     // Status
     let status;
+    // True only when the status cell itself reads "unchecked"; the note after the bars
+    // follows it, so an exhausted or capped row (held by another limit) never carries it.
+    let uncheckedRow = false;
     // A shared upstream throttle holds the whole Claude pool, not any one
     // account. Don't mislabel healthy accounts as per-account "paused": show
     // the one running the recovery probe as "probing" and the rest "waiting"
@@ -4166,6 +4172,7 @@ export class TUI {
       // 'active' exactly like one that was checked: say that it was not (owner 2026-12-14).
       case 'active': {
         const unchecked = noReadingText(a);
+        uncheckedRow = Boolean(unchecked);
         status = unchecked ? dim('unchecked') : (isCur ? green('active') : 'active');
         break;
       }
@@ -4390,7 +4397,11 @@ export class TUI {
       } else bars.push(dim('—'));
     } else {
       if (showFable) bars.push(a.provider === 'codex' ? ' '.repeat(4 + bw) : `Fbl ${scopedWeeklyBar(q, 'fable', bw)}`);
-      if (showSession) bars.push(`${l1} ${bar(r1, bw, t1)}`);
+      // "Anthropic reports no five-hour window" is a different state from "not read
+      // yet"; say which, as the weekly bar does with "none".
+      if (showSession) bars.push((r1 == null && l1 === 'Ses' && q.fiveHourAbsent === true)
+        ? `${l1} ${emptyBar('none', bw)}`
+        : `${l1} ${bar(r1, bw, t1)}`);
       if (showBoth) {
         // "no weekly cap on this plan" is a DIFFERENT state from "not read yet", and
         // both render as an empty bar. Say which, so a healthy uncapped account
@@ -4437,8 +4448,7 @@ export class TUI {
     // headers don't carry them). If the probe has gone stale, say so — and name the
     // cause (e.g. rate-limited) when a probe failure is on record — rather than imply
     // the last-known value is current.
-    const noReading = a?.enabled === false || a.refreshDead || a.subscriptionGone ? '' : noReadingText(a);
-    if (noReading) tails.push([`  ${dim('pause point not in force: no 5h reading')}`, false]);
+    if (uncheckedRow) tails.push([`  ${dim('pause point not in force: no 5h reading')}`, false]);
     tails.push([this._probeHealthNote(a, showFable), false]);
     const act = loadText(this._accountLoad(a));
     if (act) tails.push([`  ${dim(act)}`, false]);

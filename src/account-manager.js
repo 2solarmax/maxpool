@@ -103,6 +103,19 @@ function emptyQuota() {
     // "this plan has no weekly limit", NOT "we couldn't read one". Without it both
     // states render as an empty bar and a healthy account reads as broken.
     weeklyAbsent: false,
+    // TRUE when Anthropic's own answer carried no five-hour window for this account:
+    // a live response with the weekly utilization header and no 5h one, or a successful
+    // usage read whose limits list has no session entry. Positive knowledge, the
+    // session twin of weeklyAbsent: "Anthropic reports no 5-hour window" is a
+    // different state from "we have not read one" (the TUI's "unchecked"). Display
+    // only: routing already treats a missing 5h reading as no pause. A 5h reading,
+    // or a refusal Anthropic attributes to the five-hour window, clears it.
+    fiveHourAbsent: false,
+    // Window NAMES (never values) from the last Anthropic answer that carried any:
+    // e.g. ['7d'] from the response headers, ['weekly_all','weekly_scoped'] from the
+    // usage read. Lets anyone check from /maxpool/status what Anthropic reported.
+    unifiedWindowsSeen: null,
+    usageLimitKinds: null,
     resetsAt: null,
     // Provider (z.ai / Kimi) quota — kept SEPARATE from unified* so a provider
     // reading never leaks into the OAuth quota gates (_isAvailable / _weeklyRawState
@@ -452,7 +465,7 @@ const PERSISTED_QUOTA_FIELDS = [
   // drops until the next probe sweep re-learns it. The probe still rewrites it on
   // every successful sweep, so a plan change heals on the same cadence.
   'zaiSessionRedeemedUntil', 'zaiWeekRedeemedUntil',
-  'weeklyAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
+  'weeklyAbsent', 'fiveHourAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
   'providerQuotaSource', 'lastProbeOkAt', 'probeRetryAt', 'noPlan', 'codexModels', 'codexCatalogEtag', 'codexCatalogVersion',
   'codexCatalogCheckedAt', 'codexResetCredits', 'codexLimitByModel', 'codexScopedFiveHour', 'codexSharedFiveHourVerified', 'codexFiveHourAbsent', 'codexWeeklyReadingAt',
 ];
@@ -5536,7 +5549,14 @@ export class AccountManager {
       if (!fresh) continue;
       const wkCeiling = this._effectiveCap(p, 'wk', now) ?? 1;
       if (!roomLeft(q.unified7d, wkCeiling, POLICY.holdPeerWeeklyRoom)) continue;
-      if (!(family === 'codex' && q.codexFiveHourAbsent === true)
+      // A peer whose provider reports no five-hour window has no session limit to keep
+      // room under (Codex: codexFiveHourAbsent; Claude: fiveHourAbsent with no reading).
+      // Without the Claude half, no Claude peer counted once Anthropic stopped sending
+      // the window (2026-12-20), and every banked reset was spent at the weekly wall.
+      const noSessionLimit = family === 'codex'
+        ? q.codexFiveHourAbsent === true
+        : (q.fiveHourAbsent === true && q.unified5h == null);
+      if (!noSessionLimit
         && !roomLeft(q.unified5h, this._sessionBenchThreshold(p, now), POLICY.holdPeerSessionRoom)) continue;
       if (family === 'codex' && Object.values(q.codexScopedFiveHour || {}).some(e => e && !roomLeft(e.utilization, 1, POLICY.holdPeerSessionRoom))) continue;
       const buckets = Object.values(q.scopedWeekly || {}).filter(e => e && e.isActive !== false);
@@ -6875,6 +6895,10 @@ export class AccountManager {
     // caps — either one claiming "uncapped" would mislabel a capped account as having no
     // weekly limit, which is the exact wrong direction (it reads as free capacity).
     if (!usage.error && usage.weeklyAbsent !== undefined) q.weeklyAbsent = Boolean(usage.weeklyAbsent);
+    // Same rule for the five-hour window. fetchUsage leaves the flag undefined when the
+    // answer is ambiguous (old response shape, or a limit kind this build does not know).
+    if (!usage.error && usage.fiveHourAbsent !== undefined) q.fiveHourAbsent = Boolean(usage.fiveHourAbsent);
+    if (!usage.error && Array.isArray(usage.limitKinds)) q.usageLimitKinds = usage.limitKinds;
     // Per-model weekly sub-limits (Fable, Opus, ...). Replace wholesale with the
     // fresh probe set so a family that dropped out of the response doesn't linger
     // stale; expiry on reset is a backstop for the between-probe window. EXCEPTION:
@@ -7301,6 +7325,42 @@ export class AccountManager {
   }
 
   /**
+   * Did this Anthropic answer carry a five-hour window? Reads header NAMES only.
+   * - a 5h utilization header, or a refusal Anthropic attributes to the five-hour
+   *   window (representative claim), means the window exists;
+   * - utilization headers for the weekly only (7d, or a per-model 7d_*) mean
+   *   Anthropic reported no five-hour window for this account;
+   * - any other window name is one this build does not know: leave the flag as it
+   *   was and log the name once, so a renamed window is never read as "absent".
+   */
+  _noteFiveHourWindow(account, headers) {
+    const q = account.quota;
+    const windows = [];
+    for (const key of Object.keys(headers || {})) {
+      const m = /^anthropic-ratelimit-unified-(.+)-utilization$/.exec(key.toLowerCase());
+      if (m) windows.push(m[1]);
+    }
+    const claim = String(headers?.['anthropic-ratelimit-unified-representative-claim'] || '').toLowerCase();
+    if (windows.length) q.unifiedWindowsSeen = [...new Set(windows)].sort();
+    if (windows.includes('5h') || claim.includes('five_hour')) {
+      q.fiveHourAbsent = false;
+      return;
+    }
+    if (!windows.length) return;
+    const unknown = windows.filter(w => w !== '7d' && !w.startsWith('7d_'));
+    if (unknown.length) {
+      this._unknownWindowsLogged ??= new Set();
+      for (const w of unknown) {
+        if (this._unknownWindowsLogged.has(w)) continue;
+        this._unknownWindowsLogged.add(w);
+        console.log(`[Maxpool] Anthropic reported a usage window this build does not know: "${w}"`);
+      }
+      return;
+    }
+    q.fiveHourAbsent = true;
+  }
+
+  /**
    * Update an account's quota tracking from upstream response headers.
    */
   updateQuota(accountIndex, headers) {
@@ -7329,6 +7389,8 @@ export class AccountManager {
       account.quota.unified7dRaw = u7d;
       account.quota.unified7d = clamp01(u7d);
     }
+
+    this._noteFiveHourWindow(account, headers);
 
     const r5h = headers['anthropic-ratelimit-unified-5h-reset'];
     const r7d = headers['anthropic-ratelimit-unified-7d-reset'];

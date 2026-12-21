@@ -348,6 +348,9 @@ export async function fetchUsage(accessToken) {
     const scopedWeekly = {};
     let limitsSession = null;
     let limitsWeeklyAll = null;
+    const limitKinds = Array.isArray(data?.limits)
+      ? [...new Set(data.limits.map(l => (typeof l?.kind === 'string' ? l.kind : '?')))].sort()
+      : null;
     for (const l of (Array.isArray(data?.limits) ? data.limits : [])) {
       if (l?.kind === 'weekly_scoped') {
         const fam = l?.scope?.model?.display_name ? modelFamily(l.scope.model.display_name) : null;
@@ -360,8 +363,19 @@ export async function fetchUsage(accessToken) {
     }
 
     const sevenDay = limitsWeeklyAll || normalizeUsageBucket(data?.seven_day);
+    const fiveHour = limitsSession || normalizeUsageBucket(data?.five_hour);
+    // Five-hour window, three answers. Reported: a session entry or a five_hour reading.
+    // Absent: a limits list that names only kinds this build knows, with no session
+    // entry. Unknown (undefined, flag left as it was): no limits list, or a kind this
+    // build does not know (a renamed session window must never read as "none").
+    const KNOWN_KINDS = new Set(['session', 'weekly_all', 'weekly_scoped']);
+    let fiveHourAbsent;
+    if (fiveHour?.utilization != null || limitsSession) fiveHourAbsent = false;
+    else if (limitKinds && limitKinds.every(k => KNOWN_KINDS.has(k))) fiveHourAbsent = true;
     return {
-      fiveHour: limitsSession || normalizeUsageBucket(data?.five_hour),
+      fiveHour,
+      fiveHourAbsent,
+      limitKinds,
       sevenDay,
       scopedWeekly,
       // A SUCCESSFUL read that carries no weekly bucket is positive knowledge: this

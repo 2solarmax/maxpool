@@ -44,6 +44,8 @@ test('a five-hour reading, or a refusal attributed to the five-hour window, clea
   assert.deepEqual(am.accounts[0].quota.unifiedWindowsSeen, ['5h', '7d']);
   am.updateQuota(0, weekOnly());
   assert.equal(am.accounts[0].quota.fiveHourAbsent, true);
+  assert.match(row(am, 0), /Ses\s+42%/, 'a reading still on record is shown, not replaced by "none"');
+  assert.doesNotMatch(row(am, 0), /Ses\s+none/);
   am.updateQuota(0, { 'anthropic-ratelimit-unified-status': 'rejected',
     'anthropic-ratelimit-unified-representative-claim': 'five_hour' });
   assert.equal(am.accounts[0].quota.fiveHourAbsent, false, 'a five-hour refusal proves the window exists');
@@ -87,6 +89,8 @@ test('the usage read: limits without a session entry is absent; with one, presen
   assert.equal(present.fiveHourAbsent, false);
   const renamed = await read({ limits: [{ kind: 'session_v2', percent: 12, resets_at: reset }, weekly] });
   assert.equal(renamed.fiveHourAbsent, undefined, 'a kind this build does not know leaves the flag alone');
+  const legacyFive = await read({ limits: [weekly], five_hour: { utilization: 5, resets_at: reset } });
+  assert.equal(legacyFive.fiveHourAbsent, false, 'a top-level five_hour reading is a reported window');
   const legacy = await read({ five_hour: null, seven_day: { utilization: 31, resets_at: reset } });
   assert.equal(legacy.fiveHourAbsent, undefined, 'the old shape without limits is ambiguous');
 
@@ -124,4 +128,29 @@ test('the flag survives a restart and reaches a mirror row through the cloud sta
   older.syncRemoteMirrors({ name: 'team', url: 'http://127.0.0.1:9', key: 'k', status: legacy, lastOkAt: Date.now(), lastError: null });
   const j = older.accounts.findIndex(a => a.remote);
   assert.match(row(older, j), /unchecked/, 'an older cloud that sends no flag still reads unchecked');
+});
+
+test('the note after the bars rides only on a row whose status reads unchecked', () => {
+  const am = new AccountManager([oauth('spent')], 0.9);
+  const now = Date.now();
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: now + 4 * 24 * HOUR, unifiedStatus: 'rejected' });
+  const r = row(am, 0);
+  assert.match(r, /exhausted/, `precondition: the weekly limit holds this row: ${r}`);
+  assert.doesNotMatch(r, /pause point not in force/, 'an exhausted row is held by its week, not by a pause point');
+});
+
+test('a Claude peer Anthropic reports no five-hour window for counts as having room', () => {
+  const now = Date.now();
+  const am = new AccountManager([0, 1, 2].map(i => oauth(`c${i}`)), 0.9);
+  for (const a of am.accounts) {
+    a.accountUuid = `u-${a.name}`;
+    Object.assign(a.quota, { unified7d: 0.3, unified7dReset: now + 3 * 24 * HOUR, unified5h: null, unified5hReset: null, lastProbeOkAt: now });
+  }
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: now + 18 * HOUR });
+  assert.equal(am.countPeersWithRoom(am.accounts[0], now), 0, 'no five-hour reading and no answer about it: unknown room');
+  am.accounts[1].quota.fiveHourAbsent = true;
+  am.accounts[2].quota.fiveHourAbsent = true;
+  assert.equal(am.countPeersWithRoom(am.accounts[0], now), 2, 'no five-hour limit: the weekly decides');
+  Object.assign(am.accounts[2].quota, { unified5h: 0.99, unified5hReset: now + HOUR });
+  assert.equal(am.countPeersWithRoom(am.accounts[0], now), 1, 'a five-hour reading on record still counts against room');
 });
