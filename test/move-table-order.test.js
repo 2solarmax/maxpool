@@ -278,7 +278,7 @@ test('a linked request carries the provider its chat belongs to, and a client ca
   const { remotePool, bootLink } = await import('./link-fixture.js');
   const seen = [];
   const remote = remotePool((_pin, _n, req) => { seen.push(req.headers['x-maxpool-chat-provider'] ?? null); return 'sse'; });
-  const { am, port, cleanup } = await bootLink(remote);
+  const { port, cleanup } = await bootLink(remote);
   try {
     const { postTurn } = await import('./link-fixture.js');
     const body = JSON.stringify({ model: 'claude-opus-5-5', stream: false, messages: [{ role: 'user', content: 'hi' }] });
