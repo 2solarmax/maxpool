@@ -252,12 +252,76 @@ do {
     check(!g.due && g.failures == 0, "tunnel failure is not Wi-Fi loss")
     g.observe(before: vpn, after: wifi, online: false)
     check(g.failures == 0, "discard check spanning tunnel teardown")
-    for _ in 0..<3 { g.observe(before: wifi, after: wifi, online: false) }
-    check(!g.due, "three failures on the new route are not enough while associated")
+    // A Wi-Fi that stays connected gets eight failed checks (each check can take up to
+    // 16 s, so about 2 min): the 2026-12-21 switch to the phone came after four.
+    for _ in 0..<7 { g.observe(before: wifi, after: wifi, online: false) }
+    check(!g.due, "seven failures on the new route are not enough while associated")
     g.observe(before: wifi, after: wifi, online: false)
     check(g.due, "lasting ordinary Wi-Fi outage still reaches the phone")
     g.observe(before: wifi, after: wifi, online: true)
     check(!g.due && g.failures == 0, "recovery clears the clock")
+    var phoneGate = OutageGate()
+    var onPhone = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    for _ in 0..<3 { phoneGate.observe(before: onPhone, after: onPhone, online: false) }
+    check(!phoneGate.due, "four failed checks still decide on the phone")
+    phoneGate.observe(before: onPhone, after: onPhone, online: false)
+    check(phoneGate.due, "the phone keeps its old four-check rule")
+    // The way back from a phone that has no internet either, to a Wi-Fi Maxbar left itself.
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let fallback = PhoneFallback(leftFor: home, until: now.addingTimeInterval(600))
+    var ownPhone = onPhone
+    applyLinkNames(&ownPhone, associatedName: phone)
+    var strangerPhone = onPhone
+    applyLinkNames(&strangerPhone, associatedName: car)
+    var atHome = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
+    applyLinkNames(&atHome, associatedName: home)
+    var elsewhere = atHome
+    applyLinkNames(&elsewhere, associatedName: car)
+    check(phoneFallbackReturn(fallback, path: ownPhone, hotspot: phone, now: now) == home,
+          "a dead phone Maxbar dialed sends the Mac back to the Wi-Fi it left")
+    check(phoneFallbackReturn(fallback, path: ownPhone, hotspot: phone, now: fallback.until) == nil,
+          "the way back lapses with the hold: past it the ordinary rules decide")
+    check(phoneFallbackReturn(nil, path: ownPhone, hotspot: phone, now: now) == nil,
+          "no fallback of Maxbar's own: no way back is owed")
+    check(phoneFallbackReturn(fallback, path: strangerPhone, hotspot: phone, now: now) == nil,
+          "another phone is someone's choice: no way back from it")
+    check(phoneFallbackReturn(fallback, path: onPhone, hotspot: phone, now: now) == nil,
+          "a phone whose name cannot be read is not proven to be the configured one")
+    check(phoneFallbackReturn(fallback, path: atHome, hotspot: phone, now: now) == nil,
+          "off the phone there is nothing to go back from")
+    var namedLikePhone = atHome
+    namedLikePhone.phoneName = phone
+    check(phoneFallbackReturn(fallback, path: namedLikePhone, hotspot: phone, now: now) == nil,
+          "a link off the phone subnet is not the phone, whatever name it carries")
+    check(phoneFallbackReturn(fallback, path: nil, hotspot: phone, now: now) == nil,
+          "an unreadable link owes no way back")
+    check(phoneFallbackReturn(fallback, path: ownPhone, hotspot: "", now: now) == nil,
+          "no hotspot name: no way back")
+    check(phoneFallbackReturn(fallback, path: ownPhone, hotspot: phone, now: now, handJoined: true) == nil,
+          "a phone chosen by hand is kept")
+    check(phoneFallbackReturn(fallback, path: ownPhone, hotspot: phone, now: now, autoJoin: false) == nil,
+          "Auto-join off: no way back")
+    check(phoneFallbackReturn(fallback, path: ownPhone, hotspot: phone, now: now, manualJoining: true) == nil,
+          "a manual join in progress: no way back")
+    check(fallbackHoldUntil(benchedUntil: now.addingTimeInterval(7200), dialedAt: now) == now.addingTimeInterval(600),
+          "the hold never outlasts 10 minutes after the dial, however long the bench")
+    check(fallbackHoldUntil(benchedUntil: now.addingTimeInterval(45), dialedAt: now) == now.addingTimeInterval(45),
+          "a shorter bench ends the hold sooner")
+    let soon = now.addingTimeInterval(30)
+    check(phoneFallbackHold(fallback, online: false, path: atHome, now: soon),
+          "back on the Wi-Fi it left, a dead link does not send the Mac to the phone again")
+    check(!phoneFallbackHold(fallback, online: false, path: atHome, now: fallback.until),
+          "the hold ends when the bench that stood at the dial runs out")
+    check(!phoneFallbackHold(fallback, online: true, path: atHome, now: soon),
+          "internet over the Wi-Fi itself ends the hold")
+    check(!phoneFallbackHold(fallback, online: false, path: elsewhere, now: soon),
+          "on another network the ordinary outage rules apply")
+    check(!phoneFallbackHold(fallback, online: false, path: ownPhone, now: soon),
+          "on the phone the hold does not apply")
+    check(!phoneFallbackHold(nil, online: false, path: atHome, now: soon),
+          "no fallback: no hold")
+    check(!phoneFallbackHold(fallback, online: false, path: nil, now: soon),
+          "an unreadable link holds nothing")
     g.observe(before: lost, after: lost, online: false)
     check(!g.due, "one disconnected poll is insufficient")
     g.observe(before: lost, after: lost, online: false)
@@ -442,6 +506,21 @@ do {
     check(benchSeconds(failures: 1, transientJoin: false) == 600, "no internet still sits out 10 min")
     check(benchSeconds(failures: 2, transientJoin: false) == 1200, "no internet still doubles")
     check(benchSeconds(failures: 0, transientJoin: false) == 600, "a zero count is treated as the first failure")
+    do {
+        // A refused try at a Wi-Fi sitting out a longer pause must not cut that pause short.
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var b = WiFiBenches()
+        b.bench(home, kind: .failed, now: start)
+        b.bench(home, kind: .refused, now: start.addingTimeInterval(60))
+        check(b.benched(home, now: start.addingTimeInterval(500)) != nil && b.benched(home, now: start.addingTimeInterval(600)) == nil,
+              "a refusal does not shorten a pause still running")
+        check(b.repeats(home, kind: .refused) == 1 && b.repeats(home, kind: .failed) == 1, "both counts are kept")
+        b.bench(car, kind: .refused, now: start)
+        check(b.benched(car, now: start.addingTimeInterval(40)) != nil && b.benched(car, now: start.addingTimeInterval(46)) == nil,
+              "a first refusal still sits out its short pause")
+        b.bench(home, kind: .failed, now: start.addingTimeInterval(700))
+        check(b.benched(home, now: start.addingTimeInterval(700 + 1200 - 1)) != nil, "a later failure extends the pause as before")
+    }
     check(benchDurationText(45) == "45 s" && benchDurationText(90) == "90 s", "a short pause is logged in seconds, never as 0 min")
     check(benchDurationText(600) == "10 min" && benchDurationText(7200) == "120 min", "a long pause is logged in minutes")
 

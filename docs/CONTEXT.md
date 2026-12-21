@@ -354,6 +354,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-21 · #18 — Maxbar goes back from a hotspot with no internet
+
+On 2026-12-21 Maxbar moved a Mac from its Wi-Fi to the hotspot after four failed checks (about 1.5 minutes). The hotspot had no internet either, and the Wi-Fi's 10-minute retry delay then kept the Mac on the dead hotspot until it was switched back by hand. The rule dates from 2026-11-19, so this is not a regression. Now a connected Wi-Fi needs eight failed checks (about 2 minutes) before Maxbar leaves it. Hotspot and no-link thresholds are unchanged. When the hotspot Maxbar dialed fails its first two checks too, Maxbar goes back to the Wi-Fi it left, setting aside that Wi-Fi's retry delay for that search. If the Wi-Fi is not heard, it keeps looking for up to 10 minutes from the dial while the usual hotspot redial continues. Back on the Wi-Fi, the hotspot is not dialed again from it within those 10 minutes, unless internet returns. A hotspot that had internet, a hand-chosen or other phone, an opened lid, Auto-join off, a renamed hotspot and Location access off all keep the ordinary rules. `tools/maxbar/test_watchdog.py` replays the real poll, search and dial code against a scripted radio; it fails on the previous build.
+
 ### 2026-12-21 · #17 — Claude rows Anthropic reports no five-hour window for
 
 Since 2026-12-20, Anthropic's answers for the pool's Claude accounts carry the weekly window and no five-hour window: no `-5h-` header on live responses, and no `session` entry in the usage read. Record that as positive knowledge (`quota.fiveHourAbsent`), the twin of `weeklyAbsent`. A 5h reading or a five-hour refusal clears it. A window name this build does not know leaves it as it was, and is logged once by name. The row reads `active` with `Ses none`. "Unchecked", and its note, stay only on a row with no usable answer. Routing and reset decisions are unchanged. Window names (never values) are kept in the status for checking.

@@ -88,7 +88,10 @@ struct WiFiPath: Equatable, Sendable {
 struct OutageGate {
     private(set) var failures = 0
     private var path: WiFiPath?
-    var due: Bool { failures >= (path?.associated == false ? 2 : 4) }
+    /// No link: two checks. The phone: four, as before. A Wi-Fi that stays connected: eight
+    /// (twice what it was: about 2 min, each check taking up to 16 s). On 2026-12-21 four
+    /// checks moved the Mac from a home Wi-Fi to a phone that had no internet either.
+    var due: Bool { failures >= outageChecks(associated: path?.associated, onPhone: path?.isPhone) }
 
     mutating func observe(before: WiFiPath?, after: WiFiPath?, online: Bool) {
         defer { path = after }
@@ -98,6 +101,52 @@ struct OutageGate {
         }
         failures = path == after ? failures + 1 : 1
     }
+}
+
+/// Failed checks before Maxbar acts on an outage (OutageGate.due).
+func outageChecks(associated: Bool?, onPhone: Bool?) -> Int {
+    guard associated == true else { return 2 }
+    return onPhone == true ? 4 : 8
+}
+
+/// Maxbar dialed the phone from a Wi-Fi that failed its checks. That Wi-Fi is owed a way
+/// back when the phone has no internet either (phoneFallbackReturn), and until `until` (when
+/// its bench ran out at the time of the dial) the phone is not dialed again from it
+/// (phoneFallbackHold). A later bench of the same Wi-Fi does not stretch that.
+struct PhoneFallback: Equatable, Sendable {
+    let leftFor: String
+    let until: Date
+}
+
+/// The Wi-Fi to go back to from a phone that has no internet either: the one Maxbar left for
+/// this fallback. Only on the configured phone, proven by its own name (a phone link's name is
+/// read only with Location access, and path equality ignores it), and never for a phone chosen
+/// by hand, with Auto-join off, or while a manual join runs. The way back still goes through
+/// the usual join gates; only the bench of this one Wi-Fi is set aside for it.
+/// The way back lasts as long as the hold would (`until`): past it, the ordinary rules decide.
+func phoneFallbackReturn(_ fallback: PhoneFallback?, path: WiFiPath?, hotspot: String, now: Date,
+                         handJoined: Bool = false, autoJoin: Bool = true, manualJoining: Bool = false) -> String? {
+    guard autoJoin, !manualJoining, !handJoined, let fallback, fallback.until > now, let path, path.isPhone,
+          !hotspot.isEmpty, path.phoneName == hotspot else { return nil }
+    return fallback.leftFor
+}
+
+/// When the hold on dialing the phone ends: when the Wi-Fi's bench at the dial runs out, and
+/// never more than 10 minutes after the dial (kWiFiCooldownSeconds). A Wi-Fi that has failed
+/// many times has a long bench, and the phone must still be tried again within minutes.
+func fallbackHoldUntil(benchedUntil: Date, dialedAt: Date) -> Date {
+    min(benchedUntil, dialedAt.addingTimeInterval(kWiFiCooldownSeconds))
+}
+
+/// Whether the phone stays undialed from the Wi-Fi Maxbar went back to: on that Wi-Fi only
+/// (proven by name), while it has no internet, until the bench that stood when the phone was
+/// dialed would have run out. The Mac already tried the phone and found no internet there, so
+/// it stays put instead of moving between two dead links. After that the phone is tried
+/// again, so a phone whose internet came back is not missed for long.
+func phoneFallbackHold(_ hold: PhoneFallback?, online: Bool, path: WiFiPath?, now: Date) -> Bool {
+    guard let hold, hold.until > now, !online, let path, !path.isPhone,
+          path.networkName == hold.leftFor else { return false }
+    return true
 }
 
 func discoveryCount(_ count: Int, incomplete: Bool) -> String {
@@ -521,11 +570,14 @@ struct WiFiBenches: Sendable {
         return (benchSeconds(failures: n, transientJoin: kind == .refused), n)
     }
 
+    /// A new failure never shortens a pause still running: a refused try (45 s) at a Wi-Fi
+    /// sitting out 10 min leaves the 10 min, or the two links would alternate every minute.
     mutating func bench(_ ssid: String, kind: WiFiBenchKind, now: Date) -> TimeInterval {
         let (seconds, n) = pause(ssid, kind: kind)
         failures[kind, default: [:]][ssid] = n
-        until[ssid] = now + seconds
-        return seconds
+        let end = now + seconds
+        until[ssid] = max(until[ssid] ?? end, end)
+        return until[ssid]!.timeIntervalSince(now)
     }
 
     /// A join went through: refusals start over. A no-internet count stands until the

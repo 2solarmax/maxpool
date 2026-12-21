@@ -33,6 +33,8 @@ jobs:
           persist-credentials: false
       - name: Wi-Fi exclusion checks
         run: bash tools/maxbar/test_wifi_exclusions.sh
+      - name: Watchdog decisions (replayed with synthetic links)
+        run: python3 tools/maxbar/test_watchdog.py
       - name: Checks fail on a broken matcher (mutation)
         run: |
           # Prove the checks can fail: a copy whose filter lets everything through must die.
@@ -282,11 +284,140 @@ jobs:
             'return currentName == target && onSavedNetwork ? .target : .otherLink' \
             'return currentName == target || !fromTimeout ? .target : .otherLink' \
             'after a join that went through, a different readable network is not the target'
+          # The way back from a phone with no internet (2026-12-21): each rule is checked alone.
+          run_mutant linked-wait-four "$H" \
+            'return onPhone == true ? 4 : 8' \
+            'return onPhone == true ? 4 : 4' \
+            'seven failures on the new route are not enough'
+          run_mutant phone-wait-eight "$H" \
+            'return onPhone == true ? 4 : 8' \
+            'return onPhone == true ? 8 : 8' \
+            'the phone keeps its old four-check rule'
+          run_mutant return-any-phone "$H" \
+            '!hotspot.isEmpty, path.phoneName == hotspot else { return nil }' \
+            '!hotspot.isEmpty else { return nil }' \
+            'another phone is someone'"'"'s choice'
+          run_mutant return-off-phone "$H" \
+            'fallback.until > now, let path, path.isPhone,' \
+            'fallback.until > now, let path,' \
+            'a link off the phone subnet is not the phone, whatever name it carries'
+          run_mutant return-over-hand-join "$H" \
+            'guard autoJoin, !manualJoining, !handJoined, let fallback' \
+            'guard autoJoin, !manualJoining, let fallback' \
+            'a phone chosen by hand is kept'
+          run_mutant hold-no-deadline "$H" \
+            'guard let hold, hold.until > now, !online,' \
+            'guard let hold, !online,' \
+            'the hold ends when the bench that stood at the dial runs out'
+          run_mutant hold-survives-recovery "$H" \
+            'guard let hold, hold.until > now, !online,' \
+            'guard let hold, hold.until > now,' \
+            'internet over the Wi-Fi itself ends the hold'
+          run_mutant hold-uncapped "$H" \
+            'min(benchedUntil, dialedAt.addingTimeInterval(kWiFiCooldownSeconds))' \
+            'benchedUntil' \
+            'the hold never outlasts 10 minutes after the dial'
+          run_mutant way-back-forever "$H" \
+            'let fallback, fallback.until > now, let path' \
+            'let fallback, let path' \
+            'the way back lapses with the hold'
+          run_mutant refusal-shortens-pause "$H" \
+            'until[ssid] = max(until[ssid] ?? end, end)' \
+            'until[ssid] = end' \
+            'a refusal does not shorten a pause still running'
+          run_mutant hold-any-network "$H" \
+            'path.networkName == hold.leftFor else { return false }' \
+            'path.associated else { return false }' \
+            'on another network the ordinary outage rules apply'
           # A refused network must not be retried at every look: 9 tries an hour against 6.
           run_mutant refusal-retried-every-look "$H" \
             'let factor = transientJoin ? kWiFiRefusedBackoffFactor : 2' \
             'let factor = 2.0' \
             'a network macOS keeps refusing gets 6 tries in the first hour'
+      - name: Watchdog decisions fail on a broken rule (mutation)
+        run: |
+          # The replay runs the real poll, search and dial code; a mutant changes one
+          # controller line and must fail the replay check named next to it.
+          run_watchdog_mutant() {
+            local name="$1" old="$2" new="$3" expect="$4"
+            local dir="$RUNNER_TEMP/watchdog-$name"
+            mkdir -p "$dir"
+            cp tools/maxbar/*.swift tools/maxbar/test_watchdog.py "$dir/"
+            python3 - "$dir/Maxbar.swift" "$old" "$new" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          old, new = sys.argv[2], sys.argv[3]
+          if src.count(old) != 1:
+              sys.exit("mutation did not apply exactly once: update the pattern in maxbar.yml")
+          pathlib.Path(sys.argv[1]).write_text(src.replace(old, new), encoding="utf-8")
+          PY
+            local out
+            if out=$(python3 "$dir/test_watchdog.py" 2>&1); then
+              echo "$out"; echo "mutant '$name' survived: the replay cannot fail"; exit 1
+            fi
+            echo "$out" | grep -q "^FAIL .*$expect" || { echo "$out"; echo "mutant '$name' did not fail its check (compile error?)"; exit 1; }
+            echo "mutant '$name' killed by: $(echo "$out" | grep "^FAIL .*$expect" | head -1)"
+          }
+          run_watchdog_mutant no-way-back \
+            'phoneFallback = left' \
+            '_ = left' \
+            'a second offline phone check returns to the Wi-Fi it left'
+          run_watchdog_mutant bench-not-lifted \
+            'if let goBackTo { cooldown.remove(goBackTo) }' \
+            '_ = goBackTo' \
+            'a second offline phone check returns to the Wi-Fi it left'
+          run_watchdog_mutant source-not-first \
+            'candidates.insert(candidates.remove(at: i), at: 0)' \
+            '_ = i' \
+            'source first even when another Wi-Fi has priority'
+          run_watchdog_mutant no-hold \
+            'if let hold = fallbackHold, phoneFallbackHold(hold, online: online, path: path, now: nowDate) {' \
+            'if let hold = fallbackHold, false, phoneFallbackHold(hold, online: online, path: path, now: nowDate) {' \
+            'cannot bounce back to the dead phone'
+          run_watchdog_mutant hold-not-recorded \
+            'fallbackHold = way' \
+            'fallbackHold = nil' \
+            'cannot bounce back to the dead phone'
+          run_watchdog_mutant scan-miss-consumes \
+            'if choice == fallbackChoice, !lastSearchInRange.contains(name) { phoneFallback = way }' \
+            '' \
+            'a scan miss does not consume the return'
+          run_watchdog_mutant return-at-first-check \
+            'let kFallbackReturnChecks = 2' \
+            'let kFallbackReturnChecks = 1' \
+            'one offline phone check does not move the Mac yet'
+          run_watchdog_mutant phone-worked-still-returns \
+            'if onHotspot { phoneFallback = nil }' \
+            '' \
+            'a phone that had internet owes no way back'
+          run_watchdog_mutant choice-undone \
+            'if choice == fallbackChoice, !lastSearchInRange.contains(name) { phoneFallback = way }' \
+            'if !lastSearchInRange.contains(name) { phoneFallback = way }' \
+            'turning Auto-join off during the way back ends it'
+          run_watchdog_mutant search-every-poll \
+            'outage = OutageGate()   // look again after a full wait, not on every poll' \
+            '' \
+            'a hold searches after a full wait, not every poll'
+          run_watchdog_mutant redial-skipped \
+            'if choice == fallbackChoice, !lastSearchInRange.contains(name) { phoneFallback = way }' \
+            'if choice == fallbackChoice, !lastSearchInRange.contains(name) { phoneFallback = way }; renderMenu(); return' \
+            'with the Wi-Fi out of range the dead phone is still redialed'
+          run_watchdog_mutant hold-over-choice \
+            'if choice == fallbackChoice { fallbackHold = way }' \
+            'fallbackHold = way' \
+            'a choice made during the way back drops the hold it would set'
+          run_watchdog_mutant two-searches-a-poll \
+            'if !handJoined, !searched, await tryKnownWiFi(' \
+            'if !handJoined, await tryKnownWiFi(' \
+            'on a dead phone one poll runs one search'
+          run_watchdog_mutant dial-over-choice \
+            'if await dialPhone(path: path), let left, choice == fallbackChoice {' \
+            'if await dialPhone(path: path), let left {' \
+            'a lid opened during the dial leaves the ordinary rules in charge'
+          run_watchdog_mutant hold-not-ended-by-recovery \
+            'if !onHotspot { fallbackHold = nil; fallbackHoldLogged = false }' \
+            '' \
+            'verified recovery ends the phone hold'
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists
