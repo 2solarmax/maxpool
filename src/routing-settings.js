@@ -12,7 +12,7 @@
 
 import { resolveStickyBusyBudget } from './account-manager.js';
 import { DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
-import { MOVE_MODES, MOVE_ROWS, cellsFor, readMoveTable, validCells } from './move-table.js';
+import { isCustomTable, MOVE_MODES, MOVE_ROWS, cellsFor, validCells } from './move-table.js';
 
 export const ROUTING_SETTINGS_VERSION = 1;
 export const PROVIDERS = ['claude', 'zai', 'kimi', 'codex'];
@@ -66,13 +66,15 @@ export function describeRoutingSettings(am, bands = {}, env = process.env) {
   // A saved move-over table is the install's own setting: the mode then reads `custom` and the
   // table says which mode it started from. With none, the cells are what the mode and the
   // keys g, k, o produce today (a projection), and no raw snapshot is ever sent.
-  const saved = readMoveTable(s);
+  const edited = isCustomTable(s);
   const cells = cellsFor(s);
   const flag = (key) => ({ value: s[key] === true, source: s[key] === true ? 'local' : 'default' });
   return {
     version: ROUTING_SETTINGS_VERSION,
-    mode: saved ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
-    moveTable: cells ? { value: { version: 1, from: saved?.from ?? mode, cells }, source: saved ? 'local' : 'default' } : null,
+    // `custom` only for an edited table: a saved default (new install) or a saved copy of the
+    // preset reads as the mode in force.
+    mode: edited ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
+    moveTable: cells ? { value: { version: 1, from: mode, cells }, source: edited ? 'local' : 'default' } : null,
     orderedChoice: flag('orderedChoice'),
     localFirst: flag('localFirst'),
     wideBusyWait: flag('wideBusyWait'),

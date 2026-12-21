@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { TUI, __tuiTest, PANEL_LEGEND, PANEL_HINT } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-import { cellsFor, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
+import { cellsFor, isCustomTable, presetMoveTable, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
 
 const { strip } = __tuiTest;
 const HOUR = 3_600_000;
@@ -421,7 +421,7 @@ for (const family of ['claude', 'zai', 'kimi', 'codex']) {
   test(`[ and ] reach ${LABEL[family]}; d and c save that provider's peak settings`, async () => {
     const { key, frame, settings, am } = terminal({ scheduler: { providers: { [family]: { ...PEAK, peakCap: 1, peakDepreference: true } } } });
     for (const f of ['zai', 'kimi', 'codex', 'claude']) { if (f === family) break; key(']'); }
-    assert.match(frame(), new RegExp(`\\] Peak {2}${LABEL[family]} {2}d back of queue {2}c back of queue from off`));
+    assert.match(frame(), new RegExp(`\\] Peak {2}${LABEL[family]} {2}d back of queue {2}c back of queue from off · default`));
     key('d');
     await settle();
     assert.deepEqual(settings(), [{ providers: { [family]: { peakDepreference: false } } }]);
@@ -604,9 +604,10 @@ test('a pin that ends is removed from the file by the normal save, without a key
 
 test('new install: its default table is not an edit; r and a preset restore it, never Never-for-Claude→GLM', async () => {
   const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
-  assert.match(t.frame(), /Mode {2}One account per session/, 'not shown as custom');
+  assert.match(t.frame(), /Mode {2}One account per session · default table/, 'names what is in force');
+  assert.doesNotMatch(t.frame(), /custom/, 'the default table is not an edit');
   t.key('r');
-  assert.match(t.frame(), /Nothing edited/);
+  assert.match(t.frame(), /Nothing edited: this is the default table/);
   await choose(t, 'never');
   assert.match(t.frame(), /Mode {2}custom/);
   t.key('r'); t.key('y');
@@ -684,4 +685,253 @@ test('drawing the weekly policy text never ends a cap lift (it peeks)', () => {
   am._weeklyState = (a, now, opts) => { calls.push(opts); return orig(a, now, opts); };
   __tuiTest.weeklyPolicyText(am, am.accounts[0]);
   assert.deepEqual(calls.map(o => o?.peek), [true]);
+});
+
+// ── council batch at ce90b0f ──────────────────────────────────────────────────────────
+
+test('(1) isCustomTable is the one predicate: no table, a copy of the preset, and a new install\'s default are not edits', () => {
+  assert.equal(isCustomTable({ routingMode: 'balance' }), false, 'no table');
+  assert.equal(isCustomTable({ routingMode: 'balance', moveTable: { version: 1, from: 'balance', cells: presetMoveTable('balance') } }), false, 'equals the preset');
+  assert.equal(isCustomTable({ routingMode: 'sticky', moveTable: newInstallMoveTable() }), true, 'without the marker it differs from sticky, so it is an edit');
+  assert.equal(isCustomTable({ routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 }), false, 'the new install\'s default');
+  const edited = newInstallMoveTable(); edited.cells.claude.zai = 'never';
+  assert.equal(isCustomTable({ routingMode: 'sticky', moveTable: edited, moveTableDefaults: 1 }), true, 'a changed default is an edit');
+});
+
+test('(1) describeRoutingSettings says custom only for an edited table; the panel, header and r agree', async () => {
+  const fresh = terminal({ scheduler: { routingMode: 'balance', moveTable: { version: 1, from: 'balance', cells: presetMoveTable('balance') } } });
+  assert.equal(fresh.am.routingSettings().mode.value, 'balance');
+  assert.equal(fresh.tui._tableEdited(), false);
+  assert.match(fresh.frame(), /Mode {2}Balance all/);
+  assert.match(fresh.tui._routingLine(fresh.tui._routingModeDef('balance').label, ''), /Balance all/);
+  fresh.key('r');
+  assert.match(fresh.frame(), /Nothing edited/);
+  const { AccountManager } = await import('../src/account-manager.js');
+  const { describeRoutingSettings } = await import('../src/routing-settings.js');
+  const dflt = new AccountManager([], 0.9, { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 });
+  assert.equal(describeRoutingSettings(dflt, {}).mode.value, 'sticky', 'a new install reports its mode, not custom');
+});
+
+test('(2) new install: the Mode line names the mode and the default table; r has something to go back to', () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
+  const screen = t.frame();
+  assert.match(screen, /Mode {2}One account per session · default table/);
+  assert.match(screen, /Claude {3}— {10}When out {3}When out/, 'the default table has Claude → GLM and Kimi When out');
+});
+
+test('(3) the notice reads the cells the panel draws, and a cloud\'s custom table bars a move whatever its mode', () => {
+  const team = new AccountManager([oauth('c1')], 0.9, { routingMode: 'balance',
+    moveTable: { version: 1, from: 'balance', cells: { ...presetMoveTable('balance'), claude: { zai: 'never', kimi: 'anytime', codex: 'anytime' } } } }).getStatus();
+  const t = terminal({ scheduler: { routingMode: 'balance' }, accounts: [oauth('a1'), glm('g1')] });
+  const link = { name: 'team', url: 'http://127.0.0.1:9', status: team, lastOkAt: Date.now(), lastError: null };
+  t.am.poolLinks = [link];
+  t.am.accounts[1].remote = { link, linkName: 'team', remoteName: 'g1' };
+  Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+  t.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  assert.deepEqual(t.tui._unusedCapacityNotices(), ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud']);
+  const local = terminal({ scheduler: { routingMode: 'sticky' }, accounts: [oauth('a1'), glm('g1')] });
+  Object.assign(local.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+  local.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  assert.deepEqual(local.tui._unusedCapacityNotices(), ['Claude → GLM Never: 1 GLM idle, 1 waiting · g to change']);
+  assert.equal(local.tui._unusedCapacityNotices().includes('team'), false);
+});
+
+test('(4) one scope line under the table and one under the pause point; each cloud\'s mode or custom is named', () => {
+  const t = terminal();
+  const screen = t.frame();
+  const scope = screen.split('\n').filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud\./.test(l));
+  assert.equal(scope.length, 1, 'under the table (the one under t is on the pause-point list):\n' + screen);
+  const pos = screen.split('\n');
+  assert.ok(pos.findIndex(l => /Applies to this Mac's/.test(l)) > pos.findIndex(l => /ChatGPT {2}—/.test(l)), 'it sits under the table');
+  t.key('t');
+  assert.match(t.frame(), /Applies to this Mac's accounts/, 'under the pause point');
+  const team = new AccountManager([oauth('c1')], 0.9, { routingMode: 'prefer-claude' }).getStatus();
+  const custom = new AccountManager([oauth('c1')], 0.9, { routingMode: 'prefer-claude',
+    moveTable: { version: 1, from: 'prefer-claude', cells: { ...presetMoveTable('prefer-claude'), codex: { claude: 'never', zai: 'never', kimi: 'never' } } } }).getStatus();
+  const u = terminal();
+  u.am.poolLinks = [{ name: 'team', url: 'x', status: team, lastOkAt: 1 }, { name: 'east', url: 'x', status: custom, lastOkAt: 1 }];
+  const withClouds = u.frame();
+  assert.match(withClouds, /cloud team: Prefer Claude/);
+  assert.match(withClouds, /cloud east: custom table/);
+});
+
+test('(5) the peak cycle asks before "No requests during peak hours"; the share steps save at once', async () => {
+  const t = terminal({ scheduler: { providers: { zai: { ...PEAK, peakCap: 0.25 } } } });
+  t.key('c');                                  // 25% → 0: the refusal step
+  assert.equal(t.tui.mode, 'confirm');
+  assert.match(t.tui.confirmTitle, /No GLM requests during peak hours\?/);
+  assert.equal(t.settings().length, 0, 'nothing saved before y');
+  t.key('y');
+  await settle();
+  assert.deepEqual(t.settings(), [{ providers: { zai: { peakCap: 0 } } }]);
+  assert.match(t.frame(), /c No requests during peak hours/);
+  assert.doesNotMatch(t.frame(), /back of queue from off|never in peak/);
+  t.key('c');                                  // 0 → off: a share step
+  await settle();
+  assert.deepEqual(t.settings()[1], { providers: { zai: { peakCap: 1 } } });
+  assert.equal(t.tui.mode, 'routingPanel', 'no confirmation for a share step');
+});
+
+test('(6) the t list gives one sentence on why the pause point is below 100%, with no minute figure', () => {
+  const t = terminal();
+  t.key('t');
+  const screen = t.frame().replace(/\s+/g, ' ');
+  assert.match(screen, /Below 100% because readings can lag, a running reply keeps using the window, and a refusal costs a move\./);
+  assert.doesNotMatch(screen, /\d+ ?(minute|min|second)s?\b/, 'no fixed figure');
+});
+
+test('(7) each pin duration shows its end time', () => {
+  const t = terminal();
+  t.key('p'); t.key('enter');
+  const screen = t.frame();
+  assert.match(screen, /1 hour \(ends \d\d:\d\d\)/);
+  assert.match(screen, /4 hours \(ends \d\d:\d\d\)/);
+  assert.match(screen, /until tomorrow \(ends 04:00\)/);
+  assert.match(screen, /the rest of the day \(ends 00:00\)/);
+});
+
+test('(8) pinning from the Accounts screen asks how long first, on the routing screen', async () => {
+  const t = terminal({ accounts: [oauth('a1'), oauth('a2')] });
+  t.key('esc');
+  t.key('a');
+  t.key('p');
+  assert.equal(t.tui.mode, 'select');
+  t.key('enter');                              // on a1
+  assert.equal(t.tui.mode, 'routingPanel', 'no confirmation: the duration choice');
+  assert.equal(t.tui._panel.view, 'pinDuration');
+  assert.match(t.frame(), /How long should the pin on a1 last\?/);
+  assert.deepEqual(t.saved, [], 'nothing saved until a duration is chosen');
+  t.key('enter');
+  await settle();
+  assert.equal(t.saved.length, 1);
+  assert.equal(t.saved[0].proposed.routing.preferredAccount, 'a1');
+  assert.equal(typeof t.saved[0].proposed.routing.pinExpiresAt, 'number');
+});
+
+test('(9) the preset confirmation says the edited table and its restore are replaced', async () => {
+  const t = terminal();
+  await choose(t, 'never');
+  t.key('m'); t.key('down'); t.key('enter');
+  assert.equal(t.tui.mode, 'confirm');
+  assert.match(t.tui.confirmDetail, /edited table and its restore point are replaced/);
+  assert.match(t.tui.confirmDetail, /r can no longer bring them back/);
+});
+
+test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and switch rows', async () => {
+  const t = terminal({ scheduler: { providers: { zai: { ...PEAK, peakCap: 0.5, peakDepreference: true } } } });
+  for (let i = 0; i < 3; i++) t.key(']');      // to GLM
+  const fresh = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
+  assert.match(fresh, /c back of queue from 50% · default/, 'a value equal to the shipped one is default');
+  assert.match(fresh, /b Wait for busy account 60s · default/);
+  assert.match(fresh, /w Count the week on · default/);
+  assert.match(fresh, /e Per-person routing on · default/);
+  t.key('w'); await settle();
+  t.key('e'); await settle();
+  t.key('s'); t.key('enter'); await settle();
+  const changed = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
+  assert.match(changed, /w Count the week off · local/);
+  assert.match(changed, /e Per-person routing off · local/);
+  assert.match(changed, /s Order of choice {2}1 of 3 switches on · local/);
+  const on = terminal({ scheduler: { providers: { zai: { ...PEAK, peakCap: 0.25 } } } });
+  for (let i = 0; i < 3; i++) on.key(']');
+  assert.match(on.frame().replace(/\x1b\[[0-9;]*m/g, ''), /c back of queue from 25% · local/, 'a changed peak cap is local');
+});
+
+// ── round-2 review ────────────────────────────────────────────────────────────────────
+
+test('(11) restore on a new install brings back the mode with the table', async () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
+  t.key('m'); t.key('down'); t.key('down'); t.key('enter');     // the preset prefer-zai replaces mode and table
+  await settle();
+  assert.equal(t.am.scheduler.routingMode, 'prefer-zai');
+  await choose(t, 'never');                                      // an edit, on the new install
+  t.key('r'); t.key('y');
+  await settle();
+  assert.deepEqual(t.settings().at(-1), { scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable() } });
+  assert.equal(t.am.scheduler.routingMode, 'sticky', 'the default table\'s mode came back with it');
+  assert.deepEqual(t.am.scheduler.moveTable, newInstallMoveTable());
+  assert.equal(t.tui._tableEdited(), false);
+});
+
+test('(11) an edited table restores to the mode it started from, with that mode\'s own cells', async () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky' } });
+  t.key('m'); t.key('down'); t.key('enter');                     // prefer-claude
+  await settle();
+  await choose(t, 'never');
+  assert.equal(t.am.scheduler.moveTable.from, 'prefer-claude');
+  t.key('r'); t.key('y');
+  await settle();
+  assert.deepEqual(t.settings().at(-1), { clearMoveTable: true }, 'same mode: nothing to switch, the table goes');
+  assert.equal(t.am.scheduler.moveTable, undefined);
+  assert.equal(t.am.scheduler.routingMode, 'prefer-claude');
+  // Started from one mode, while another is in force: restore brings the starting mode back.
+  const u = terminal({ scheduler: { routingMode: 'prefer-claude' } });
+  await choose(u, 'never');
+  assert.equal(u.am.scheduler.moveTable.from, 'prefer-claude');
+  u.am.scheduler.routingMode = 'prefer-kimi';
+  u.config.scheduler.routingMode = 'prefer-kimi';
+  u.key('r'); u.key('y');
+  await settle();
+  assert.deepEqual(u.settings().at(-1), { scheduler: { routingMode: 'prefer-claude' }, clearMoveTable: true });
+  assert.equal(u.am.scheduler.routingMode, 'prefer-claude');
+  assert.equal(u.am.scheduler.moveTable, undefined);
+});
+
+test('(12) the header reads the table\'s cells while a table is in force, and the old keys otherwise', () => {
+  const n = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } },
+    ).tui;
+  assert.match(strip(n._tableCrossProviderText()), /Cross-provider: GLM when out/, 'the table lets Claude move to GLM');
+  const legacy = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' } }).tui;
+  assert.match(strip(legacy._crossProviderText()), /Cross-provider: never/);
+  assert.equal(legacy.am.scheduler.moveTable, undefined);
+});
+
+test('(13) a failed pin-end save does not overwrite a pin set meanwhile, and never puts the dead pin back in memory', async () => {
+  const endsAt = Date.now() - 1000;
+  const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a1', pinExpiresAt: endsAt } });
+  t.am.setRoutingMode('preferred', 'a1', endsAt);
+  assert.equal(t.am.expirePin(Date.now()), true);
+  t.am.lastPinEnded = { at: Date.now(), account: 'a1', expiresAt: endsAt };
+  t.tui.saveConfig = async () => { throw new Error('disk full'); };
+  t.tui._expirePinIfDue();
+  await settle();
+  assert.equal(t.am.routingMode, 'automatic', 'the router stays automatic');
+  assert.deepEqual(t.config.routing, { mode: 'preferred', preferredAccount: 'a1', pinExpiresAt: endsAt }, 'only the block this save wrote is put back');
+  // A newer pin set while the failed save was in flight is not overwritten.
+  const u = terminal({ routing: { mode: 'preferred', preferredAccount: 'a1', pinExpiresAt: endsAt } });
+  u.am.setRoutingMode('preferred', 'a1', endsAt);
+  u.am.expirePin(Date.now());
+  u.am.lastPinEnded = { at: Date.now(), account: 'a1', expiresAt: endsAt };
+  let reject;
+  u.tui.saveConfig = () => new Promise((_res, rej) => { reject = rej; });
+  u.tui._expirePinIfDue();
+  u.config.routing = { mode: 'preferred', preferredAccount: 'a2', pinExpiresAt: Date.now() + HOUR };   // a newer pin
+  reject(new Error('disk full'));
+  await settle();
+  assert.equal(u.config.routing.preferredAccount, 'a2', 'the newer pin is kept');
+  assert.equal(u.am.routingMode, 'automatic');
+  assert.equal(u.tui._seenPinEnd, null, 'the next tick retries');
+});
+
+test('(14) unused-capacity notices appear once on the routing screen and do not push the controls off at 80x24', () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' }, accounts: [oauth('a1'), glm('g1')] });
+  Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+  am0(t).queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  const lines = t.frame().split('\n');
+  assert.equal(lines.length, 24);
+  assert.equal(lines.filter(l => /Claude → GLM Never/.test(l)).length, 1, 'once:\n' + lines.join('\n'));
+  assert.ok(lines.some(l => /e Per-person routing/.test(l)), 'the last control row is still on screen');
+  assert.match(lines[23], /Esc Back/);
+  function am0(x) { return x.am; }
+});
+
+test('(15) a cloud account\'s own pause point is its bench: the row does not read "5h paused" while it serves', () => {
+  const cloudStatus = new AccountManager([], 0.9).getStatus();   // the cloud\'s default: 90%
+  const link = { name: 'team', url: 'http://127.0.0.1:9', status: cloudStatus, lastOkAt: Date.now(), lastError: null };
+  const t = terminal({ accounts: [oauth('cloud-row', { remote: { link, linkName: 'team', remoteName: 'cloud-row' } })] });
+  const a = t.am.accounts[0];
+  a.sessionThreshold = 0.95;                                        // the account\'s own pause point, above the cloud default
+  Object.assign(a.quota, { unified5h: 0.92, unified5hReset: Date.now() + HOUR, unified7d: 0.2, unified7dReset: Date.now() + 72 * HOUR });
+  const row = strip(t.tui._renderAcct(0, 11, true));
+  assert.doesNotMatch(row, /5h paused/, `92% is under the account\'s own 95%: ${row}`);
 });

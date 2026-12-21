@@ -416,7 +416,7 @@ test('fiveHourReading: utilization, reset and the time the 5-hour VALUE was take
   read5h(c, 0.7, 2 * H); c.quota.fiveHourReadAt = clock.now - 5000;
   assert.deepEqual(fiveHourReading(c), { util: 0.7, resetAt: clock.now + 2 * H, at: clock.now - 5000 });
   c.quota.lastHeaderQuotaAt = clock.now; c.quota.lastProbeOkAt = clock.now;
-  assert.equal(fiveHourReading(c).at, clock.now - 5000, 'a later header or probe that left the number as it was does not make it newer');
+  assert.equal(fiveHourReading(c).at, clock.now - 5000, 'the last header and probe times are not the 5-hour reading\'s time');
   delete c.quota.fiveHourReadAt;
   assert.equal(fiveHourReading(c).at, null, 'a value this pool never stamped has no time (no stand-in from header or probe times)');
   read5h(g, 0.4);
@@ -678,28 +678,59 @@ test('an unknown family or an unusable pause point records nothing', () => {
 // ── The 5-hour reading time moves only with the number ───────────────────────────────────
 const H5 = 'anthropic-ratelimit-unified-5h-utilization';
 
-test('fiveHourReadAt moves only when the 5-hour number changes: repeats, weekly-only headers and same-value probes leave it', () => quiet(() => {
+test('fiveHourReadAt stamps every 5-hour reading a writer received, the same number included; no meter and no value move nothing', () => quiet(() => {
   const am = manager([claude('c'), glm('g')]);
   const [c, g] = am.accounts;
   am.updateQuota(0, { [H5]: '0.4' });
-  const first = c.quota.fiveHourReadAt;
-  assert.equal(first, clock.now, 'a first reading is stamped');
+  assert.equal(c.quota.fiveHourReadAt, clock.now, 'a reply\'s 5-hour header is a reading');
   clock.now += 60_000;
   am.updateQuota(0, { [H5]: '0.4' });
+  assert.equal(c.quota.fiveHourReadAt, clock.now, 'the same number measured again is a new reading: its age restarts');
+  const measured = clock.now;
+  clock.now += 60_000;
   am.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.3' });
+  am.applyUsageData(0, { fiveHour: { utilization: null, resetAt: clock.now + H } });
+  assert.equal(c.quota.fiveHourReadAt, measured, 'a weekly-only header and a probe with no 5-hour value measured nothing');
+  assert.equal(c.quota.lastHeaderQuotaAt, clock.now, 'while the header time did move: it is not the reading\'s time');
   am.applyUsageData(0, { fiveHour: { utilization: 0.4, resetAt: clock.now + H } });
-  assert.equal(c.quota.fiveHourReadAt, first, 'the same number again is not a new reading');
-  assert.equal(c.quota.lastHeaderQuotaAt, clock.now, 'while the header time did move (the old stand-in)');
-  clock.now += 1000;
-  am.updateQuota(0, { [H5]: '0.41' });
-  assert.equal(c.quota.fiveHourReadAt, clock.now, 'a changed number is');
+  assert.equal(c.quota.fiveHourReadAt, clock.now, 'a probe of the same number is a reading too');
+  assert.equal(c.quota.fiveHourReadValue, 0.4);
   am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.2, resetAt: clock.now + H }, wk: null });
   const gFirst = g.quota.fiveHourReadAt;
   assert.equal(gFirst, clock.now);
   clock.now += 30_000;
-  am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.2, resetAt: g.quota.providerSesReset }, wk: null });
   am.updateQuota(1, {});
-  assert.equal(g.quota.fiveHourReadAt, gFirst, 'a GLM probe of the same number and a header-less GLM reply change nothing');
+  assert.equal(g.quota.fiveHourReadAt, gFirst, 'a GLM reply carries no 5-hour meter: not a reading');
+  am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.2, resetAt: g.quota.providerSesReset }, wk: null });
+  assert.equal(g.quota.fiveHourReadAt, clock.now, 'a GLM probe of the same number is');
+  // A window whose reset was already spent stores no reading, whatever the probe said.
+  clock.now += 30_000;
+  g.quota.zaiSessionRedeemedUntil = g.quota.providerSesReset;
+  am.applyProviderUsage(1, { source: 'zai', ses: { utilization: 0.9, resetAt: g.quota.providerSesReset }, wk: null });
+  assert.equal(g.quota.providerSes, null, 'precondition: the redeemed window stores nothing');
+  assert.equal(g.quota.fiveHourReadAt, clock.now - 30_000, 'and so stamps nothing');
+}));
+
+test('a reading taken again with the same number restarts the age at dispatch and is the reply\'s rise of none', () => quiet(() => {
+  const am = scoringManager([claude('c')]);
+  const [c] = am.accounts;
+  am.updateQuota(0, { [H5]: '0.5' });
+  clock.now += 20 * 60_000;
+  am.updateQuota(0, { [H5]: '0.5' });                  // measured again 20 minutes later
+  clock.now += 10_000;
+  const ri = { ...inference, now: clock.now, pinAccount: 'c', onlyProvider: 'claude' };
+  const lease = am.acquireAccount(ri);
+  assert.equal(lease.account, c, 'precondition');
+  clock.now += 1000;
+  ri._firstUpstreamByteAt = clock.now;
+  am.updateQuota(0, { [H5]: '0.5' });                  // the reply's own reading
+  clock.now += 30_000;
+  am.updateQuota(0, { [H5]: '0.5' });                  // measured during the reply, unchanged
+  am.releaseAccount(lease, { success: true, status: 200 });
+  const t = am.quotaObservations.summary(clock.now).total;
+  assert.equal(t.readingAge.under1m, 1, '10 s old at dispatch, not 20 minutes (it was measured, not changed)');
+  assert.equal(t.newReadingDuringReply, 1, 'a reading taken during the reply, though the number held');
+  assert.equal(t.rise.none, 1);
 }));
 
 // ── Live replies: the baseline is the reply's own first quota write ──────────────────────
@@ -834,4 +865,64 @@ test('a runtime GLM provider keeps its pause point across a restart, and a heade
   const again = manager([claude('c')]);
   again.restoreRuntimeProviders(JSON.parse(JSON.stringify(am.exportRuntimeProviders())));
   assert.equal(again._pausePointFor(again.accounts.find(a => a.name === 'glm-fallback')), 1, 'none saved, none restored: GLM\'s 100%');
+});
+
+// ── Round-2 review ────────────────────────────────────────────────────────────────────────
+test('a native ChatGPT reply whose quota headers are older than another reply\'s still gets its own baseline', () => quiet(() => {
+  const am = manager([codex('x')]);
+  const [x] = am.accounts;
+  x.quota.unified5h = 0.4; x.quota.fiveHourReadAt = clock.now - 1000;
+  // A live reply on the account, registered as acquireAccount registers one.
+  const live = (firstByteBefore = null) => {
+    const ri = { _firstUpstreamByteAt: firstByteBefore };
+    const lease = { account: x, requestInfo: ri, quotaObsFirstByteBefore: firstByteBefore,
+      quotaObs: am.quotaObservations.dispatch('codex', fiveHourReading(x), 0.9, clock.now) };
+    am._quotaObsLeases.set(x, new Set([lease]));
+    return { ri, lease };
+  };
+  let { ri, lease } = live();
+  clock.now += 1000;
+  ri._firstUpstreamByteAt = clock.now;
+  x.codexQuotaSentAt = clock.now;                      // another reply's newer reading is already in
+  am.applyCodexQuotaHeaders(0, {}, clock.now - 5000, 'gpt-x');
+  assert.ok(lease.quotaObs.base, 'the stale header is still this reply\'s first quota write');
+  assert.equal(lease.quotaObs.base.firstByteAt, clock.now);
+  assert.equal(lease.quotaObs.base.util, 0.4, 'its starting point is the reading as it stands (the newer one)');
+  assert.equal(x.codexQuotaSentAt, clock.now, 'the stale quota write itself is still refused');
+  assert.equal(x.quota.lastHeaderQuotaAt, null);
+  ({ ri, lease } = live());
+  clock.now += 1000;
+  ri._firstUpstreamByteAt = clock.now;
+  am.applyCodexQuotaHeaders(0, {}, clock.now, 'gpt-x');
+  assert.ok(lease.quotaObs.base, 'a fresh reply with no quota headers is still a reply that started');
+  ({ ri, lease } = live(clock.now));                   // a stamp left by an earlier attempt
+  am.applyCodexQuotaHeaders(0, {}, clock.now - 5000, 'gpt-x');
+  assert.equal(lease.quotaObs.base, null, 'before this attempt\'s own first byte: no baseline');
+}));
+
+test('retry time: an account pause point under the cutoff is not released early by a rising cap', () => {
+  // Rising cap 0.5 → 0.9 (the cutoff), account pause point 0.7, reading 0.75. The cap passes
+  // 0.75 about an hour before the reset, but 0.75 is past the account's own point, which
+  // keeps it benched until the 5-hour reset: the retry time is the reset.
+  const am = manager([claude('c', { sessionThreshold: 0.7, capUtilization: 0.5 })]);
+  const [c] = am.accounts;
+  read5h(c, 0.75, 2 * H);
+  assert.equal(c.capMode, 'dynamic');
+  assert.equal(am._isSessionQuotaUnavailable(c, clock.now, true), true, 'precondition: benched');
+  const capCrossing = am._capUnbenchAt(c, 0.75, 'ses', clock.now);
+  assert.ok(capCrossing != null && capCrossing < clock.now + 2 * H, 'precondition: the cap alone would release it before the reset');
+  const info = am._shortTermRetry(c, clock.now, c.quota);
+  assert.equal(info.cause, 'session_limit');
+  assert.equal(info.retryAt, clock.now + 2 * H, 'the oracle waits for the reset');
+  // Control: the same shape without an account pause point (the cutoff, 0.9): the cap's
+  // crossing is the retry time, as before.
+  const ctl = manager([claude('d', { capUtilization: 0.5 })]);
+  const [d] = ctl.accounts;
+  read5h(d, 0.75, 2 * H);
+  assert.equal(ctl._shortTermRetry(d, clock.now, d.quota).retryAt, ctl._capUnbenchAt(d, 0.75, 'ses', clock.now));
+  // And a reading UNDER the account's point is released by the cap's crossing.
+  read5h(c, 0.65, 2 * H);
+  const under = am._capUnbenchAt(c, 0.65, 'ses', clock.now);
+  assert.ok(under != null);
+  assert.equal(am._shortTermRetry(c, clock.now, c.quota).retryAt, under);
 });

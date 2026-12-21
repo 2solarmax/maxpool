@@ -74,11 +74,11 @@ const RISE_BUCKETS = [['none', 0], ['upTo1', 0.01], ['upTo3', 0.03], ['upTo5', 0
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
 /** The 5-hour reading of one account as it stands: utilization, its window's reset stamp and
- *  when that VALUE was taken: `fiveHourReadAt`, stamped by the pool's own quota writers only
- *  when the 5-hour number itself changed. A header or probe that repeats the same number, or
- *  carries no 5-hour meter, leaves it alone, so it never makes an old reading look new. A
- *  reading this pool never stamped (restored from before the stamp existed) has no time.
- *  Reads only. */
+ *  when it was measured: `fiveHourReadAt`, stamped by the pool's own quota writers for every
+ *  5-hour reading they receive (the same number again included). A header or probe with no
+ *  5-hour meter, or a window that stores no reading, leaves it alone, so another quota's
+ *  arrival never makes an old 5-hour reading look new. A reading this pool never stamped
+ *  (restored from before the stamp existed) has no time. Reads only. */
 export function fiveHourReading(account) {
   const q = account?.quota || {};
   const provider = account?.type === 'provider';

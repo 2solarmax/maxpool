@@ -68,11 +68,6 @@ export function newInstallMoveTable() {
   return { version: MOVE_TABLE_VERSION, from: 'sticky', cells };
 }
 
-/** A complete table of one value (the diagonal stays empty). */
-export function filledCells(value = N) {
-  if (!CELLS.has(value)) throw new RangeError('not a move-over cell');
-  return Object.fromEntries(MOVE_ROWS.map(from => [from, Object.fromEntries(MOVE_ROWS.filter(to => to !== from).map(to => [to, value]))]));
-}
 
 /** True when `cells` is a complete table: every off-diagonal cell is a known value. */
 export function validCells(cells) {
@@ -111,10 +106,6 @@ export function sameCells(a, b) {
   return MOVE_ROWS.every(from => MOVE_ROWS.every(to => from === to || a?.[from]?.[to] === b?.[from]?.[to]));
 }
 
-/** All twelve ordered pairs. */
-export function cellPairs() {
-  return MOVE_ROWS.flatMap(from => MOVE_ROWS.filter(to => to !== from).map(to => [from, to]));
-}
 
 /** The mode the router resolves for a scheduler block, with the legacy upgrade an old
  *  config gets (crossProviderFallbackPolicy with no routingMode). */
@@ -165,11 +156,16 @@ export function editTable(scheduler, from, to, value) {
   return { version: MOVE_TABLE_VERSION, from: saved?.from ?? resolvedMode(scheduler), cells: withCell(cells, from, to, value) };
 }
 
-/** True when a scheduler's saved table differs from what its mode and keys would produce.
- *  A saved table that equals the preset is shown as that preset, not as custom. */
+/** THE one predicate for "the table is edited". False with no saved table, false for a
+ *  saved table whose cells equal the preset its mode and keys produce, and false for a
+ *  new install's default table while `scheduler.moveTableDefaults` marks it (design 10.1:
+ *  that table is the install's starting point, not an edit). Everything that labels, warns
+ *  or restores reads this; nothing decides "edited" its own way. */
 export function isCustomTable(scheduler) {
   const saved = readMoveTable(scheduler);
-  return Boolean(saved) && !sameCells(saved.cells, cellsFor({ ...scheduler, moveTable: undefined }));
+  if (!saved) return false;
+  if (scheduler.moveTableDefaults && sameCells(saved.cells, newInstallMoveTable().cells)) return false;
+  return !sameCells(saved.cells, cellsFor({ ...scheduler, moveTable: undefined }));
 }
 
 /** The per-account pause point stored on an account's config entry (design 2.5): a real

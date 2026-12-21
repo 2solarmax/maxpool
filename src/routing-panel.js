@@ -133,6 +133,9 @@ export const SWITCHES = [
     help: 'A chat already on a busy cloud account waits for it, whatever its size. Today only a large warm Claude chat does. Accounts on this Mac do not wait yet.' },
 ];
 
+/** Said under the table and under the pause point: which accounts a setting governs. */
+export const APPLIES_TO = 'Applies to this Mac\'s accounts. Cloud accounts follow the cloud.';
+
 export const PEAK_FAMILIES = ['claude', 'zai', 'kimi', 'codex'];
 
 /** The pin banner, on every screen: `Pinned to <account> · ends 15:40 · 39m left`. A pin
@@ -168,18 +171,23 @@ export function tableLines(cells, sel) {
 export function controlLines(ctx) {
   const pct = (x) => `${Math.round(x * 100)}%`;
   const onOff = (v) => (v ? green('on') : yellow('off'));
+  const tag = (k) => (ctx.tags?.[k] ? ` ${ctx.tags[k]}` : '');
   const out = [];
   const pp = ctx.pausePoint;
-  out.push(` ${bold('t')} Pause point  Claude and ChatGPT ${cyan(pct(pp?.value ?? 0.9))}${pp?.source && pp.source !== 'default' ? dim(` · ${pp.source}`) : ''} ${dim('· GLM and Kimi 100%')}`);
+  out.push(` ${bold('t')} Pause point  Claude and ChatGPT ${cyan(pct(pp?.value ?? 0.9))}${tag('pause')} ${dim('· GLM and Kimi 100%')}`);
+  out.push(` ${dim(APPLIES_TO)}`);
   out.push(` ${bold('u')} Account cap  ${dim('this Mac\'s accounts only; cloud caps are set on the cloud')}`);
   const pk = ctx.peak;
-  const cap = pk.cap >= 1 ? 'off' : pk.cap === 0 ? 'never in peak' : pct(pk.cap);
-  out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${bold('c')} back of queue from ${cyan(cap)}${pk.windows ? '' : dim('  · no peak hours set')}`);
+  const share = pk.cap >= 1 ? 'off' : pct(pk.cap);
+  const capPart = pk.cap === 0
+    ? `${bold('c')} ${yellow('No requests during peak hours')}`
+    : `${bold('c')} back of queue from ${cyan(share)}`;
+  out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${capPart}${tag('peak')}${pk.windows ? '' : dim('  · no peak hours set')}`);
   const on = SWITCHES.filter(sw => ctx.switches?.[sw.id]).length;
-  out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}`);
+  out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}${tag('switches')}`);
   out.push(` ${bold('p')} Pin  ${ctx.pin ? `${cyan(ctx.pin.account)} ${dim('· a unpin')}` : dim('no account pinned · choose one, then how long')}`);
-  out.push(` ${bold('b')} Wait for busy account ${cyan(ctx.busyWait)}   ${bold('w')} Count the week when ordering ${onOff(ctx.weeklyAware)}`);
-  out.push(` ${bold('e')} Per-person routing ${onOff(ctx.perPerson)} ${dim('· this pool')}`);
+  out.push(` ${bold('b')} Wait for busy account ${cyan(ctx.busyWait)}${tag('busy')}   ${bold('w')} Count the week ${onOff(ctx.weeklyAware)}${tag('weekly')}`);
+  out.push(` ${bold('e')} Per-person routing ${onOff(ctx.perPerson)}${tag('perPerson')} ${dim('· this pool')}`);
   return out;
 }
 
@@ -203,13 +211,14 @@ export function thresholdLines(targets, st, max = 8) {
   const pct = (x) => `${Math.round(x * 100)}%`;
   const out = [` ${bold('5-hour pause point')}`, ...wrap('An account stops taking new chats at this share of its 5-hour window.')];
   if (!st.typing) {
+    out.push(...wrap('Below 100% because readings can lag, a running reply keeps using the window, and a refusal costs a move.'));
     out.push(...listWindow(targets, st.pick, max, (t, i) => ` ${i === st.pick ? cyan('›') : ' '} ${t.label}  ${cyan(pct(t.value))}${t.own ? dim(' · its own') : t.isDefault ? '' : dim(' · default')}`));
     out.push(` ${dim('up/down choose · Enter type a percentage · Esc back')}`);
     return out;
   }
   const t = st.target;
   out.push(` ${bold(t.label)}  ${dim('now')} ${cyan(pct(t.value))}${t.isDefault ? '' : dim(' · blank removes its own value')}`);
-  out.push(...wrap('New turns stop at this point; a reply already running is not cut by it. Readings lag about a minute and parallel chats keep using the window, so at 100% a running reply can end on a provider refusal. The ceiling rises toward this point as the window nears its reset.'));
+  out.push(...wrap('New turns stop at this point; a reply already running is not cut by it. Readings can lag and parallel chats keep using the window, so at 100% a running reply can end on a provider refusal. The ceiling rises toward this point as the window nears its reset.'));
   out.push(` Type 1-100: ${cyan(st.buf)}${dim(st.buf ? '%' : ' e.g. 90')}   ${dim('Enter save · Esc cancel')}`);
   return out;
 }
@@ -233,17 +242,17 @@ export function pinAccountLines(accounts, pick, max = 8) {
   return out;
 }
 
-export function pinDurationLines(account, pick) {
+export function pinDurationLines(account, pick, now = Date.now()) {
   const out = [` ${bold(`How long should the pin on ${account} last?`)}  ${dim('a choice is required')}`];
-  PIN_DURATIONS.forEach((d, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${d.label}`));
+  PIN_DURATIONS.forEach((d, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${d.label} ${dim(`(ends ${clock(pinEndTime(d.id, now))})`)}`));
   out.push(...wrap('Enter pins it, Esc cancels. The end time survives a restart. A paused or capped pinned account is skipped.'));
   return out;
 }
 
-export function switchesLines(switches, pick) {
+export function switchesLines(switches, pick, tags = {}) {
   const out = [` ${bold('Order of choice')}`, ...wrap('Each switch is off on a fresh install; off keeps today\'s routing.')];
   SWITCHES.forEach((sw, i) => {
-    out.push(` ${i === pick ? cyan('›') : ' '} ${switches?.[sw.id] ? green('on ') : yellow('off')} ${sw.label}`);
+    out.push(` ${i === pick ? cyan('›') : ' '} ${switches?.[sw.id] ? green('on ') : yellow('off')} ${sw.label}${tags[sw.id] ? ` ${tags[sw.id]}` : ''}`);
     if (i === pick) out.push(...wrap(sw.help, 78, '     '));
   });
   out.push(` ${dim('up/down choose · Enter flip · Esc back')}`);

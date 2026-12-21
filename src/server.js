@@ -2005,6 +2005,12 @@ async function forwardRequest(
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_ineligible', refusal: 'ineligible' });
           accountManager.noteRemoteLinkUsable?.(account, false);
           requestInfo._moveCause = 'wall';
+        } else if (refusal.cause === 'table') {
+          // The linked pool's move-over table keeps THIS chat off the row (its own provider
+          // still has room there). About the chat, never the row: no cooldown, and the row
+          // stays usable for every other chat.
+          finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_table', refusal: 'table' });
+          requestInfo._moveCause = 'wall';
         } else if (refusal.cause === 'throttled') {
           // The linked pool's Anthropic egress is held: its Claude rows are out (Codex and
           // provider rows are not cooled) — one move.
@@ -4043,7 +4049,7 @@ async function readPinRefusal(upRes) {
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
-  const cause = ['busy', 'unavailable', 'throttled', 'ineligible'].includes(header) ? header
+  const cause = ['busy', 'unavailable', 'throttled', 'ineligible', 'table'].includes(header) ? header
     : bodyType === 'pinned_account_busy' ? 'busy'
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'

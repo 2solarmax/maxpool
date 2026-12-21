@@ -40,7 +40,7 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
-import { readMoveTable, cellOf } from './move-table.js';
+import { readMoveTable, cellOf, cellsFor, sameCells, presetMoveTable } from './move-table.js';
 import { sessionThresholdOf, readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
@@ -874,6 +874,21 @@ function mergeScopedReadings(previous, readings) {
     }
   }
   return fresh;
+}
+
+/** A table with the set of cells that differ from its preset ('from>to'). */
+function withEdits(table, preset) {
+  const edited = new Set();
+  for (const [from, row] of Object.entries(table.cells)) {
+    for (const [to, v] of Object.entries(row)) if (preset?.[from]?.[to] !== v) edited.add(`${from}>${to}`);
+  }
+  return { ...table, edited };
+}
+
+function _legacyKeyStamp(s) {
+  const p = s?.providers || {};
+  return JSON.stringify([s?.crossProviderFallbackPolicy, s?.providerCrossFallback, s?.sessionRouting,
+    p.zai?.claudeFallback, p.kimi?.claudeFallback, p.codex?.sessionRouting]);
 }
 
 export class AccountManager {
@@ -3891,7 +3906,10 @@ export class AccountManager {
       // unbenches at its own ramp crossing, often hours before the 5h reset. Without
       // this, util 0.55 over a floor 0.50 that has just rolled tells the client to wait
       // ~5h when the cap releases it at ~2.8h (architect finding 2026-09-24).
-      const crossing = this._capUnbenchAt(account, q.unified5h, 'ses', now);
+      // The crossing counts only while the cap can unbench BELOW the pause point: an
+      // account's own pause point under the cutoff would otherwise be told to retry when
+      // the cap releases it, though its own point still benches it until the reset.
+      const crossing = q.unified5h < this._pausePointFor(account) ? this._capUnbenchAt(account, q.unified5h, 'ses', now) : null;
       const retryAt = crossing ?? (q.unified5hReset || null);
       return { cause: 'session_limit', retryAt, queueable: Boolean(retryAt) };
     }
@@ -3986,7 +4004,7 @@ export class AccountManager {
     // while others idle — but with a bounded cache-affinity discount for the
     // conversation's last account (_cacheAffinity, owner 2026-11-08). Warmup-pull still works under the non-sticky modes because it keys on
     // `_isWarming`, not on a binding.
-    const isStickyMode = this.scheduler.routingMode === 'sticky' && !this._moveTable();
+    const isStickyMode = this.scheduler.routingMode === 'sticky';
     const bound = isStickyMode
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
@@ -4169,7 +4187,12 @@ export class AccountManager {
       // candidates this pass accepted, a local account beats a cloud copy of the same
       // provider in the same priority tier. Never against the chat's warm holder or the home
       // return just chose: keeping the chat on its account comes first (design 5, step 1).
-      const keptHere = (holdCand && best === holdCand.account) || (home && requestInfo.returnedHome && best?.name === home.name);
+      const keptHere = (holdCand && best === holdCand.account) || (home && requestInfo.returnedHome && best?.name === home.name)
+        || (best && this._holdsRequest(best, requestInfo));
+      // The warm hold let go of its holder (depth ceiling or a release gate): the order step
+      // must not put the chat straight back on it.
+      const holdDeclined = Boolean(holdCand && best !== holdCand.account
+        && (requestInfo.warmHoldCeiling || this._affinityRelease(holdCand.account, holdCand.critUnlock)));
       const swapTo = (cand, why) => {
         best = cand.account; bestPriority = cand.priority; bestScore = cand.score;
         if (cand.critUnlock) bestUnlockMap.set(best.name, cand.critUnlock); else bestUnlockMap.delete(best.name);
@@ -4177,7 +4200,8 @@ export class AccountManager {
         requestInfo._moveWhy = why;
       };
       if (orderCands && this.scheduler.localFirst && best?.remote && !keptHere) {
-        const local = orderCands.find(c => !c.account.remote && accountFamily(c.account) === accountFamily(best) && c.priority === bestPriority);
+        const local = orderCands.filter(c => !c.account.remote && accountFamily(c.account) === accountFamily(best) && c.priority === bestPriority)
+          .sort((x, y) => x.score - y.score)[0];
         if (local) swapTo(local, 'mac-first');
       }
 
@@ -4191,11 +4215,11 @@ export class AccountManager {
         const heldName = key ? this.conversationLastAccount.get(key) : null;
         const rank = (a) => {
           if (accountFamily(a) !== origin) return null;
-          if (a.name === heldName) return 0;
+          if (a.name === heldName) return holdDeclined && holdCand?.account?.name === a.name ? null : 0;
           if (!a.remote && ppCtx && this.perPerson.routingOwnerOf(a.name) === ppCtx.person) return 1;
           return null;
         };
-        const pick = orderCands.map(c => ({ c, r: rank(c.account) })).filter(x => x.r != null).sort((x, y) => x.r - y.r)[0];
+        const pick = orderCands.map(c => ({ c, r: rank(c.account) })).filter(x => x.r != null).sort((x, y) => (x.r - y.r) || (x.c.score - y.c.score))[0];
         if (pick && pick.c.account !== best) swapTo(pick.c, 'ordered-choice');
       }
 
@@ -5149,9 +5173,14 @@ export class AccountManager {
   _moveTable() {
     const s = this.scheduler;
     const c = this._moveTableCache;
-    if (c && c.s === s && c.raw === s.moveTable) return c.table;
-    const table = readMoveTable(s);
-    this._moveTableCache = { s, raw: s.moveTable, table };
+    if (c && c.s === s && c.raw === s.moveTable && c.mode === s.routingMode && c.keys === _legacyKeyStamp(s)) return c.table;
+    // A saved table is the setting only where it differs from the cells its mode and keys
+    // already produce. Equal cells leave the legacy router in charge, so editing a cell and
+    // putting it back routes exactly as before (the 765 recorded decisions).
+    const saved = readMoveTable(s);
+    const preset = cellsFor({ ...s, moveTable: undefined });
+    const table = saved && preset && !sameCells(saved.cells, preset) ? withEdits(saved, preset) : null;
+    this._moveTableCache = { s, raw: s.moveTable, mode: s.routingMode, keys: _legacyKeyStamp(s), table };
     return table;
   }
 
@@ -5204,6 +5233,19 @@ export class AccountManager {
   }
 
   _basePriority(account, requestInfo = {}) {
+    const legacy = this._legacyBasePriority(account, requestInfo);
+    const policy = this._movePolicy(account);
+    if (!policy || this._effectiveIncompatible(requestInfo).incompatible) return legacy;
+    const origin = this._chatProvider(requestInfo);
+    const family = accountFamily(account);
+    if (family === origin || !policy.edited.has(`${origin}>${family}`) || policy.cells[origin]?.[family] !== 'anytime') return legacy;
+    // Anytime: the other provider competes with the chat's own provider on score.
+    let own = Infinity;
+    for (const a of this.accounts) if (accountFamily(a) === origin) own = Math.min(own, this._legacyBasePriority(a, requestInfo));
+    return Number.isFinite(own) ? Math.min(legacy, own) : legacy;
+  }
+
+  _legacyBasePriority(account, requestInfo = {}) {
     const base = Number.isFinite(account.priority) ? account.priority : 0;
     const mode = this.scheduler.routingMode;
     const incompatible = this._effectiveIncompatible(requestInfo).incompatible;
@@ -5213,15 +5255,6 @@ export class AccountManager {
         && (mode === 'prefer-zai' ? account.provider === 'zai'
           : mode === 'prefer-kimi' ? account.provider === 'kimi' : true);
       return isHome ? 0 : base;
-    }
-    const policy = this._movePolicy(account);
-    if (policy) {
-      const origin = this._chatProvider(requestInfo);
-      const family = accountFamily(account);
-      // A peer competes on score. When out is an admission rule, not a
-      // priority exponent; reciprocal fallback is perfectly well-defined.
-      if (family === origin || cellOf(policy.cells, origin, family) === 'anytime') return 0;
-      return base;
     }
     // Balance: every account peers at priority 0. Accounts are ranked by score alone.
     if (mode === 'balance') return 0;
@@ -5442,16 +5475,22 @@ export class AccountManager {
   _isRequestCompatible(account, profile, requestInfo = {}) {
     const family = accountFamily(account);
     const table = this._movePolicy(account);
+    // An edited cell decides this move; every other move follows the mode and keys as before.
+    let opened = false;
     if (table) {
       const refused = this._effectiveIncompatible(requestInfo);
       const unknownHome = refused.incompatible && !refused.homeProvider && account.type === 'provider';
-      if (!unknownHome && !this._moveAllowed(table, family, requestInfo)) {
+      const decision = this._moveDecision(table, family, requestInfo);
+      if (decision === 'deny' && !unknownHome) {
         // A table refusal is about this chat, never the row: a linked pool must not cool it.
-        if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) requestInfo.pinRefusal ??= 'ineligible';
+        // A pool that named the chat's provider reads 'table' (this chat, this time); an older
+        // one only knows 'ineligible'.
+        if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) requestInfo.pinRefusal ??= requestInfo.linkOrigin ? 'table' : 'ineligible';
         return false;
       }
+      opened = decision === 'allow';
     }
-    const pinnedFamily = table ? null : this.pinnedSessionProvider(requestInfo);
+    const pinnedFamily = opened ? null : this.pinnedSessionProvider(requestInfo);
     const only = pinnedFamily === 'codex' ? pinnedFamily : requestInfo.onlyProvider || (requestInfo.pinAccount ? null : pinnedFamily);
     if (only && family !== only) return false;
     if (family === 'codex') {
@@ -5507,12 +5546,12 @@ export class AccountManager {
       // allowed even under 'never' (that reliable direction is governed separately
       // from the Claude→provider policy).
       if (account.type !== 'provider' && account.type !== 'pool') return false;
-      if (!table && policy === 'never' && homeProvider && account.provider !== homeProvider
+      if (!opened && policy === 'never' && homeProvider && account.provider !== homeProvider
         && this.scheduler.providerCrossFallback === false) return false;
       return true;
     }
 
-    if (table) return true;
+    if (opened) return true;
     // Compatible session — includes Kimi and GLM-without-server-tools, whose regular
     // tool_use ids pass Anthropic's loose validation, AND ordinary Claude sessions.
     // Under the new routing modes, providers are eligible whenever the mode allows
@@ -5534,15 +5573,24 @@ export class AccountManager {
 
   // A mirror is not a local account. Only the serving pool's policy can open its
   // cells. Keep the legacy path for two unedited installations and older links.
+  /** A mirror row follows the serving pool's table when that pool's table is edited; with
+   *  none it follows this pool's own. Validated on read; cached per status object. */
   _movePolicy(account) {
     const local = this._moveTable();
     if (!account.remote) return local;
+    void local;
     const status = account.remote.link?.status;
-    if (!status || (!local && status.routingSettings?.mode?.value !== 'custom')) return null;
+    if (!status || typeof status !== 'object') return null;
     this._reportedPolicies ??= new WeakMap();
-    if (typeof status !== 'object') return null;
     if (!this._reportedPolicies.has(status)) {
-      this._reportedPolicies.set(status, readReportedSettings(status)?.moveTable ?? null);
+      // The cloud's own edited cells, judged against the preset of ITS mode and keys. A cloud
+      // that reports no edit leaves its rows to this pool's legacy rules, as before.
+      const r = readReportedSettings(status);
+      const t = r?.mode?.value === 'custom' ? r.moveTable : null;
+      const fb = (x) => (x?.value === 'never' || x?.value === 'when-exhausted' || x?.value === 'always' ? x.value : 'never');
+      const preset = t?.from ? presetMoveTable(t.from, fb(r.claudeToGlm), fb(r.claudeToKimi),
+        r.chatgptSessions?.value === 'same-provider' ? 'same-provider' : undefined) : null;
+      this._reportedPolicies.set(status, t && preset && !sameCells(t.cells, preset) ? withEdits(t, preset) : null);
     }
     return this._reportedPolicies.get(status);
   }
@@ -5552,10 +5600,20 @@ export class AccountManager {
   // newly freed slots. A scan only looks at own-family candidates, so does not
   // depend on whether any cross-family destination has room.
   _withMoves(ri, excluded, now, run) {
-    if (!this._moveTable() && !this.poolLinks?.some(l => l.status?.routingSettings?.mode?.value === 'custom')) return run();
+    if (!this._moveTable() && !this.accounts.some(a => a.remote && this._movePolicy(a))) return run();
     const previous = this._moveScan;
     this._moveScan = { ri, excluded, now, origin: this._chatProvider(ri) };
     try { return run(); } finally { this._moveScan = previous; }
+  }
+
+  /** What an edited table says about moving this chat to `family`: 'legacy' when the cell
+   *  is not edited (the mode and keys decide, through their own code), else 'allow' or
+   *  'deny'. Inside one provider the table says nothing. */
+  _moveDecision(table, family, ri) {
+    const scan = this._moveScan?.ri === ri ? this._moveScan : null;
+    const origin = scan?.origin ?? this._chatProvider(ri);
+    if (origin === family || !table.edited.has(`${origin}>${family}`)) return 'legacy';
+    return this._moveAllowed(table, family, ri) ? 'allow' : 'deny';
   }
 
   _moveAllowed(table, family, ri) {
@@ -6188,7 +6246,7 @@ export class AccountManager {
    *  served within the cache window). A one-shot retry-same onto ANOTHER account (D3)
    *  keeps its own scoring. Availability and release gates are checked per pass. */
   _claudeWarmHolder(requestInfo = {}) {
-    if (!this.scheduler.claudeWarmHold || (this.scheduler.routingMode === 'sticky' && !this._moveTable())) return null;
+    if (!this.scheduler.claudeWarmHold || this.scheduler.routingMode === 'sticky') return null;
     // TERMINAL-WIDE KEY IS NOT A CONVERSATION (red team F2, 2026-11-19): when identity
     // is degraded _affinityKey falls back to the per-terminal sessionKey, and "warm"
     // would mean "this terminal was served anything in the last hour" — pinning every
@@ -6214,8 +6272,6 @@ export class AccountManager {
    *  (a fresh hash every request) the home is simply never found, so the normal pick
    *  stands — never a forced or wrong return. */
   _sessionRoutingFor(providerKey) {
-    const row = this._moveTable()?.cells[providerKey];
-    if (row) return Object.values(row).every(v => v === 'never') ? 'same-provider' : 'cross-provider';
     const mode = this.scheduler.providers?.[providerKey]?.sessionRouting ?? this.scheduler.sessionRouting;
     if (mode === 'same-provider' || mode === 'cross-provider') return mode;
     return 'cross-provider';
@@ -6418,7 +6474,7 @@ export class AccountManager {
     // applies in sticky mode too: pulling the turn back to that account IS the intent,
     // for exactly one acquire.
     const retrySame = requestInfo.retrySameAccountName != null && requestInfo.retrySameAccountName === account.name;
-    if (base <= 0 || (this.scheduler.routingMode === 'sticky' && !this._moveTable() && !retrySame)) return 0;
+    if (base <= 0 || (this.scheduler.routingMode === 'sticky' && !retrySame)) return 0;
     if (!retrySame) {
       const key = this._affinityKey(requestInfo);
       const holder = key ? (holderName ?? this.conversationLastAccount.get(key)) : null;
@@ -7172,7 +7228,7 @@ export class AccountManager {
         q.unified5hReset = usage.fiveHour.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.fiveHour.resetAt);
       }
-      this._noteFiveHourReading(account);
+      this._noteFiveHourReading(account, Date.now(), usage.fiveHour.utilization);
     }
     if (usage.sevenDay) {
       if (usage.sevenDay.utilization != null) q.unified7d = clamp01(usage.sevenDay.utilization);
@@ -7306,13 +7362,17 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account) return;
     this._noteAccountResponse(account);
-    if (sentAt < (account.codexQuotaSentAt || 0)) return;
+    // This reply's own quota write sets its baseline on EVERY path: a header older than
+    // another reply's (the guard below is about the quota write only) and one with no quota
+    // headers still mark the moment this reply started. A fresh header sets it after its own
+    // write, so the reply's own reading is where it starts, never a reading during it.
+    if (sentAt < (account.codexQuotaSentAt || 0)) { this._noteFiveHourReading(account); return; }
     const parsed = parseCodexQuota(headers);
     const activeLimit = parseCodexActiveLimit(headers);
     if (model && activeLimit) {
       account.quota.codexLimitByModel = { ...account.quota.codexLimitByModel, [model]: activeLimit };
     }
-    if (!Object.keys(parsed).length) return;
+    if (!Object.keys(parsed).length) { this._noteFiveHourReading(account); return; }
     account.quota.lastHeaderQuotaAt = Date.now();
     const window = (utilization, resetAt) => utilization == null ? null : { utilization, resetAt };
     this.applyCodexUsageData(accountIndex, {
@@ -7321,8 +7381,7 @@ export class AccountManager {
       modelBuckets: parsed.modelBuckets,
       modelFiveHourBuckets: parsed.modelFiveHourBuckets,
     }, { sentAt, partial: true });
-    // The reply's own quota write also when it carried no 5-hour meter.
-    this._noteFiveHourReading(account);
+    this._noteFiveHourReading(account);   // a reply with no 5-hour meter: baseline only
   }
 
   /**
@@ -7574,7 +7633,8 @@ export class AccountManager {
         q.providerSesReset = usage.ses.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.ses.resetAt);
       }
-      this._noteFiveHourReading(account);
+      // A window already redeemed stores no reading, whatever the probe carried.
+      this._noteFiveHourReading(account, Date.now(), q.providerSes == null ? undefined : usage.ses.utilization);
     }
     if (usage.wk) {
       if (sameZaiWindow(q.zaiWeekRedeemedUntil, usage.wk.resetAt)) q.providerWk = null;
@@ -7631,12 +7691,14 @@ export class AccountManager {
    *  only when the VALUE changed (a reply that repeats the same number refreshes nothing),
    *  and hands each live reply on the account its baseline: the first reading its own
    *  response applied, taken after its first upstream byte (design stage 6). */
-  _noteFiveHourReading(account, when = Date.now()) {
+  _noteFiveHourReading(account, when = Date.now(), received) {
     const q = account.quota;
-    const value = account.type === 'provider' ? q.providerSes : q.unified5h;
-    // A number that differs from the last one stamped. A cleared value (null) is no reading.
-    if (Number.isFinite(value) && q.fiveHourReadValue !== value) {
-      q.fiveHourReadValue = value;
+    // Every reading a writer received is a reading, the same number again included: the
+    // stamp says when the account's 5-hour number was last MEASURED, which is what a
+    // reading's age and a reply's own baseline mean. `received` is the value the writer
+    // got; absent means "no 5-hour meter in it", which moves nothing.
+    if (Number.isFinite(received)) {
+      q.fiveHourReadValue = clamp01(received);
       q.fiveHourReadAt = when;
     }
     const live = this._quotaObsLeases?.get(account);
@@ -7720,9 +7782,9 @@ export class AccountManager {
     const r5h = headers['anthropic-ratelimit-unified-5h-reset'];
     const r7d = headers['anthropic-ratelimit-unified-7d-reset'];
     if (r5h) account.quota.unified5hReset = parseResetHeader(r5h);
-    // A reply's own quota write, header or not: stamps a changed 5-hour value and sets the
+    // A reply's own quota write, header or not: stamps the reading it carried and sets the
     // baseline of the reply it belongs to (GLM and Kimi replies carry no 5-hour header).
-    this._noteFiveHourReading(account);
+    this._noteFiveHourReading(account, Date.now(), isNaN(u5h) ? undefined : clamp01(u5h));
     if (r7d) {
       account.quota.unified7dReset = parseResetHeader(r7d);
       this.observeRoutingQuota(account, 'wk', { utilization: u7d, resetAt: account.quota.unified7dReset });

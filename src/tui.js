@@ -23,12 +23,13 @@ import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
-import { createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
+import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
   tableLines, controlLines, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
   pinAccountLines, pinDurationLines, switchesLines } from './routing-panel.js';
 // Namespace import: cellsFor / editTable / sessionThresholdOf are called, never linked by
 // name, so an older move-table.js fails at the call with a clear error, not at load.
 import * as moveTable from './move-table.js';
+import { isCustomTable } from './move-table.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -1026,10 +1027,11 @@ function historyReason({ history, open, unproven, withheld }, win) {
  *  by this Mac (its cutoff) and by the cloud (its own, reported in routingSettings), so the
  *  lower one is what the row really pauses at. GLM and Kimi pause at 100% on both. */
 function pausePoint(am, a, now = Date.now()) {
-  const bench = am?._sessionBenchThreshold?.(a, now);
-  if (!Number.isFinite(bench) || !a?.remote || a.type === 'provider') return bench;
-  const cloud = readReportedSettings(a.remote.link?.status)?.pausePoint?.value;
-  return Number.isFinite(cloud) && cloud < bench ? cloud : bench;
+  // The router's own bench and nothing else. A cloud account's own pause point above the
+  // cloud's reported default used to be lowered to that default here, so the row read
+  // "5h paused" while the account was serving. The cloud's default is shown on the routing
+  // screen as `cloud`; it is not this account's bench.
+  return am?._sessionBenchThreshold?.(a, now);
 }
 
 /** The session (5h) window is what keeps traffic off this account: a pure mirror of
@@ -1773,6 +1775,16 @@ export class TUI {
     }
   }
 
+  /** The header's cross-provider fragment when a table is in force, read from its cells:
+   *  `Cross-provider: GLM when out · Kimi when out`. The old g/k keys no longer decide, so
+   *  saying "never" beside a table that lets a chat move contradicted the screen. */
+  _tableCrossProviderText() {
+    const cells = moveTable.cellsFor(this.am.scheduler || {}).claude;
+    const word = { never: 'never', 'when-out': 'when out', anytime: 'anytime' }[cells?.zai] ?? 'never';
+    const colour = v => (v === 'never' ? yellow(v) : v === 'anytime' ? green(v) : cyan(v));
+    return `  ${dim('·')}  ${dim('Cross-provider:')} ${colour(word)}`;
+  }
+
   /** The peak fragment for the routing header: `GLM peak · ends in 2h05m` while any
    *  provider is inside its window, '' otherwise. Names the window end so the 4h
    *  shape is legible; per-account detail lives in the row tags. `now` is injectable
@@ -2062,12 +2074,10 @@ export class TUI {
   }
 
   /** The twelve cells in force: the router's contract, else the stage-2 projection. */
+  /** The twelve cells in force, through the router's own derivation: the same one the
+   *  router routes by, so the screen can never draw a table nothing enforces. */
   _panelCells() {
-    const sch = this.am.scheduler || {};
-    try {
-      if (typeof moveTable.cellsFor === 'function') return moveTable.cellsFor(sch);
-    } catch { /* fall through to the projection */ }
-    return this._currentMoveTable();
+    return moveTable.cellsFor(this.am.scheduler || {});
   }
 
   _panelPins() {
@@ -2123,8 +2133,7 @@ export class TUI {
   async _saveAccountThreshold(account, fraction) {
     return this._panelWrite(async () => {
       const loc = this._configLocation(account);
-      const clean = typeof moveTable.sessionThresholdOf === 'function' ? moveTable.sessionThresholdOf({ sessionThreshold: fraction }) : fraction;
-      if (fraction != null && clean == null) throw new Error('pause point must be 1-100%');
+      if (fraction != null && moveTable.sessionThresholdOf({ sessionThreshold: fraction }) == null) throw new Error('pause point must be 1-100%');
       if (loc) {
         const before = this.config[loc.array][loc.index];
         const entry = { ...before };
@@ -2146,7 +2155,6 @@ export class TUI {
 
   async _saveCell(from, to, value) {
     return this._panelWrite(async () => {
-      if (typeof moveTable.editTable !== 'function') throw new Error('this build cannot edit the table');
       // Computed now, from the settings in force at save time, never from an earlier look.
       const table = moveTable.editTable(this.am.scheduler || {}, from, to, value);
       if (!await this._saveSettings({ scheduler: { moveTable: table } })) return false;
@@ -2156,30 +2164,47 @@ export class TUI {
     });
   }
 
-  /** A new install ships with a saved table (design 10.1): that table is the install's
-   *  starting point, not an edit. Only a table that differs from it counts as edited. */
+  /** The table is edited: move-table.js's one predicate (nothing here decides it). */
   _tableEdited() {
-    const saved = this.am.scheduler?.moveTable;
-    if (!saved) return false;
-    if (this.am.scheduler.moveTableDefaults && typeof moveTable.newInstallMoveTable === 'function') {
-      return !moveTable.sameCells(saved.cells, moveTable.newInstallMoveTable().cells);
-    }
-    return true;
+    return isCustomTable(this.am.scheduler || {});
   }
 
   /** What restore means here: on a new install, back to its default table; elsewhere,
    *  back to the mode and keys. */
-  _restorable() {
-    return this._tableEdited() || (Boolean(this.am.scheduler?.moveTableDefaults) && !this.am.scheduler?.moveTable);
+  /** On a new install the default table is the starting point: r always has something to go back to. */
+  _newInstall() {
+    return Boolean(this.am.scheduler?.moveTableDefaults);
+  }
+
+  /** What is in force, named for the Mode line. A new install's default table differs from
+   *  its mode's preset (design 10.1), so the mode alone would misname it. */
+  _modeInForce() {
+    const label = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+    if (!this._newInstall() || this._tableEdited()) return label;
+    const cells = this._panelCells();
+    const same = moveTable.sameCells(cells, moveTable.presetMoveTable(this.am.scheduler?.routingMode || 'sticky'));
+    return same ? label : `${label} · default table`;
   }
 
   async _restoreTable() {
     return this._panelWrite(async () => {
-      if (this.am.scheduler?.moveTableDefaults && typeof moveTable.newInstallMoveTable === 'function') {
+      if (this._newInstall()) {
+        // The default table is its mode's table: both come back together.
         const table = moveTable.newInstallMoveTable();
-        if (!await this._saveSettings({ scheduler: { moveTable: table } })) return false;
+        const mode = table.from ?? 'sticky';
+        if (!await this._saveSettings({ scheduler: { routingMode: mode, moveTable: table } })) return false;
+        this.am.setProviderRoutingMode?.(mode);
         this.am.scheduler.moveTable = table;
         this._addLog('Routing restored to this install\'s default table');
+        return true;
+      }
+      // An edited table remembers the mode it started from: go back to that mode's own table.
+      const from = this.am.scheduler.moveTable?.from;
+      if (from && from !== (this.am.scheduler.routingMode || 'sticky')) {
+        if (!await this._saveSettings({ scheduler: { routingMode: from }, clearMoveTable: true })) return false;
+        this.am.setProviderRoutingMode?.(from);
+        delete this.am.scheduler.moveTable;
+        this._addLog(`Routing restored to ${this._routingModeDef(from).label}`);
         return true;
       }
       if (!await this._saveSettings({ clearMoveTable: true })) return false;
@@ -2239,8 +2264,11 @@ export class TUI {
       this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
       delete this.config.routing.pinExpiresAt;
       // The normal save; a failed one is retried on the next tick, so the file never keeps a dead pin.
+      const written = this.config.routing;
       Promise.resolve(this.saveConfig(this.config)).catch(e => {
-        this.config.routing = gone;
+        // Put the dead pin back on the config only if nothing replaced it meanwhile; the
+        // router stays automatic, and the next tick retries the save.
+        if (this.config.routing === written) this.config.routing = gone;
         this._seenPinEnd = null;
         this._addLog(`Could not save: ${e.message}`);
       });
@@ -2283,7 +2311,7 @@ export class TUI {
           const id = modes[st.pick].id;
           st.view = 'main';
           const apply = () => this._savePreset(id);
-          if (this._tableEdited()) this._confirm(`Replace your edited table with ${this._routingModeDef(id).label}?`, 'Your edited cells are removed. r restores the original settings instead.', apply, 'routingPanel');
+          if (this._tableEdited()) this._confirm(`Replace your edited table with ${this._routingModeDef(id).label}?`, 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.', apply, 'routingPanel');
           else apply();
         }
         return;
@@ -2339,8 +2367,8 @@ export class TUI {
       st.pick = Math.max(0, TUI.ROUTING_MODES.findIndex(m => m.id === (this.am.scheduler?.routingMode || 'sticky')));
     }
     else if (k === 'r') {
-      if (!this._restorable()) st.notice = 'Nothing edited: the table is the mode\'s own';
-      else this._confirm('Restore the original settings?', this.am.scheduler?.moveTableDefaults ? 'Your edits are removed; this install\'s default table applies again.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
+      if (!this._tableEdited()) st.notice = this._newInstall() ? 'Nothing edited: this is the default table' : 'Nothing edited: the table is already what it started from';
+      else this._confirm('Restore the original settings?', this._newInstall() ? 'Your edits are removed; this install\'s default table applies again.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
     }
     else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
     else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
@@ -2364,7 +2392,12 @@ export class TUI {
       else {
         const order = [1, 0.75, 0.5, 0.25, 0];
         const idx = order.findIndex(v => Math.abs(v - cfg.cap) < 1e-9);
-        this._saveLocalPeak(family, { peakCap: order[(idx + 1) % order.length] });
+        const next = order[(idx + 1) % order.length];
+        if (next === 0) {
+          this._confirm(`No ${PROVIDER_LABEL[family]} requests during peak hours?`,
+            `Every ${PROVIDER_LABEL[family]} account refuses new requests for the whole peak window, even when nothing else can serve.`,
+            () => this._saveLocalPeak(family, { peakCap: 0 }), 'routingPanel');
+        } else this._saveLocalPeak(family, { peakCap: next });
       }
     }
     else if (k === 'b' || k === 'B' || k === 'w' || k === 'W') {
@@ -2425,6 +2458,49 @@ export class TUI {
     }
   }
 
+  _panelSwitches() {
+    return Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])]));
+  }
+
+  /** Source tags (cloud / local / default / env) for the switch rows, from the settings
+   *  description: a switch is `local` once it is on, otherwise the shipped default. */
+  _switchTags() {
+    const s = this.am.routingSettings?.() || {};
+    return Object.fromEntries(SWITCHES.map(sw => [sw.id, sourceTag(s[sw.id]?.source)]));
+  }
+
+  /** Source tags for the control rows. Per-person routing is not in the settings
+   *  description: it is this pool's own switch, so off reads `local` and on `default`. */
+  _controlTags(fam) {
+    const s = this.am.routingSettings?.() || {};
+    const pk = fam && s.peak?.[fam.family];
+    return {
+      pause: sourceTag(s.pausePoint?.source),
+      peak: pk ? sourceTag(pk.cap.source) : '',
+      busy: sourceTag(s.busyWaitMs?.source),
+      weekly: sourceTag(s.weeklyAware?.source),
+      perPerson: sourceTag(this.am.perPerson?.config?.().enabled === false ? 'local' : 'default'),
+      switches: this._switchesTag(),
+    };
+  }
+
+  _switchesTag() {
+    return sourceTag(this.am.scheduler && SWITCHES.some(sw => this.am.scheduler[sw.id]) ? 'local' : 'default');
+  }
+
+  /** One dim line per linked cloud: its mode, or `custom table` when it holds an edited table. */
+  _cloudLines() {
+    const out = [];
+    for (const link of this.am.poolLinks || []) {
+      const r = readReportedSettings(link.status);
+      const name = clipText(cleanLabel(link.name), 20);
+      const what = !r?.mode ? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')
+        : r.mode.value === 'custom' ? 'custom table' : this._routingModeDef(r.mode.value).label;
+      out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}`);
+    }
+    return out;
+  }
+
   /** The screen's body as [essential lines, hint lines]. The renderer drops the hints
    *  first when the terminal is short, so the controls stay on screen at 80x24. */
   _renderPanelBody(W, H = 24) {
@@ -2438,10 +2514,10 @@ export class TUI {
     if (st.notice) out.push(` ${red(st.notice)}`);
     const s = this.am.routingSettings?.();
     const cells = this._panelCells();
-    const preset = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
-    const saved = this._tableEdited() ? this.am.scheduler.moveTable : null;
+    const edited = this._tableEdited();
+    const saved = edited ? this.am.scheduler.moveTable : null;
     const started = saved?.from ? this._routingModeDef(saved.from).label : null;
-    out.push(` ${bold('Mode')}  ${cyan(modeWord(saved ? { moveTable: saved } : {}, preset, started))} ${sourceTag(s?.mode?.source)} ${dim('· m presets · r restore')}`);
+    out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))} ${sourceTag(s?.mode?.source)} ${dim('· m presets · r restore')}`);
     const finish = () => {
       const fit = (l) => truncLine(l, W);
       return [out.map(fit), hint.map(fit)];
@@ -2449,28 +2525,29 @@ export class TUI {
     switch (st.view) {
       case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
       case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, Boolean(saved))); break;
-      case 'threshold': out.push(...thresholdLines(this._thresholdTargets(), st, listMax)); break;
+      case 'threshold':
+        out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
+        out.push(...this._cloudLines());
+        out.push(` ${dim(APPLIES_TO)}`);
+        break;
       case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
       case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
       case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
-      case 'switches': out.push(...switchesLines(Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])])), st.pick)); break;
+      case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
       default: {
         out.push(...tableLines(cells, st.cell));
         try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
         hint.push(` ${dim(PANEL_LEGEND)}`);
         hint.push(` ${dim(PANEL_HINT)}`);
+        out.push(` ${dim(APPLIES_TO)}`);
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
         out.push(...controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
-          weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin,
-          switches: Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])])),
+          weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin, tags: this._controlTags(fam),
+          switches: this._panelSwitches(),
           peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
         }));
-        for (const link of this.am.poolLinks || []) {
-          const r = readReportedSettings(link.status);
-          const label = r?.mode?.value === 'custom' ? 'custom table' : r?.mode ? this._routingModeDef(r.mode.value).label : null;
-          out.push(`   ${cyan('cloud')} ${clipText(cleanLabel(link.name), 20)}${dim(':')} ${label ?? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')}`);
-        }
+        out.push(...this._cloudLines());
         const caps = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
         if (caps.length) out.push(` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
       }
@@ -2973,7 +3050,7 @@ export class TUI {
     const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
     const sticky = s.mode.value === 'sticky';
     const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
+    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())} ${sourceTag(s.mode.source)}`, W));
     if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
       out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
         + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
@@ -3062,7 +3139,7 @@ export class TUI {
     const waiting = this.am.queueState?.waiting || [];
     if (!waiting.length) return [];
     const out = [];
-    const table = this._currentMoveTable();
+    const table = moveTable.cellsFor(this.am.scheduler || {});
     const couldUse = (to, ri = {}) => (ri.profile || 'claude') === 'all'
       && (!ri.onlyProvider || ri.onlyProvider === to) && !ri.largeContext && !ri.pinAccount
       && !(to === 'kimi' && ri.hasImage)
@@ -3082,9 +3159,10 @@ export class TUI {
       // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
-        const cell = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        // The cloud's table, whatever its mode: a custom table has no g/k to read.
+        const cloudCell = to === 'zai' ? r?.moveTable?.cells?.claude?.zai : r?.moveTable?.cells?.claude?.kimi;
         const theirs = room.filter(a => a.remote?.link === link).length;
-        if (r?.mode?.value === 'sticky' && cell?.value === 'never' && theirs) {
+        if (cloudCell === 'never' && theirs) {
           out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
         }
       }
@@ -3191,11 +3269,11 @@ export class TUI {
           this._addLog(`Enable "${account.name}" before selecting it as the manual preference`);
           return;
         }
-        this._confirm(
-          `Use manual preference for "${account.name}"?`,
-          'Move idle sessions on their next request; fail over and return automatically.',
-          () => this._setPreferredRouting(account.name),
-        );
+        // The pin needs an end: choose how long on the routing screen, the one place that saves it.
+        this._openRoutingPanel();
+        this._panel.pinAccount = account.name;
+        this._panel.view = 'pinDuration';
+        this._panel.pick = 0;
       } else if (this.selAction === 'toggle') {
         const enable = !account.enabled;
         this._confirm(
@@ -4233,7 +4311,7 @@ export class TUI {
       // byte-identical to today (render parity, TEST PLAN H1).
       // Cross-provider fragment is sticky-only — under other modes it is inert and
       // reading "always" next to "Balance all" looked like two conflicting controls.
-      if (mode === 'sticky') xpText = this._crossProviderText();
+      if (mode === 'sticky') xpText = this.am.scheduler?.moveTable ? this._tableCrossProviderText() : this._crossProviderText();
       // PEAK note is APPENDED after, never before: the sticky assignment above
       // overwrites xpText wholesale, so prepending silently discarded the peak note
       // in sticky — which is DEFAULT_SCHEDULER.routingMode, the TUI's own fallback,
@@ -4289,7 +4367,7 @@ export class TUI {
       } catch { /* display-only; never let the oracle break the render */ }
       lines.push(` ${cyan(' Parked')} ${dim(`${queuedCount} request${queuedCount === 1 ? '' : 's'} held  oldest ${formatMs(oldest)}  ·  ${why}`)}`);
       try {
-        for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));
+        if (!panelOpen) for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));   // the routing screen shows them once, itself
       } catch { /* display-only */ }
     }
 

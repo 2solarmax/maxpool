@@ -141,10 +141,9 @@ test('a table equal to its preset keeps the recorded decisions of that preset', 
   }
   const runs = quiet(() => runRoutingSettingsScenarios(WithPresetTable));
   const changed = runs.filter(r => baseline[r.scenario] !== r.picks.map(p => p ?? '-').join(','));
-  // Reported, not asserted equal: a saved table is a NEW install's setting, and the router
-  // applies it per row. The count says how far a saved preset is from the legacy mode.
-  console.log(`PRESET_TABLE_DIFFERS ${changed.length} of ${runs.length}`);
-  assert.ok(changed.length < runs.length, 'a preset table is not the legacy mode (sanity: some must differ)');
+  // A saved table acts only where it differs from its mode: one equal to the preset is the
+  // legacy router, decision for decision (council 2026-12-21: 564 of 765 differed before).
+  assert.equal(changed.length, 0, `${changed.length} of ${runs.length} scenario(s) differ with a table equal to the preset, e.g. ${changed.slice(0, 3).map(r => r.scenario).join(', ')}`);
   checked.push(changed.length);
 });
 
@@ -369,7 +368,7 @@ test('with a table from the default mode, a Claude chat keeps its warm Claude ac
   assert.equal(am.conversationLastAccount.get('chat:h'), held, 'the chat stays on its warm account inside Claude');
 });
 
-test('a cloud pin refused by the cloud\'s table is refused as ineligible, never as unavailable', () => {
+test('a cloud pin refused by the cloud\'s table is refused per chat (table), never as unavailable', () => {
   // On the cloud: Claude → GLM When out, and a Claude row with room. A linked pin to a GLM row
   // for a Claude chat is refused per chat, so the Mac does not cool the GLM row for everyone.
   const am = new AccountManager([oauth('c1'), glm('g1')], 0.9, { routingMode: 'balance', moveTable: tableOf(except([['claude', 'zai', 'when-out']])) });
@@ -377,7 +376,10 @@ test('a cloud pin refused by the cloud\'s table is refused as ineligible, never 
   const ri = { sessionKey: 's', affinityKey: 's:h', profile: 'all', path: '/v1/messages', model: 'claude-opus-5-5', pinAccount: 'g1', linkOrigin: 'claude', now: Date.now() };
   const lease = quiet(() => am.acquireAccount(ri));
   assert.equal(lease, null, 'Claude still has room on the cloud, so the move is not open');
-  assert.equal(ri.pinRefusal, 'ineligible');
+  assert.equal(ri.pinRefusal, 'table', 'a pool that named the chat\'s provider is told it is this chat, not the row');
+  const old = { ...ri, linkOrigin: undefined, pinRefusal: undefined };
+  quiet(() => am.acquireAccount(old));
+  assert.ok(['ineligible', undefined].includes(old.pinRefusal), 'an older pool is never told to cool the row');
   // the same pin once Claude is out on the cloud is served
   spent(am, 'claude');
   const ri2 = { ...ri, pinRefusal: undefined };
@@ -393,4 +395,27 @@ test('the order steps never pull a chat off its warm holder or home', () => {
   for (let i = 0; i < 3; i++) turn(am);
   assert.equal(am.conversationLastAccount.get('chat:h'), held, 'the chat stays where it is warm');
   assert.equal(first, 'claude');
+});
+
+test('one edited cell changes only that move: every other recorded decision stays', () => {
+  // The new-install default from the default mode: only Claude → GLM and Claude → Kimi differ.
+  const baseline = JSON.parse(readFileSync(new URL('./fixtures/routing-settings-baseline.json', import.meta.url), 'utf8')).scenarios;
+  const Real = AccountManager;
+  class WithDefault extends Real {
+    constructor(accounts, t, o = {}) {
+      super(accounts, t, o);
+      const table = newInstallMoveTable();
+      this.scheduler.moveTable = table.cells ? table : { version: 1, from: 'sticky', cells: table };
+      this._moveTableCache = null;
+    }
+  }
+  const runs = quiet(() => runRoutingSettingsScenarios(WithDefault));
+  // Only sticky with g and k both Never and no legacy policy has exactly the default's other
+  // cells; there a Claude chat may now reach GLM and Kimi once Claude is out, and nothing else moves.
+  const sticky = runs.filter(r => r.scenario.startsWith('sticky|g=-|k=-|o=-|') || r.scenario.startsWith('sticky|g=never|k=never|o=-|'));
+  const others = sticky.filter(r => !r.scenario.endsWith('claude-paused'));
+  const changedOthers = others.filter(r => baseline[r.scenario] !== r.picks.map(p => p ?? '-').join(','));
+  assert.equal(changedOthers.length, 0, `with Claude available nothing moves: ${changedOthers.map(r => r.scenario).join(', ')}`);
+  const paused = sticky.filter(r => r.scenario.endsWith('claude-paused'));
+  assert.ok(paused.some(r => baseline[r.scenario] !== r.picks.map(p => p ?? '-').join(',')), 'with Claude paused some Claude chats now reach GLM or Kimi');
 });
