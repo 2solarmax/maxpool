@@ -751,8 +751,10 @@ test('(4) one scope line under the table and one under the pause point; each clo
     'under the table, once (the one under t is on the pause-point list):\n' + screen);
   // The sentence is wrapped over lines: joined with single spaces it reads whole, start to end.
   const sentence = plain.join(' ').replace(/\s+/g, ' ');
-  assert.ok(sentence.includes("For this Mac's accounts. Cloud accounts follow the cloud's edited table, else this Mac's earlier Claude → GLM and Kimi keys (One account per session mode only; not on this screen)."),
+  assert.ok(sentence.includes("For this Mac's accounts. Cloud accounts follow the cloud's edited table, else this Mac's earlier Claude → GLM/Kimi keys (one-account mode; not on screen)."),
     'the sentence ends whole, never cut:\n' + screen);
+  assert.equal(plain.filter((l, i) => i >= plain.findIndex(x => /For this Mac's accounts/.test(x)) && i <= plain.findIndex(x => /not on screen\)\.$/.test(x))).length, 2,
+    'two lines: a longer sentence pushes the controls off an 80x24 screen');
   assert.ok(plain.every(l => !/\u001b/.test(l)), 'no escape code is nested inside another');
   // The whole sentence fits 80 columns: it wraps, it is never cut.
   for (const l of plain) assert.ok(l.length <= 80, `a line over 80 columns: ${JSON.stringify(l)}`);
