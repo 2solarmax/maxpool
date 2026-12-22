@@ -176,6 +176,12 @@ async function linkUploadBody(body, linkBase, requestInfo) {
 }
 import { modelFamily, organizationUnknownMatch, sameAccountIdentity, sameUser } from './oauth.js';
 import { resolveStickyBusyBudget } from './account-manager.js';
+
+// The provider a chat BELONGS to, as the linked pool that sent a pin read it (routing-settings
+// design 3.1): the cloud reads that row of its move-over table, never the row of the provider
+// the hop sends the chat to. Only a pool sets it; a client's own value is dropped.
+const CHAT_PROVIDER_HEADER = 'x-maxpool-chat-provider';
+const CHAT_PROVIDERS = new Set(['claude', 'zai', 'kimi', 'codex']);
 import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
 
 
@@ -1126,6 +1132,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         const pin = headerValue(req.headers, 'x-maxpool-pin-account');
         if (pin && req.callerName && req.callerName !== 'legacy-key') {
           requestInfo.pinAccount = String(pin);
+          // The provider the chat belongs to, as the linked pool that sent the pin read it.
+          const origin = String(headerValue(req.headers, CHAT_PROVIDER_HEADER) || '');
+          if (CHAT_PROVIDERS.has(origin)) requestInfo.linkOrigin = origin;
           // The hop the pin arrived on: >0 means a linked pool sent it (a bare one is an
           // older Mac's "legacy pin"); 0 is a client's own explicit pin.
           requestInfo.pinHop = String(headerValue(req.headers, HOP_HEADER) || '0').trim();
@@ -1741,6 +1750,7 @@ async function forwardRequest(
       // locally went live remotely). The remote pool owns its own accounts.
       if (/^x-maxpool-(zai|kimi)-/.test(lk)) continue;
       if (lk === 'x-maxpool-pin-account') continue;   // M4: only this pool sets a pin
+      if (lk === CHAT_PROVIDER_HEADER) continue;      // only this pool says which provider a chat belongs to
       if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER
         || lk === 'x-teamclaude-pin-eligible' || lk === 'x-teamclaude-pin-warm') continue; // only this pool offers rows
       if (lk === 'x-maxpool-deadline-ms') continue;   // B4: ONE number — this hop computes its own below
@@ -1751,7 +1761,14 @@ async function forwardRequest(
     // person's pool key: the link row holds it; a mirror row carries its link's key
     linkHeaders['x-api-key'] = account.remote ? account.remote.key : account.credential;
     delete linkHeaders.authorization;
-    if (account.remote) linkHeaders['x-maxpool-pin-account'] = account.remote.remoteName;
+    if (account.remote) {
+      linkHeaders['x-maxpool-pin-account'] = account.remote.remoteName;
+      // The row of the move-over table the cloud must read for this chat (design 3.1): the
+      // provider the chat belongs to, never the one this hop sends it to. An older cloud
+      // ignores the header.
+      const origin = accountManager._chatProvider?.(requestInfo);
+      if (origin && CHAT_PROVIDERS.has(origin)) linkHeaders[CHAT_PROVIDER_HEADER] = origin;
+    }
     const linkBase = account.remote ? String(account.remote.url).replace(/\/+$/, '') : account.upstream;
     // NEGOTIATED PIN (per-person link protocol): toward a cloud that said it reads one, send
     // every cloud row this pool would accept for the request beside the pick, and whether
@@ -1987,6 +2004,12 @@ async function forwardRequest(
           // Left for this request, and for new picks until the next status poll says.
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_ineligible', refusal: 'ineligible' });
           accountManager.noteRemoteLinkUsable?.(account, false);
+          requestInfo._moveCause = 'wall';
+        } else if (refusal.cause === 'table') {
+          // The linked pool's move-over table keeps THIS chat off the row (its own provider
+          // still has room there). About the chat, never the row: no cooldown, and the row
+          // stays usable for every other chat.
+          finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_table', refusal: 'table' });
           requestInfo._moveCause = 'wall';
         } else if (refusal.cause === 'throttled') {
           // The linked pool's Anthropic egress is held: its Claude rows are out (Codex and
@@ -3972,11 +3995,20 @@ function nextStickyBusyWaitMs(attempt, retryAfterMs, spentMs, budgetMs, rand = M
  *  inside the client's patience (the attempt cap and the live budget: nextStickyBusyWaitMs). */
 function stickyBusyWaitEligible(account, requestInfo, res, queueConfig, accountManager, waitMs) {
   if (requestInfo.codexReplayUsed || requestInfo.isCountTokens || clientHasRealBytes(res, requestInfo)) return false;
-  if ((requestInfo.bodyBytes || 0) < STICKY_BUSY_MIN_BYTES) return false;
+  // The wider wait (design 5.1, scheduler.wideBusyWait — off by default): any chat that is
+  // already on the account, of any type, local or cloud, with the one budget. Off, today's
+  // rule stands: a warm Claude chat on a cloud account with a request of 250 KB or more.
+  const wide = accountManager.scheduler?.wideBusyWait === true;
+  if (!wide && (requestInfo.bodyBytes || 0) < STICKY_BUSY_MIN_BYTES) return false;
   // Non-streaming waits only with a real deadline that still leaves time to move after.
   if (!requestInfo.stream && (requestInfo.deadlineAt == null
     || nonStreamRemainingMs(requestInfo) - waitMs < deadlineKnobs().NONSTREAM_MIN_MOVE_MS)) return false;
-  if (!accountManager.holdsWarmConversation?.(account, requestInfo)) return false;
+  if (!wide && !accountManager.holdsWarmConversation?.(account, requestInfo)) return false;
+  if (wide && !accountManager.holdsWarmConversation?.(account, requestInfo)) {
+    // Only a chat already ON this account waits for it; a new chat moves at once.
+    const key = accountManager._affinityKey?.(requestInfo);
+    if (!key || accountManager.conversationLastAccount?.get(key) !== account.name) return false;
+  }
   // Adaptive limits: wait only when a slot is expected sooner than a move would cost.
   if (accountManager.waitBeatsMove && !accountManager.waitBeatsMove(account, requestInfo)) return false;
   const ceilingMs = clientWaitCeilingMs(requestInfo, queueConfig);
@@ -4017,7 +4049,7 @@ async function readPinRefusal(upRes) {
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
-  const cause = ['busy', 'unavailable', 'throttled', 'ineligible'].includes(header) ? header
+  const cause = ['busy', 'unavailable', 'throttled', 'ineligible', 'table'].includes(header) ? header
     : bodyType === 'pinned_account_busy' ? 'busy'
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'
