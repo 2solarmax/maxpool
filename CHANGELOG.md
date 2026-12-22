@@ -5,6 +5,16 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.158] - 2026-12-22
+
+### Changed
+
+- The drain-first price starts at the critical band
+
+### Fixed
+
+- GLM accounts use their whole weekly quota
+
 ## [1.24.157] - 2026-12-22
 
 ### Changed
