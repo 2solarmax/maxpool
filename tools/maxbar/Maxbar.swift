@@ -1566,7 +1566,9 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         if offPhonePolls >= 2 { handJoined = false }
         // Another network was picked (by hand, or by macOS): nothing is owed. A link that
         // dropped, or has no address yet right after the dial, picks nothing.
-        if path.associated, path.router != nil, !onHotspot, path.networkName != phoneFallback { phoneFallback = nil }
+        // Also once the Mac is back (the hold is set): a phone joined after that was picked by someone.
+        if path.associated, path.router != nil, !onHotspot,
+           path.networkName != phoneFallback || fallbackHold != nil { phoneFallback = nil }
         if onHotspot || online { returningToPhone = nil }
         // Back to the phone only from no link or the very Wi-Fi we left it for: on any other
         // network (picked by hand, or by macOS) the ordinary outage rules decide.
@@ -1729,6 +1731,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 // Other saved Wi-Fi is still looked for, and the hold follows the Mac onto it.
                 let nowDate = Date()
                 let held = phoneHeldOff(fallbackHold, online: online, path: path, now: nowDate) ? fallbackHold : nil
+                let returnedTo = fallbackHold?.wifis.first
                 if let hold = fallbackHold, hold.until <= nowDate { fallbackHold = nil; fallbackHoldLogged = false }
                 let searchChoice = fallbackChoice
                 if await tryKnownWiFi(reason: "internet lost", fromPhone: false, benchCurrent: true, lookStarted: pollStarted, path: path) {
@@ -1748,10 +1751,11 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 }
                 guard awake else { renderMenu(); return }   // phone only in stay-awake mode
                 // The Wi-Fi this outage paused may be tried again if the phone has no internet either.
-                var left = path.associated ? nil : phoneFallback
+                var left = path.associated ? nil : phoneFallback ?? returnedTo
                 if let name = path.networkName, benches.benched(name, now: nowDate) != nil {
                     left = name
                 }
+                guard autoJoin, !manualJoining else { renderMenu(); return }   // changed during the search
                 // Before the dial, whatever it answers: a join that timed out can still land on the
                 // phone, and a lid opened or a name typed meanwhile acts on this record.
                 phoneFallback = left; earlyReturnLooked = false

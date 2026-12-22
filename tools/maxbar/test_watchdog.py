@@ -363,6 +363,18 @@ radio.name = home; radio.acceptPhone = true
 await sd.tick(12)
 check(dialsInDrop == 2 && radio.requests.filter { $0 == phone }.count == 2, "a short link drop does not end the hold")
 
+let mp = await start(10)
+await mp.tick(5)
+radio.name = phone
+await mp.tick(6)
+check(radio.requests == [phone, home] && radio.name == phone, "a phone picked by hand after the return is not swapped for the dead Wi-Fi")
+let le = await start(10)
+await le.tick(41)
+let beforeExpiryDrop = radio.requests
+radio.name = nil
+await le.tick(5)
+check(beforeExpiryDrop == [phone, home] && radio.requests == [phone, home, phone, home],
+      "a link lost just after the hold ran out still gets the Mac back from the dead phone")
 let h = await start()
 radio.name = nil; radio.visible = []
 await h.tick(2)

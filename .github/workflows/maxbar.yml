@@ -430,6 +430,14 @@ jobs:
             'phoneFallback != nil && deadPhoneRetry(' \
             'deadPhoneRetry(' \
             'in normal-sleep mode too: the Mac is still on the phone when it works again'
+          run_watchdog_mutant record-kept-after-return \
+            'path.networkName != phoneFallback || fallbackHold != nil {' \
+            'path.networkName != phoneFallback {' \
+            'a phone picked by hand after the return is not swapped for the dead Wi-Fi'
+          run_watchdog_mutant record-lost-with-hold \
+            'phoneFallback ?? returnedTo' \
+            'phoneFallback ?? fallbackHold?.wifis.first' \
+            'a link lost just after the hold ran out still gets the Mac back from the dead phone'
           run_watchdog_mutant hold-lost-in-drop \
             'if let hold = fallbackHold, hold.until <= nowDate { fallbackHold = nil' \
             'if held == nil { fallbackHold = nil' \
@@ -463,12 +471,12 @@ jobs:
             'if deadPhone, let joined = lastSearchJoined {' \
             'a choice made during the search drops the hold it would set'
           run_watchdog_mutant record-lost-no-address \
-            'if path.associated, path.router != nil, !onHotspot, path.networkName != phoneFallback { phoneFallback = nil }' \
-            'if !onHotspot { phoneFallback = nil }' \
+            'if path.associated, path.router != nil, !onHotspot,' \
+            'if !onHotspot,' \
             'a dropped phone link keeps the retry'
           run_watchdog_mutant another-network-kept \
-            'if path.associated, path.router != nil, !onHotspot, path.networkName != phoneFallback { phoneFallback = nil }' \
-            '' \
+            'path.networkName != phoneFallback || fallbackHold != nil { phoneFallback = nil }' \
+            'path.networkName != phoneFallback || fallbackHold != nil { }' \
             'another network picked meanwhile ends the early return'
           run_watchdog_mutant phone-worked-still-recorded \
             'phoneFallback = nil   // this link works: a later outage on it is judged afresh' \
