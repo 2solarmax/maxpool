@@ -134,7 +134,7 @@ export const SWITCHES = [
 ];
 
 /** Said under the table and under the pause point: which accounts a setting governs. */
-export const APPLIES_TO = 'Applies to this Mac\'s accounts. Cloud accounts follow the cloud.';
+export const APPLIES_TO = 'Applies to this Mac\'s accounts. Cloud accounts follow the cloud\'s edited table; until the cloud has one, this Mac\'s Claude → GLM and Claude → Kimi apply to them.';
 
 export const PEAK_FAMILIES = ['claude', 'zai', 'kimi', 'codex'];
 

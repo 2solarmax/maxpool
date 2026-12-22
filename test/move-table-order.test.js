@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { cellsFor, editTable, newInstallMoveTable, presetMoveTable } from '../src/move-table.js';
+import { isCustomTable } from '../src/move-table.js';
 import { runRoutingSettingsScenarios, routingConfigurations } from './fixtures/routing-settings-scenarios.js';
 import { readFileSync } from 'node:fs';
 
@@ -483,3 +484,55 @@ test('a cloud with an edited table has that table applied to its rows on a Mac w
   assert.equal(turn(am), 'zai', "with Claude out, the cloud's own table lets the chat move to its GLM row");
 });
 
+
+// A new-install CLOUD linked to an older-install Mac (council, final round 2026-12-22): the cloud's
+// edited table must reach its rows on the Mac, whatever word its mode line carries.
+function linkedCloud(macOptions, cloudEdit) {
+  const cells = newInstallMoveTable().cells;
+  if (cloudEdit) cloudEdit(cells);
+  const cloudPool = new AccountManager([oauth('c-claude'), glm('g-cloud')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  cloudPool.scheduler.moveTable = { version: 1, from: 'sticky', cells };
+  cloudPool.scheduler.moveTableDefaults = 1;   // a new install
+  const status = cloudPool.getStatus();
+  const am = new AccountManager([oauth('a1'), glm('g-cloud')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', ...macOptions });
+  const link = { lastOkAt: Date.now() };
+  link.status = status;
+  const cloud = am.accounts[1];
+  Object.assign(cloud, { remote: { linkName: 'team', remoteName: 'g-cloud', url: 'http://127.0.0.1:9', key: 'k', link },
+    credential: null, refreshToken: null, accountUuid: null, remoteUuid: null });
+  return { am, cloud, status };
+}
+
+test('a new-install cloud with an EDITED table: the Mac follows it, and the status says custom', () => {
+  // The cloud owner sets Claude → GLM to Never; the Mac's own key would let the chat move (always).
+  const { am, cloud, status } = linkedCloud({ providers: { zai: { claudeFallback: 'always' } } }, c => { c.claude.zai = 'never'; c.claude.kimi = 'never'; });
+  ready(am);
+  assert.equal(status.routingSettings.mode.value, 'custom', 'an edited table is reported as custom on a new install too');
+  assert.equal(status.routingSettings.moveTable.source, 'local');
+  spent(am, 'claude');
+  assert.equal(turn(am), null, "the cloud's Never cell is followed on the Mac although the Mac's own key allows the move");
+});
+
+test('a new-install cloud with its DEFAULT table: the status says sticky with the default table, cells marked default', () => {
+  const { status } = linkedCloud({});
+  assert.equal(status.routingSettings.mode.value, 'sticky');
+  assert.equal(status.routingSettings.defaultTable, true);
+  assert.equal(status.routingSettings.moveTable.source, 'default');
+  assert.equal(status.routingSettings.moveTable.value.cells.claude.zai, 'when-out');
+});
+
+test('the writer and the reader agree: "custom" exactly when the pool\'s router applies an edited table', () => {
+  for (const [scheduler, want] of [
+    [{ routingMode: 'sticky' }, false],
+    [{ routingMode: 'sticky', moveTable: { version: 1, from: 'sticky', cells: presetMoveTable('sticky') } }, false],
+    [{ routingMode: 'sticky', moveTableDefaults: 1, moveTable: { version: 1, from: 'sticky', cells: newInstallMoveTable().cells } }, false],
+    [{ routingMode: 'sticky', moveTableDefaults: 1 }, true],
+    [{ routingMode: 'sticky', moveTableDefaults: 1, moveTable: { version: 1, from: 'sticky', cells: { ...newInstallMoveTable().cells, claude: { zai: 'never', kimi: 'never', codex: 'when-out' } } } }, true],
+    [{ routingMode: 'balance', moveTable: { version: 1, from: 'balance', cells: { ...presetMoveTable('balance'), claude: { zai: 'never', kimi: 'anytime', codex: 'anytime' } } } }, true],
+  ]) {
+    const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, scheduler);
+    const reported = am.getStatus().routingSettings.mode.value === 'custom';
+    assert.equal(reported, want, `reported custom=${reported} for ${JSON.stringify(scheduler)}`);
+    assert.equal(isCustomTable(scheduler), want, 'the screen predicate agrees');
+  }
+});

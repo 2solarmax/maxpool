@@ -5582,8 +5582,9 @@ export class AccountManager {
     const local = this._moveTable();
     if (!account.remote) return local;
     // A mirror follows the serving pool's table only when that pool's own router would apply
-    // one: it reports `mode: custom` exactly then (routing-settings.js). A pool with no table
-    // of its own leaves its rows to this pool's rules, as before the move-over table existed.
+    // one: it reports `mode: custom` exactly then (routing-settings.js: whenever a saved table
+    // is edited). A pool with no edited table leaves its rows to this pool's rules, as before
+    // the move-over table existed.
     const status = account.remote.link?.status;
     if (!status || typeof status !== 'object') return null;
     this._reportedPolicies ??= new WeakMap();

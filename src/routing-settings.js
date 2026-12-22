@@ -73,14 +73,16 @@ export function describeRoutingSettings(am, bands = {}, env = process.env) {
   const flag = (key) => ({ value: s[key] === true, source: s[key] === true ? 'local' : 'default' });
   return {
     version: ROUTING_SETTINGS_VERSION,
-    // The mode stays honest (`sticky` on a new install, edited or not); `custom` names an
-    // edited table on an older install.
-    mode: edited && !isNewInstall(s) ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
+    // `custom` exactly when this pool's router applies a table of its own: whenever a saved
+    // table is EDITED, on a new install or an older one. A linked pool reads that word and
+    // nothing else to decide whether to follow the table (account-manager._movePolicy), so
+    // the writer and the reader must agree on this one rule.
+    mode: edited ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
     ...(defaultTable ? { defaultTable: true } : {}),
-    // ANY saved table is reported, default or edited: it is what the router applies, so a
-    // linked Mac applies the same cells to the cloud's rows. With none saved the cells are
-    // the mode's own projection, marked default.
-    moveTable: cells ? { value: { version: 1, from: saved?.from ?? mode, cells }, source: saved ? 'local' : 'default' } : null,
+    // The cells in force, whatever the mode line says: a saved table (local), the saved
+    // default table of a new install (default: nobody chose it), or, with none saved, what
+    // the mode and the keys g, k, o produce (a projection, default).
+    moveTable: cells ? { value: { version: 1, from: saved?.from ?? mode, cells }, source: saved ? (defaultTable ? 'default' : 'local') : 'default' } : null,
     orderedChoice: flag('orderedChoice'),
     localFirst: flag('localFirst'),
     wideBusyWait: flag('wideBusyWait'),
@@ -213,7 +215,7 @@ export function routingSettingsStatusLines(data) {
     : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
   const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
   const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`;
-  if (s.moveTable?.source === 'local') {
+  if (s.moveTable?.source === 'local' || s.defaultTable) {
     const label = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
     // From the reported CELLS, never the g/k keys: with a table in force the keys are inert,
     // and a new install's table (Claude → GLM and Kimi When out) would read "never".

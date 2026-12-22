@@ -745,8 +745,10 @@ test('(3) the notice reads the cells the panel draws, and a cloud\'s custom tabl
 test('(4) one scope line under the table and one under the pause point; each cloud\'s mode or custom is named', () => {
   const t = terminal();
   const screen = t.frame();
-  const scope = screen.split('\n').filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud\./.test(l));
-  assert.equal(scope.length, 1, 'under the table (the one under t is on the pause-point list):\n' + screen);
+  const scope = screen.split('\n').filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud's edited table/.test(l));
+  assert.equal(scope.length, 1, 'under the table, once (the one under t is on the pause-point list):\n' + screen);
+  // The whole sentence fits 80 columns: it wraps, it is never cut.
+  for (const l of screen.split('\n')) assert.ok(l.replace(/\x1b\[[0-9;]*m/g, '').length <= 80, `a line over 80 columns: ${JSON.stringify(l)}`);
   const pos = screen.split('\n');
   assert.ok(pos.findIndex(l => /Applies to this Mac's/.test(l)) > pos.findIndex(l => /^ +ChatGPT /.test(l)), 'it sits under the table');
   t.key('t');

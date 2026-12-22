@@ -26,7 +26,7 @@ import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
 import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
   tableLines, controlLines, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
-  pinAccountLines, pinDurationLines, switchesLines } from './routing-panel.js';
+  pinAccountLines, pinDurationLines, switchesLines, wrap} from './routing-panel.js';
 // Namespace import: cellsFor / editTable / sessionThresholdOf are called, never linked by
 // name, so an older move-table.js fails at the call with a clear error, not at load.
 import * as moveTable from './move-table.js';
@@ -2319,10 +2319,10 @@ export class TUI {
           st.view = 'main';
           const apply = () => this._savePreset(id);
           // Replacing the default table asks too: a preset deletes it (r brings it back on a new install).
-          if (this._tableEdited() || this._defaultTable()) {
+          if (this._tableEdited()) {
             const fresh = this._newInstall();
             this._confirm(`Replace ${this._defaultTable() ? 'this install\'s default table' : 'your edited table'} with ${this._routingModeDef(id).label}?`,
-              fresh ? 'The preset replaces the table; r brings this install\'s default table back.'
+              fresh ? 'The preset replaces the table; r brings the default table back.'
                 : 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.',
               apply, 'routingPanel');
           }
@@ -2382,7 +2382,7 @@ export class TUI {
     }
     else if (k === 'r') {
       // On a new install r is always live: the table is edited unless it IS the default.
-      if (!this._tableEdited()) st.notice = 'Nothing edited: this is the default table';
+      if (!this._tableEdited()) st.notice = this._newInstall() ? 'Nothing edited: this is the default table' : 'Nothing edited: the table is already what this mode and its keys produce';
       else this._confirm('Restore the original settings?', this._newInstall() ? 'This install\'s default table and its mode apply again; your edits and any preset you chose go.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
     }
     else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
@@ -2554,7 +2554,7 @@ export class TUI {
       case 'threshold':
         out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
         out.push(...this._cloudLines());
-        out.push(` ${dim(APPLIES_TO)}`);
+        for (const l of wrap(APPLIES_TO)) out.push(dim(l));
         break;
       case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
       case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
@@ -2565,7 +2565,7 @@ export class TUI {
         try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
         hint.push(` ${dim(PANEL_LEGEND)}`);
         hint.push(` ${dim(PANEL_HINT)}`);
-        out.push(` ${dim(APPLIES_TO)}`);
+        for (const l of wrap(APPLIES_TO)) out.push(dim(l));
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
         out.push(...controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
@@ -3185,8 +3185,9 @@ export class TUI {
       // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
-        // The cloud's table, whatever its mode: a custom table has no g/k to read.
-        const cloudCell = to === 'zai' ? r?.moveTable?.cells?.claude?.zai : r?.moveTable?.cells?.claude?.kimi;
+        // Only a cloud with an EDITED table decides its rows (it reports custom); with none,
+        // this pool's own rules above already describe what happens to its cloud rows.
+        const cloudCell = r?.mode?.value === 'custom' ? (to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) : null;
         const theirs = room.filter(a => a.remote?.link === link).length;
         if (cloudCell === 'never' && theirs) {
           out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
