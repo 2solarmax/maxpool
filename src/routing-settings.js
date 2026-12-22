@@ -73,10 +73,10 @@ export function describeRoutingSettings(am, bands = {}, env = process.env) {
   const flag = (key) => ({ value: s[key] === true, source: s[key] === true ? 'local' : 'default' });
   return {
     version: ROUTING_SETTINGS_VERSION,
-    // `custom` exactly when this pool's router applies a table of its own: whenever a saved
-    // table is EDITED, on a new install or an older one. A linked pool reads that word and
-    // nothing else to decide whether to follow the table (account-manager._movePolicy), so
-    // the writer and the reader must agree on this one rule.
+    // `custom` when this pool departs from what it would use untouched: a saved table that is
+    // edited, or a new install that replaced its default table with a preset. A linked pool
+    // follows the reported cells on that word (account-manager._movePolicy), so what is
+    // reported with it must be the cells this pool's own router goes by, whatever they are.
     mode: edited ? { value: 'custom', source: 'local' } : { value: mode, source: sourceOf(mode, SHIPPED.routingMode) },
     ...(defaultTable ? { defaultTable: true } : {}),
     // The cells in force, whatever the mode line says: a saved table (local), the saved
@@ -215,7 +215,8 @@ export function routingSettingsStatusLines(data) {
     : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
   const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
   const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`;
-  if (s.moveTable?.source === 'local' || s.defaultTable) {
+  // The cells whenever a table is saved or the mode is custom: they are what routes.
+  if (s.moveTable?.source === 'local' || s.defaultTable || custom) {
     const label = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
     // From the reported CELLS, never the g/k keys: with a table in force the keys are inert,
     // and a new install's table (Claude → GLM and Kimi When out) would read "never".

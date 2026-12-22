@@ -176,6 +176,8 @@ export function isDefaultTable(scheduler) {
  *    older install  edited only when a saved table differs from the preset its mode and
  *                  keys produce; no table is the mode's own, not an edit */
 export function isCustomTable(scheduler) {
+  // A new install departs from its start the moment its saved table is not the default:
+  // an edit, a preset (which deletes the table), or both.
   if (isNewInstall(scheduler)) return !isDefaultTable(scheduler);
   const saved = readMoveTable(scheduler);
   return Boolean(saved) && !sameCells(saved.cells, cellsFor({ ...scheduler, moveTable: undefined }));

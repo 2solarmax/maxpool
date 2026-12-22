@@ -2322,7 +2322,7 @@ export class TUI {
           if (this._tableEdited() && this.am.scheduler.moveTable || this._defaultTable()) {
             const fresh = this._newInstall();
             this._confirm(`Replace ${this._defaultTable() ? 'this install\'s default table' : 'your edited table'} with ${this._routingModeDef(id).label}?`,
-              fresh ? 'The preset replaces the table; r brings the default table back.'
+              fresh ? 'The preset replaces the table and your edits go; r brings the default table back.'
                 : 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.',
               apply, 'routingPanel');
           }
@@ -2519,7 +2519,10 @@ export class TUI {
       const r = readReportedSettings(link.status);
       const name = clipText(cleanLabel(link.name), 20);
       const what = !r?.mode ? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')
-        : r.mode.value === 'custom' ? 'custom table' : this._routingModeDef(r.mode.value).label;
+        : r.mode.value === 'custom' ? 'custom table'
+          // A cloud with no edited table leaves its rows here to this Mac's earlier g/k keys
+          // (see the scope line under the table), whatever its own keys or default table say.
+          : `${this._routingModeDef(r.mode.value).label}${r.defaultTable ? dim(' · default table') : ''}${dim(' · rows here follow this Mac')}`;
       out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}`);
     }
     return out;
@@ -3185,13 +3188,19 @@ export class TUI {
       // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
-        // Only a cloud with an EDITED table decides its rows (it reports custom); with none,
-        // this pool's own rules above already describe what happens to its cloud rows.
-        const cloudCell = r?.mode?.value === 'custom' ? (to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi)
-          : r?.mode?.value === 'sticky' ? (to === 'zai' ? r.claudeToGlm?.value : r.claudeToKimi?.value) : null;
+        // Who holds this cloud's rows back? A cloud with an EDITED table decides its own rows
+        // (it reports custom): read its cell. Any other cloud leaves its rows to THIS pool's
+        // earlier Claude → GLM / Kimi key, the legacy rule the table replaced. The report's own
+        // g/k keys are inert there and are never read (a new install's say never while its
+        // default table says When out).
+        const own = to === 'zai' ? this.am._claudeFallbackFor?.('zai') : this.am._claudeFallbackFor?.('kimi');
+        const cloudCell = r?.mode?.value === 'custom' ? (to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) : own;
         const theirs = room.filter(a => a.remote?.link === link).length;
         if (cloudCell === 'never' && theirs) {
-          out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
+          const who = clipText(cleanLabel(link.name), 16);
+          out.push(r?.mode?.value === 'custom'
+            ? `${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`
+            : `${who} cloud rows: Claude → ${label} Never, ${theirs} idle · this Mac's earlier ${label} key holds them · ${key} on the table changes it`);
         }
       }
     }

@@ -527,6 +527,9 @@ test('the writer and the reader agree: "custom" exactly when the pool\'s router 
     [{ routingMode: 'sticky', moveTable: { version: 1, from: 'sticky', cells: presetMoveTable('sticky') } }, false],
     [{ routingMode: 'sticky', moveTableDefaults: 1, moveTable: { version: 1, from: 'sticky', cells: newInstallMoveTable().cells } }, false],
     [{ routingMode: 'sticky', moveTableDefaults: 1 }, true],
+    // A new install that replaced its default table with a preset: no table saved, yet it has departed from its start.
+    [{ routingMode: 'balance', moveTableDefaults: 1 }, true],
+    [{ routingMode: 'prefer-kimi', moveTableDefaults: 1 }, true],
     [{ routingMode: 'sticky', moveTableDefaults: 1, moveTable: { version: 1, from: 'sticky', cells: { ...newInstallMoveTable().cells, claude: { zai: 'never', kimi: 'never', codex: 'when-out' } } } }, true],
     [{ routingMode: 'balance', moveTable: { version: 1, from: 'balance', cells: { ...presetMoveTable('balance'), claude: { zai: 'never', kimi: 'anytime', codex: 'anytime' } } } }, true],
   ]) {

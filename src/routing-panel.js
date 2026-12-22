@@ -134,7 +134,7 @@ export const SWITCHES = [
 ];
 
 /** Said under the table and under the pause point: which accounts a setting governs. */
-export const APPLIES_TO = 'Applies to this Mac\'s accounts. Cloud accounts follow the cloud\'s edited table; until the cloud has one, this Mac\'s Claude → GLM and Claude → Kimi apply to them.';
+export const APPLIES_TO = 'For this Mac\'s accounts. Cloud accounts follow the cloud\'s edited table, else this Mac\'s earlier Claude → GLM and Kimi keys (not on this screen).';
 
 export const PEAK_FAMILIES = ['claude', 'zai', 'kimi', 'codex'];
 
@@ -184,6 +184,7 @@ export function controlLines(ctx) {
   // Every word fits 80 columns: no "peak hours set" note on the row (the provider has none
   // when d and c read as shipped and no window is in force; the help under the row says it).
   out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${capPart}${tag('peak')}`);
+  if (!pk.windows) out.push(dim('   No peak hours set for it: d and c do nothing until a window is.'));
   const on = SWITCHES.filter(sw => ctx.switches?.[sw.id]).length;
   out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}${tag('switches')}`);
   out.push(` ${bold('p')} Pin  ${ctx.pin ? `${cyan(ctx.pin.account)} ${dim('· a unpin')}` : dim('no account pinned · choose one, then how long')}`);
