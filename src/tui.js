@@ -2554,7 +2554,7 @@ export class TUI {
       case 'threshold':
         out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
         out.push(...this._cloudLines());
-        for (const l of wrap(APPLIES_TO)) out.push(dim(l));
+        out.push(...wrap(APPLIES_TO));
         break;
       case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
       case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
@@ -2565,7 +2565,7 @@ export class TUI {
         try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
         hint.push(` ${dim(PANEL_LEGEND)}`);
         hint.push(` ${dim(PANEL_HINT)}`);
-        for (const l of wrap(APPLIES_TO)) out.push(dim(l));
+        out.push(...wrap(APPLIES_TO));
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
         out.push(...controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,

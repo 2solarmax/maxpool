@@ -749,7 +749,8 @@ test('(4) one scope line under the table and one under the pause point; each clo
   // The sentence wraps over a few lines: it starts once under the table, and its last words are all there.
   assert.equal(plain.filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud's edited/.test(l)).length, 1,
     'under the table, once (the one under t is on the pause-point list):\n' + screen);
-  assert.ok(plain.some(l => /Claude → Kimi apply to them\.$/.test(l)), 'the sentence ends whole, never cut:\n' + screen);
+  assert.ok(plain.join(' ').includes("Claude → GLM and Claude → Kimi apply to them."), 'the sentence ends whole, never cut:\n' + screen);
+  assert.ok(plain.every(l => !/\u001b/.test(l)), 'no escape code is nested inside another');
   // The whole sentence fits 80 columns: it wraps, it is never cut.
   for (const l of plain) assert.ok(l.length <= 80, `a line over 80 columns: ${JSON.stringify(l)}`);
   assert.ok(!plain.some(l => /no peak ho$/.test(l)), 'no row is cut mid-word');
@@ -1023,7 +1024,7 @@ test('(B2) maxpool status prints Claude → GLM and Claude → Kimi from the rep
   const lines = routingSettingsStatusLines(status);
   assert.equal(lines[0], 'Routing mode:   One account per session · default table (default)');
   assert.equal(lines[1], 'Claude → GLM:   When out (default)');
-  assert.equal(lines[2], 'Claude → Kimi:  When out (local)');
+  assert.equal(lines[2], 'Claude → Kimi:  When out (default)');
   const custom = new AccountManager([], 0.9, { routingMode: 'prefer-kimi', crossProviderFallbackPolicy: 'never' });
   custom.scheduler.moveTable = { version: 1, from: 'prefer-kimi', cells: withCell(balance(), 'claude', 'zai', 'anytime') };
   const customLines = routingSettingsStatusLines(custom.getStatus());
