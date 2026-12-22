@@ -60,7 +60,8 @@ test('asking without writing gives the router\'s own answer, and writing nothing
     ['cooldown ran out', (am) => { am.accounts[1].cooldownUntil = Date.now() - 1_000; }, true],
     ['5h window over', (am) => { Object.assign(am.accounts[1].quota, { providerSes: 1, providerSesReset: Date.now() + HOUR }); }, false],
     ['at its usage cap', (am) => { Object.assign(am.accounts[1], { capUtilization: 0.1, capMode: 'fixed' }); Object.assign(am.accounts[1].quota, { providerSes: 0.3 }); }, false],
-    ['week nearly used', (am) => { Object.assign(am.accounts[1].quota, { providerWk: 0.97 }); }, false],
+    ['week nearly used', (am) => { Object.assign(am.accounts[1].quota, { providerWk: 0.97 }); }, false],   // a reserve row, asked for without allowWeeklyReserve
+    ['week used up', (am) => { Object.assign(am.accounts[1].quota, { providerWk: 1 }); }, false],
     ['switched off', (am) => { am.accounts[1].enabled = false; }, false],
     ['exhausted', (am) => { am.accounts[1].status = 'exhausted'; }, false],
     ['upstream throttle running', (am) => { am.accounts[1].provisionalUpstreamUntil = Date.now() + 30_000; }, false],

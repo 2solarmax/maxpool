@@ -177,7 +177,8 @@ const DEFAULT_SCHEDULER = {
   // Bench at the LIMIT (100%), the same point every automatic reset is spent at (owner
   // 2026-11-28: "route until the provider refuses, then spend promptly"). The old 99.9%
   // bench stopped routing while resets waited for 100%, so an account at 99.9% sat
-  // benched with its reset unspent. Critical (0.95-1) stays last-resort-only (pass 2).
+  // benched with its reset unspent. Critical (0.95-1) stays last-resort-only (pass 2),
+  // except on GLM, which has no critical band on its weekly window (_spendsWholeWeek).
   weeklyExhaustedThreshold: POLICY.limitReached,
   // ── Situational CRITICAL unlock (2026-08-24) ────────────────────────────────
   // An account at critical (≥0.95 weekly) used to be pass-2-only: spent ONLY during
@@ -308,7 +309,7 @@ const DEFAULT_SCHEDULER = {
   // pre-flag behavior is the bug this fixes.
   weeklyAwareScoring: true,
   scarcityWeight: 6,              // legacy; superseded by paceCostWeight (kept so old configs don't error)
-  // Reserve-account OVERFLOW model. A weekly-RESERVE account (util 0.85-0.95) used to
+  // Reserve-account OVERFLOW model. A weekly-RESERVE account (util 0.85-0.95; GLM 0.85-1) used to
   // sit idle behind a healthy-only first pass; now it's eligible in the first pass but
   // ranked BELOW healthy accounts by _reserveCost (so healthy stays first-pick). Among
   // reserve accounts the SOONEST-to-reset is cheapest (use-it-or-lose-it); the further
@@ -6879,7 +6880,7 @@ export class AccountManager {
   }
 
   /**
-   * Overflow cost for a weekly-RESERVE account (util 0.85-0.95). 0 for every other
+   * Overflow cost for a weekly-RESERVE account (util 0.85-0.95; GLM 0.85-1). 0 for every other
    * tier — normal/soft aren't softened, and critical/exhausted are hard-benched by the
    * pass gate (never made cheaper here). This is what lets a reserve account be eligible
    * in the FIRST selection pass yet still rank below healthy accounts: floor keeps it
@@ -7039,9 +7040,22 @@ export class AccountManager {
     return 1 - disc * (1 - ses / Math.max(1e-6, fade));
   }
 
+  /** GLM SPENDS ITS WHOLE WEEK (owner 2026-12-23): what is left at the weekly reset is lost,
+   *  and as last resort an account sat idle from the critical band while requests went to
+   *  Claude or Codex. So it stays `reserve` to 100%. Only a z.ai plan with a weekly reading. */
+  _spendsWholeWeek(account) {
+    return account.provider === 'zai' && account.quota?.providerWk != null;
+  }
+
   _reserveCost(account, now = Date.now(), weeklyState = this._weeklyRawState(account)) {
     if (weeklyState !== 'reserve') return 0;
     const q = account.quota;
+    // Close to its reset such an account keeps the drain-first price of the critical unlock,
+    // never dearer than an ordinary reserve account.
+    if (this._spendsWholeWeek(account) && q.providerWk >= this._bandsFor(account).critical) {
+      const pre = this._preresetUnlock(account, now);
+      if (pre) return Math.min(this.scheduler.reserveFloorCost, this._criticalCost(account, now, pre, 'critical'));
+    }
     const util = clamp01(q.unified7d);
     const band = clamp01(
       (util - this.scheduler.weeklyReserveThreshold)
@@ -7141,7 +7155,7 @@ export class AccountManager {
       const capUsed = Math.max(sesUsed ?? 0, wkUsed ?? 0);
       if (this._capped(account, capUsed, 'wk', now)) return 'capped';
       if (used >= bands.exhausted) return 'exhausted';
-      if (used >= bands.critical) return 'critical';
+      if (used >= bands.critical && !this._spendsWholeWeek(account)) return 'critical';
       if (used >= bands.reserve) return 'reserve';
       if (used >= bands.soft) return 'soft';
       return 'normal';

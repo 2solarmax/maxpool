@@ -354,9 +354,13 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
-### 2026-12-21 · #19 — Maxbar goes back from a hotspot with no internet
+### 2026-12-23 · #20 — Maxbar goes back from a hotspot with no internet
 
 On 2026-12-21 and again on 2026-12-22 Maxbar moved a Mac from its Wi-Fi to the hotspot after four failed checks. The hotspot had no internet each time, and the Wi-Fi's 10-minute retry delay then kept the Mac on the dead hotspot until it was switched back by hand. The rule dates from 2026-11-19, so this is not a regression. Now a connected Wi-Fi needs eight failed checks before Maxbar leaves it; the hotspot and no-link thresholds (four and two) are unchanged. When Maxbar's own dial puts the Mac on a hotspot that fails its first two checks, it looks for Wi-Fi at once. From its own hotspot with no internet, a saved Wi-Fi waiting only because it had no internet is tried again; one whose join was refused or failed waits its pause. Once the Mac is on a Wi-Fi reached that way, other saved Wi-Fi is still looked for, but the hotspot is not dialed for 10 minutes unless internet returns or the link drops. A hand-chosen or other phone, Auto-join off and Location access off keep the ordinary rules. A no-internet failure never shortens a retry delay that is running; a refusal replaces it with its own short one. `tools/maxbar/test_watchdog.py` replays the real poll, search and dial code against a scripted radio; it fails on the previous build.
+
+### 2026-12-23 · #19 — GLM uses its whole weekly quota
+
+Owner decision. At `weeklyCriticalThreshold` (95%) an account becomes last resort, and a link stops offering it beside a pick. For GLM that left accounts idle until their weekly reset while requests moved to Claude or Codex, and unused weekly quota is lost at the reset. A z.ai account with a weekly reading now stays `reserve` from 85% up to 100% (`_spendsWholeWeek`): behind healthier GLM accounts, and still "GLM has room" for the move-over table, so a When out cell does not open for it. It never turns `critical`, not even in the pre-reset window: that tier drops chat bindings and counts GLM as out. Its price falls to the drain-first one as the reset nears (`_reserveCost`). Where the routing mode lets a chat choose Claude freely, it still may, exactly as for an account at 85-95%. At 100% it is `exhausted`, and usage caps still win. Kimi, Claude and Codex keep the last-resort band, and so does a z.ai plan with no weekly window. Both pools need the release: the Mac decides what it offers, the cloud what it serves.
 
 ### 2026-12-21 · #18 — A Claude peer with no five-hour window has room by its weekly
 
