@@ -2520,9 +2520,7 @@ export class TUI {
       const name = clipText(cleanLabel(link.name), 20);
       const what = !r?.mode ? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')
         : r.mode.value === 'custom' ? 'custom table'
-          // A cloud with no edited table leaves its rows here to this Mac's earlier g/k keys
-          // (see the scope line under the table), whatever its own keys or default table say.
-          : `${this._routingModeDef(r.mode.value).label}${r.defaultTable ? dim(' · default table') : ''}${dim(' · rows here follow this Mac')}`;
+          : `${this._routingModeDef(r.mode.value).label}${r.defaultTable ? dim(' · default table') : ''}`;
       out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}`);
     }
     return out;
@@ -3188,19 +3186,28 @@ export class TUI {
       // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
-        // Who holds this cloud's rows back? A cloud with an EDITED table decides its own rows
-        // (it reports custom): read its cell. Any other cloud leaves its rows to THIS pool's
-        // earlier Claude → GLM / Kimi key, the legacy rule the table replaced. The report's own
-        // g/k keys are inert there and are never read (a new install's say never while its
-        // default table says When out).
-        const own = to === 'zai' ? this.am._claudeFallbackFor?.('zai') : this.am._claudeFallbackFor?.('kimi');
-        const cloudCell = r?.mode?.value === 'custom' ? (to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) : own;
+        // Who holds this cloud's rows back, by the router's own rules:
+        // 1. A cloud with an EDITED table (it reports custom) decides its rows here: its cell.
+        // 2. Otherwise this pool's earlier Claude → GLM / Kimi key, but only in the one-account-
+        //    per-session mode (account-manager._isRequestCompatible gates on it there and nowhere
+        //    else). No key on any reachable screen changes it; the cloud editing its table does.
+        // 3. Otherwise an older cloud in that mode with no table refuses on ITS OWN key.
         const theirs = room.filter(a => a.remote?.link === link).length;
-        if (cloudCell === 'never' && theirs) {
-          const who = clipText(cleanLabel(link.name), 16);
-          out.push(r?.mode?.value === 'custom'
-            ? `${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`
-            : `${who} cloud rows: Claude → ${label} Never, ${theirs} idle · this Mac's earlier ${label} key holds them · ${key} on the table changes it`);
+        if (!theirs) continue;
+        const who = clipText(cleanLabel(link.name), 16);
+        if (r?.mode?.value === 'custom') {
+          if ((to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) === 'never') {
+            out.push(`${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
+          }
+          continue;
+        }
+        if (this.am.scheduler?.routingMode === 'sticky' && this.am._claudeFallbackFor?.(to) === 'never') {
+          out.push(`${who} cloud: ${theirs} ${label} idle, barred here · edit the cloud's table`);
+          continue;
+        }
+        const theirKey = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        if (r?.mode?.value === 'sticky' && !r.defaultTable && theirKey?.value === 'never') {
+          out.push(`${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
         }
       }
     }

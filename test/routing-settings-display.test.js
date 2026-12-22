@@ -178,9 +178,23 @@ test('a Never cell that leaves accounts idle while chats wait gets a notice nami
   assert.deepEqual(tui._unusedCapacityNotices(), [], 'no idle GLM account: no notice');
   am.accounts[1].inFlight = 0; am.accounts[2]._remoteInflightCount = 0;
   am.setClaudeFallbackForProvider('zai', 'when-exhausted');
-  assert.deepEqual(tui._unusedCapacityNotices(), [],
-    'the cloud has no table of its own: its rows here follow this pool\'s key, which now lets the move through');
+  // This pool lets the move through; the older cloud in the same mode refuses it on its own key.
+  assert.deepEqual(tui._unusedCapacityNotices(), ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud'],
+    'an older cloud with no table bars the move itself (as before this release)');
   am.queueState.waiting.length = 0;
+});
+
+test('a Mac outside the one-account mode never blames its earlier key: the router does not read it there', () => {
+  for (const mode of ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi']) {
+    const cloudPool = new AccountManager([oauth('c1')], 0.9, { routingMode: 'balance' });
+    const link = { name: 'team', lastOkAt: Date.now(), status: cloudPool.getStatus() };
+    const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: mode, crossProviderFallbackPolicy: 'never' });
+    Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
+    am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
+    am.poolLinks = [link];
+    am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+    assert.ok(!tuiFor(am)._unusedCapacityNotices().some(n => n.includes('barred here')), `${mode}: the cloud's rows move, nothing bars them`);
+  }
 });
 
 test('a cloud on a new install\'s default table is not reported as Never: its inert keys are never read', () => {
@@ -214,8 +228,9 @@ test('when this Mac\'s table lets a move through but its earlier key still bars 
   am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } }, { queuedAt: Date.now(), requestInfo: { profile: 'all' } });
   const notices = tui._unusedCapacityNotices();
   assert.equal(notices.length, 1, `one notice, for the cloud's rows only: ${JSON.stringify(notices)}`);
-  assert.match(notices[0], /^team cloud rows: Claude → GLM Never, 1 idle · this Mac's earlier GLM key holds them · g on the table changes it$/);
-  assert.ok(!notices[0].includes('set on the cloud'), 'the owner is not sent to the cloud');
+  assert.equal(notices[0], "team cloud: 1 GLM idle, barred here · edit the cloud's table",
+    'it says what holds them (this Mac) and the one reachable thing that opens them (the cloud editing its table)');
+  assert.ok(!/\bg\b.*changes/.test(notices[0]), 'it does not offer g: g edits this Mac\'s table, which these rows do not follow');
 });
 
 test('a cloud with an EDITED table decides its own rows: its Never cell is reported, set on the cloud', () => {

@@ -751,7 +751,7 @@ test('(4) one scope line under the table and one under the pause point; each clo
     'under the table, once (the one under t is on the pause-point list):\n' + screen);
   // The sentence is wrapped over lines: joined with single spaces it reads whole, start to end.
   const sentence = plain.join(' ').replace(/\s+/g, ' ');
-  assert.ok(sentence.includes("For this Mac's accounts. Cloud accounts follow the cloud's edited table, else this Mac's earlier Claude → GLM and Kimi keys (not on this screen)."),
+  assert.ok(sentence.includes("For this Mac's accounts. Cloud accounts follow the cloud's edited table, else this Mac's earlier Claude → GLM and Kimi keys (One account per session mode only; not on this screen)."),
     'the sentence ends whole, never cut:\n' + screen);
   assert.ok(plain.every(l => !/\u001b/.test(l)), 'no escape code is nested inside another');
   // The whole sentence fits 80 columns: it wraps, it is never cut.

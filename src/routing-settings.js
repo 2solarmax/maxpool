@@ -210,8 +210,9 @@ export function routingSettingsStatusLines(data) {
   const v = (x, text) => (x ? `${text} (${x.source})` : 'not reported');
   const custom = s.mode?.value === 'custom';
   const arrow = '\u2192';   // the same character the screen uses: "Claude → GLM"
+  // With no saved table (a new install that chose a preset) the report's `from` is the preset.
   const modeText = custom
-    ? `Custom${s.moveTable?.from ? ` (started from ${MODE[s.moveTable.from]})` : ''}`
+    ? s.moveTable?.from && MODE[s.moveTable.from] ? `Custom (started from ${MODE[s.moveTable.from]})` : 'Custom'
     : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
   const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
   const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`;
