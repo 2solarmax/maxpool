@@ -48,6 +48,8 @@ test('near its reset it stays reserve, never costs more than a reserve account, 
   }
   assert.ok(cost('late') < 0, 'dying quota is cheaper than an idle healthy account');
   assert.equal(turn(m, zaiReq('p', 'one')).name, 'late');
+  week(m, 'kept', 0.9, 20 * 60_000);
+  assert.equal(cost('kept'), m.scheduler.reserveFloorCost, 'below 95% the reset changes nothing');
 });
 
 test('a healthier GLM account goes first; with that one full, the 97% one serves', () => {
