@@ -47,7 +47,7 @@ test('pressure alone never admits a critical linked row (only the pre-reset wind
   assert.deepEqual(am.linkEligibleNames(pick, { ...REQ }, new Set(), now), ['pick']);
 });
 
-test('GLM: a fresh 95% weekly mirror near reset joins, but a stale one does not', () => {
+test('GLM: a 95% weekly mirror joins, near its reset or not', () => {
   const now = Date.now();
   const glm = (name, week, probe) => ({ name, type: 'provider', provider: 'zai', enabled: true, status: 'active',
     quota: { providerSes: 0.01, providerWk: week, providerWkReset: now + 10 * MIN, lastProbeOkAt: probe } });
@@ -59,5 +59,5 @@ test('GLM: a fresh 95% weekly mirror near reset joins, but a stale one does not'
   const fresh = am.accounts.find(a => a.remote?.remoteName === 'fresh');
   assert.ok(pick && fresh);
   assert.equal(fresh.quota.providerWk, 0.95);
-  assert.deepEqual(am.linkEligibleNames(pick, { profile: 'all', path: '/v1/messages' }, new Set(), now), ['pick', 'fresh']);
+  assert.deepEqual(am.linkEligibleNames(pick, { profile: 'all', path: '/v1/messages' }, new Set(), now), ['pick', 'fresh', 'stale']);
 });

@@ -147,7 +147,7 @@ test('lifted holder at 0.96 weekly is routable normal (capped/critical remapped)
   const am = makeAm();
   const a = am.accounts[0];
   a.quota.providerWk = 0.96; a.quota.providerWkReset = soon(3 * DAY);
-  assert.equal(am._weeklyRawState(a), 'critical', 'control: without a cap the tier is critical');
+  assert.equal(am._weeklyRawState(a), 'reserve', 'control: without a cap GLM is a reserve account to the end of its week');
   a.capUtilization = 0.75; a.capMode = 'fixed';
   assert.equal(am._weeklyRawState(a), 'capped', 'control: with the cap the tier is capped');
   am.applyResetCards(0, { weekly: [{ recordId: 1, expiresAt: soon(20 * DAY), expired: false }], fiveHour: [] });

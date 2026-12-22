@@ -579,6 +579,7 @@ Weekly Claude quota is treated as long-horizon budget, not the same as the 5-hou
 - `soft`: remains available, but new sessions prefer cooler accounts.
 - `reserve`: existing sticky sessions can continue; new sessions use other Claude accounts when possible.
 - `critical`: avoided unless no healthier eligible route exists. This can be raw weekly usage or reset-aware pace pressure.
+  A GLM (z.ai) account with a weekly limit skips this step: it stays in `reserve` until 100%, so the last few percent are used before the reset.
 - `exhausted`: unavailable until weekly reset or upstream recovery.
 
 For a fully exhausted Claude account whose last successful inventory check showed no resets available, MaxPool checks once a day. It also checks sooner on any of these:
