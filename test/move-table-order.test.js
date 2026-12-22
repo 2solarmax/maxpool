@@ -505,7 +505,7 @@ function linkedCloud(macOptions, cloudEdit) {
 
 test('a new-install cloud with an EDITED table: the Mac follows it, and the status says custom', () => {
   // The cloud owner sets Claude → GLM to Never; the Mac's own key would let the chat move (always).
-  const { am, cloud, status } = linkedCloud({ providers: { zai: { claudeFallback: 'always' } } }, c => { c.claude.zai = 'never'; c.claude.kimi = 'never'; });
+  const { am, status } = linkedCloud({ providers: { zai: { claudeFallback: 'always' } } }, c => { c.claude.zai = 'never'; c.claude.kimi = 'never'; });
   ready(am);
   assert.equal(status.routingSettings.mode.value, 'custom', 'an edited table is reported as custom on a new install too');
   assert.equal(status.routingSettings.moveTable.source, 'local');

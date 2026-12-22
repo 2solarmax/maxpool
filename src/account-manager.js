@@ -40,7 +40,7 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
-import { readMoveTable, cellOf, cellsFor, sameCells, presetMoveTable } from './move-table.js';
+import { readMoveTable, cellOf, cellsFor, sameCells } from './move-table.js';
 import { sessionThresholdOf, readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,

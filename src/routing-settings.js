@@ -12,7 +12,7 @@
 
 import { resolveStickyBusyBudget } from './account-manager.js';
 import { DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
-import { isCustomTable, isDefaultTable, isNewInstall, MOVE_MODES, MOVE_ROWS, cellsFor, readMoveTable, validCells } from './move-table.js';
+import { isCustomTable, isDefaultTable, MOVE_MODES, MOVE_ROWS, cellsFor, readMoveTable, validCells } from './move-table.js';
 
 export const ROUTING_SETTINGS_VERSION = 1;
 export const PROVIDERS = ['claude', 'zai', 'kimi', 'codex'];
