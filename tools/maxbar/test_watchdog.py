@@ -158,15 +158,23 @@ await p.tick(2)
 radio.online = false
 await p.tick(3)
 check(radio.requests == [phone], "a phone that had internet gets no early return: four checks, not two")
-await p.tick(2)
-check(radio.requests == [phone, home], "and then the ordinary search tries the paused Wi-Fi")
+await p.tick(8)
+check(radio.requests.allSatisfy { $0 == phone }, "a gap on a phone that worked does not send the Mac to a Wi-Fi known to be dead")
+let ps = await start(8)
+radio.online = true
+await ps.tick(2)
+radio.awake = false; radio.online = false
+await ps.tick(6)
+radio.online = true
+await ps.tick(4)
+check(radio.requests == [phone] && radio.name == phone, "in normal-sleep mode too: the Mac is still on the phone when it works again")
 let q = await start(8)
 duringSearch = { q.turnAutoJoinOff(); duringSearch = nil }
 await q.tick(2)   // the dial, then the early look (its search turns Auto-join off)
 check(radio.requests == [phone], "turning Auto-join off during the search is respected")
 q.autoJoin = true
 await q.tick(6)
-check(radio.requests == [phone, home], "and with Auto-join back on, the next ordinary look goes to the Wi-Fi")
+check(!radio.requests.contains(home), "and with Auto-join back on, the Wi-Fi waits its ordinary pause")
 let r = await start(8)
 radio.visible = []
 await r.tick(8)
@@ -270,7 +278,7 @@ radio.name = phone
 await z.tick(2)   // the second check, where the early look would have been
 check(radio.requests == [phone], "another network picked meanwhile ends the early return")
 await z.tick(2)   // the fourth check: the ordinary look
-check(radio.requests == [phone, home], "the ordinary search still tries the paused Wi-Fi")
+check(radio.requests == [phone], "and the phone picked after it follows the ordinary rules")
 let u = await start(7)
 radio.lidOpenedDuringDial = true
 dialHook = { u.lidOpened() }
@@ -342,8 +350,18 @@ let sq = await start()
 radio.slow = true
 await sq.tick(12)
 radio.slow = false
+await sq.tick(7)
+check(radio.requests.isEmpty, "a lost ping or two does not move a slow Mac")
 await sq.tick()
-check(radio.requests == [phone], "when pings stop too, the outage is acted on at once")
+check(radio.requests == [phone], "when pings stop too, the ordinary eight checks decide")
+let sd = await start(10)
+await sd.tick(4)
+radio.name = nil; radio.visible = []; radio.acceptPhone = false
+await sd.tick(2)
+let dialsInDrop = radio.requests.filter { $0 == phone }.count
+radio.name = home; radio.acceptPhone = true
+await sd.tick(12)
+check(dialsInDrop == 2 && radio.requests.filter { $0 == phone }.count == 2, "a short link drop does not end the hold")
 
 let h = await start()
 radio.name = nil; radio.visible = []

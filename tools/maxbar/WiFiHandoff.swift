@@ -126,25 +126,31 @@ func race<T: Sendable>(_ work: [@Sendable () -> T], until enough: (T) -> Bool) -
 /// physical link failed. A confirmed lost link still permits ordinary failover.
 struct OutageGate {
     private(set) var failures = 0
+    private var unanswered = 0   // those of them that were not `slow`
     private var path: WiFiPath?
-    private var slow = false
-    var due: Bool { failures >= outageChecks(associated: path?.associated, onPhone: path?.isPhone, slow: slow) }
+    var due: Bool {
+        func checks(slow: Bool) -> Int { outageChecks(associated: path?.associated, onPhone: path?.isPhone, slow: slow) }
+        return unanswered >= checks(slow: false) || failures >= checks(slow: true)
+    }
 
     mutating func observe(before: WiFiPath?, after: WiFiPath?, online: Bool, slow: Bool = false) {
-        defer { path = after; self.slow = slow }
+        defer { path = after }
         guard !online, let after, before == after, !after.protectedByTunnel else {
-            failures = 0
+            failures = 0; unanswered = 0
             return
         }
-        failures = path == after ? failures + 1 : 1
+        if path != after { failures = 0; unanswered = 0 }
+        failures += 1
+        if !slow { unanswered += 1 }
     }
 }
 
 /// Failed checks before Maxbar acts on an outage (OutageGate.due). No link: two. The phone: four,
 /// as before. A Wi-Fi that stays connected: eight (twice what it was: 2 to 4 min, as a failing
 /// check itself takes up to 13 s); on 2026-12-21 four moved the Mac from a home Wi-Fi to a phone
-/// that had no internet either. `slow`, the internet still answers pings: 24 (6 to 12 min), so a
-/// loaded Mac keeps its Wi-Fi, and a Wi-Fi that really serves no pages is still left.
+/// that had no internet either. `slow` checks, where the internet still answered a ping, do not
+/// count towards the eight, only towards 24 in all (6 to 12 min): a loaded Mac keeps its Wi-Fi,
+/// and a Wi-Fi that really serves no pages is still left.
 func outageChecks(associated: Bool?, onPhone: Bool?, slow: Bool = false) -> Int {
     guard associated == true else { return 2 }
     if onPhone == true { return 4 }
@@ -170,7 +176,8 @@ struct PhoneHold: Equatable, Sendable {
 /// Whether a search from this link may try a saved Wi-Fi that is paused only for having no
 /// internet: the Mac is on the configured phone, proven by its own name (a phone link's name is
 /// read only with Location access, and path equality ignores it), with no internet of its own
-/// that anyone chose. Never for a phone chosen by hand, with Auto-join off, or while a manual
+/// that anyone chose. The caller also requires that Maxbar dialed it from a failed Wi-Fi and that it
+/// has not worked since. Never for a phone chosen by hand, with Auto-join off, or while a manual
 /// join runs: that phone stays until the user leaves it.
 func deadPhoneRetry(path: WiFiPath?, hotspot: String,
                     handJoined: Bool = false, autoJoin: Bool = true, manualJoining: Bool = false) -> Bool {

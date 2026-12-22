@@ -128,7 +128,8 @@ func internetProbe() -> (online: Bool, localAddress: String?, slow: Bool) {
     let pages = race([("http://captive.apple.com/hotspot-detect.html", "Success"),
                       ("http://connectivitycheck.gstatic.com/generate_204", nil)].map { url, body in
         { @Sendable in
-            let (code, out) = run("/usr/bin/curl", ["-s", "-m", "10", "-w", "\n%{http_code}\n%{local_ip}", url], timeout: 13)
+            let discard = body == nil ? ["-o", "/dev/null"] : []   // a page run() cannot decode would hide the status
+            let (code, out) = run("/usr/bin/curl", ["-s", "-m", "10"] + discard + ["-w", "\n%{http_code}\n%{local_ip}", url], timeout: 13)
             return WebCheck(exit: code, output: out, expecting: body)
         }
     }, until: { $0.passed })
@@ -1008,6 +1009,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         let pending = automaticDial
         pending?.cancel()
         manualJoining = true
+        forgetPhoneFallback()
         Task {
             // An association already submitted to macOS cannot be recalled. Let it
             // settle before issuing the manual request so the last choice wins.
@@ -1027,7 +1029,6 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     handJoined = true   // you chose the phone (owner 2026-11-10): no time limit
                     trialWiFi = nil
                     returningToPhone = nil
-                    forgetPhoneFallback()
                     log("Manual join OK (attempt \(attempt))")
                     notify("Joined \(ssid)", "Hotspot connected")
                     return
@@ -1698,13 +1699,14 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                     log("On phone hotspot with no internet — looking for Wi-Fi, re-dialing the phone every ~2 min")
                     hotspotOutageLogged = true
                 }
-                let deadPhone = deadPhoneRetry(path: path, hotspot: hotspot, handJoined: handJoined,
-                                               autoJoin: autoJoin, manualJoining: manualJoining)
+                let deadPhone = phoneFallback != nil && deadPhoneRetry(path: path, hotspot: hotspot, handJoined: handJoined,
+                                                                        autoJoin: autoJoin, manualJoining: manualJoining)
                 // Maxbar dialed this phone from a Wi-Fi that failed its checks, and the phone has no
                 // internet either: look for Wi-Fi once after two failed checks, then as on any
-                // phone, from the fourth on. On the configured phone a saved Wi-Fi paused only for
-                // having no internet is tried again (the phone is no better).
-                let justLeft = deadPhone && phoneFallback != nil && !earlyReturnLooked
+                // phone, from the fourth on. There a saved Wi-Fi paused only for having no internet is
+                // tried again (the phone is no better). Not once this phone has worked: a short gap
+                // must not swap it for a Wi-Fi known to be dead.
+                let justLeft = deadPhone && !earlyReturnLooked
                 if due || (justLeft && outage.failures >= kFallbackReturnChecks), autoJoin, !manualJoining {
                     earlyReturnLooked = earlyReturnLooked || justLeft
                     // Hand-joined: you chose the phone, so only re-dial it, never swap it for Wi-Fi.
@@ -1727,7 +1729,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 // Other saved Wi-Fi is still looked for, and the hold follows the Mac onto it.
                 let nowDate = Date()
                 let held = phoneHeldOff(fallbackHold, online: online, path: path, now: nowDate) ? fallbackHold : nil
-                if held == nil { fallbackHold = nil; fallbackHoldLogged = false }
+                if let hold = fallbackHold, hold.until <= nowDate { fallbackHold = nil; fallbackHoldLogged = false }
                 let searchChoice = fallbackChoice
                 if await tryKnownWiFi(reason: "internet lost", fromPhone: false, benchCurrent: true, lookStarted: pollStarted, path: path) {
                     if held != nil, searchChoice == fallbackChoice, let joined = lastSearchJoined {
@@ -1750,10 +1752,10 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 if let name = path.networkName, benches.benched(name, now: nowDate) != nil {
                     left = name
                 }
-                let choice = fallbackChoice   // a lid opened or a name typed during the dial stands
+                // Before the dial, whatever it answers: a join that timed out can still land on the
+                // phone, and a lid opened or a name typed meanwhile acts on this record.
+                phoneFallback = left; earlyReturnLooked = false
                 await dialPhone(path: path)
-                // Whatever the dial answered: a join that timed out can still land on the phone.
-                if choice == fallbackChoice { phoneFallback = left; earlyReturnLooked = false }
             }
         }
         renderMenu()

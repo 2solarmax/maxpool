@@ -291,7 +291,11 @@ do {
     g = OutageGate()
     for _ in 0..<9 { g.observe(before: wifi, after: wifi, online: false, slow: true) }
     g.observe(before: wifi, after: wifi, online: false)
-    check(g.due, "once pings stop too, the failures so far count")
+    check(!g.due, "one lost ping among slow checks does not end the wait")
+    for _ in 0..<6 { g.observe(before: wifi, after: wifi, online: false); g.observe(before: wifi, after: wifi, online: false, slow: true) }
+    check(!g.due, "seven unanswered checks are not enough")
+    g.observe(before: wifi, after: wifi, online: false)
+    check(g.due && g.failures == 23, "eight unanswered checks are, whatever came between")
     var phoneGate = OutageGate()
     var onPhone = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
     for _ in 0..<3 { phoneGate.observe(before: onPhone, after: onPhone, online: false) }

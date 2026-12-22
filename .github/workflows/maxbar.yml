@@ -353,6 +353,10 @@ jobs:
             'return slow ? 24 : 8' \
             'return slow ? 999 : 8' \
             'a Wi-Fi that serves no page for 24 checks is left all the same'
+          run_mutant one-lost-ping "$H" \
+            'if !slow { unanswered += 1 }' \
+            'unanswered = slow ? 0 : failures' \
+            'one lost ping among slow checks does not end the wait'
           run_mutant login-page-unseen "$H" \
             'answered = status != "000"' \
             'answered = status == "200" && exit != 0' \
@@ -415,17 +419,21 @@ jobs:
             'false' \
             'a second offline phone check sends the Mac back to the Wi-Fi it left'
           run_watchdog_mutant early-every-dial \
-            'phoneFallback != nil && !earlyReturnLooked' \
-            'phoneFallback != nil' \
+            'let justLeft = deadPhone && !earlyReturnLooked' \
+            'let justLeft = deadPhone' \
             'a redial of the dead phone does not earn another early look'
           run_watchdog_mutant early-look-not-marked \
             'earlyReturnLooked = earlyReturnLooked || justLeft' \
             '' \
             'a redial of the dead phone does not earn another early look'
           run_watchdog_mutant early-after-phone-worked \
-            'deadPhone && phoneFallback != nil && !earlyReturnLooked' \
-            'deadPhone && !earlyReturnLooked' \
-            'a phone that had internet gets no early return: four checks, not two'
+            'phoneFallback != nil && deadPhoneRetry(' \
+            'deadPhoneRetry(' \
+            'in normal-sleep mode too: the Mac is still on the phone when it works again'
+          run_watchdog_mutant hold-lost-in-drop \
+            'if let hold = fallbackHold, hold.until <= nowDate { fallbackHold = nil' \
+            'if held == nil { fallbackHold = nil' \
+            'a short link drop does not end the hold'
           run_watchdog_mutant lid-look-lost \
             'let due = dialNow || outage.due || (onHotspot && lookForWiFiNow)' \
             'let due = dialNow || outage.due' \
@@ -447,8 +455,8 @@ jobs:
             '_ = joined' \
             'the hold follows the Mac onto another dead Wi-Fi'
           run_watchdog_mutant left-wifi-not-recorded \
-            'if choice == fallbackChoice { phoneFallback = left; earlyReturnLooked = false }' \
-            'if choice == fallbackChoice { earlyReturnLooked = false }' \
+            'phoneFallback = left; earlyReturnLooked = false' \
+            '_ = left; earlyReturnLooked = false' \
             'a second offline phone check sends the Mac back to the Wi-Fi it left'
           run_watchdog_mutant choice-overridden \
             'if deadPhone, choice == fallbackChoice, let joined = lastSearchJoined {' \
