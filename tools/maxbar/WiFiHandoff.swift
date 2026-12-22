@@ -89,7 +89,7 @@ struct OutageGate {
     private(set) var failures = 0
     private var path: WiFiPath?
     /// No link: two checks. The phone: four, as before. A Wi-Fi that stays connected: eight
-    /// (twice what it was: about 2 min, each check taking up to 16 s). On 2026-12-21 four
+    /// (twice what it was: 2 to 4 min, as a failing check itself takes up to 16 s). On 2026-12-21 four
     /// checks moved the Mac from a home Wi-Fi to a phone that had no internet either.
     var due: Bool { failures >= outageChecks(associated: path?.associated, onPhone: path?.isPhone) }
 
@@ -109,38 +109,44 @@ func outageChecks(associated: Bool?, onPhone: Bool?) -> Int {
     return onPhone == true ? 4 : 8
 }
 
-/// Maxbar dialed the phone from a Wi-Fi that failed its checks. That Wi-Fi is owed a way
-/// back when the phone has no internet either (phoneFallbackReturn), and until `until` (when
-/// its bench ran out at the time of the dial) the phone is not dialed again from it
-/// (phoneFallbackHold). A later bench of the same Wi-Fi does not stretch that.
+/// Maxbar dialed the phone from a Wi-Fi that failed its checks, and the phone has no internet
+/// either. That Wi-Fi is tried again from the phone (it is owed: the phone is no better), and
+/// after the Mac went back to it the phone is not dialed again from it until `until` (10
+/// minutes after the dial; phoneFallbackHold).
 struct PhoneFallback: Equatable, Sendable {
     let leftFor: String
     let until: Date
+    init(leftFor: String, dialedAt: Date) {
+        self.leftFor = leftFor
+        until = dialedAt.addingTimeInterval(kWiFiCooldownSeconds)
+    }
 }
 
-/// The Wi-Fi to go back to from a phone that has no internet either: the one Maxbar left for
-/// this fallback. Only on the configured phone, proven by its own name (a phone link's name is
-/// read only with Location access, and path equality ignores it), and never for a phone chosen
-/// by hand, with Auto-join off, or while a manual join runs. The way back still goes through
-/// the usual join gates; only the bench of this one Wi-Fi is set aside for it.
-/// The way back lasts as long as the hold would (`until`): past it, the ordinary rules decide.
-func phoneFallbackReturn(_ fallback: PhoneFallback?, path: WiFiPath?, hotspot: String, now: Date,
-                         handJoined: Bool = false, autoJoin: Bool = true, manualJoining: Bool = false) -> String? {
-    guard autoJoin, !manualJoining, !handJoined, let fallback, fallback.until > now, let path, path.isPhone,
-          !hotspot.isEmpty, path.phoneName == hotspot else { return nil }
-    return fallback.leftFor
+/// Whether a search from this link may try a saved Wi-Fi that is paused only for having no
+/// internet: the Mac is on the configured phone, proven by its own name (a phone link's name is
+/// read only with Location access, and path equality ignores it), with no internet of its own
+/// that anyone chose. Never for a phone chosen by hand, with Auto-join off, or while a manual
+/// join runs: that phone stays until the user leaves it.
+func deadPhoneRetry(path: WiFiPath?, hotspot: String,
+                    handJoined: Bool = false, autoJoin: Bool = true, manualJoining: Bool = false) -> Bool {
+    guard autoJoin, !manualJoining, !handJoined, let path, path.isPhone,
+          !hotspot.isEmpty, path.phoneName == hotspot else { return false }
+    return true
 }
 
-/// When the hold on dialing the phone ends: when the Wi-Fi's bench at the dial runs out, and
-/// never more than 10 minutes after the dial (kWiFiCooldownSeconds). A Wi-Fi that has failed
-/// many times has a long bench, and the phone must still be tried again within minutes.
-func fallbackHoldUntil(benchedUntil: Date, dialedAt: Date) -> Date {
-    min(benchedUntil, dialedAt.addingTimeInterval(kWiFiCooldownSeconds))
+extension WiFiBenches {
+    /// Whether a paused `ssid` may be tried now from a phone with no internet. Its pause is
+    /// there for having no internet (10 min and up), and the phone is no better, so another
+    /// try costs nothing, except while a join macOS refused is still paused (45 s, then 3, 12
+    /// and 48 min, backing off on its own).
+    func retryableFromDeadPhone(_ ssid: String, now: Date) -> Bool {
+        pausedFor[ssid] == .failed && benched(ssid, now: now) != nil
+    }
 }
 
 /// Whether the phone stays undialed from the Wi-Fi Maxbar went back to: on that Wi-Fi only
-/// (proven by name), while it has no internet, until the bench that stood when the phone was
-/// dialed would have run out. The Mac already tried the phone and found no internet there, so
+/// (proven by name), while it has no internet, until 10 minutes after the phone
+/// was dialed. The Mac already tried the phone and found no internet there, so
 /// it stays put instead of moving between two dead links. After that the phone is tried
 /// again, so a phone whose internet came back is not missed for long.
 func phoneFallbackHold(_ hold: PhoneFallback?, online: Bool, path: WiFiPath?, now: Date) -> Bool {
@@ -550,6 +556,7 @@ enum WiFiBenchKind: String, Sendable {
 /// count touches the other.
 struct WiFiBenches: Sendable {
     private(set) var until: [String: Date] = [:]
+    private var pausedFor: [String: WiFiBenchKind] = [:]   // the failure that set the pause now running
     private var failures: [WiFiBenchKind: [String: Int]] = [:]
 
     /// The date a benched network becomes eligible, nil when it is not benched or
@@ -570,13 +577,21 @@ struct WiFiBenches: Sendable {
         return (benchSeconds(failures: n, transientJoin: kind == .refused), n)
     }
 
-    /// A new failure never shortens a pause still running: a refused try (45 s) at a Wi-Fi
-    /// sitting out 10 min leaves the 10 min, or the two links would alternate every minute.
+    /// A no-internet failure (10 min and up) never shortens a pause still running. A refusal
+    /// does start its own short pause in place of a longer one: macOS refusing the join is
+    /// the latest news, and a Wi-Fi that stays refused backs off on its own (45 s, 3, 12 min).
     mutating func bench(_ ssid: String, kind: WiFiBenchKind, now: Date) -> TimeInterval {
         let (seconds, n) = pause(ssid, kind: kind)
         failures[kind, default: [:]][ssid] = n
         let end = now + seconds
-        until[ssid] = max(until[ssid] ?? end, end)
+        let running = until[ssid].flatMap { $0 > now ? $0 : nil }
+        if kind == .refused {
+            until[ssid] = end                      // macOS just refused: its short pause replaces the old one
+            pausedFor[ssid] = .refused
+        } else {
+            until[ssid] = max(running ?? end, end)   // having no internet never shortens a running pause
+            if running == nil || pausedFor[ssid] != .refused { pausedFor[ssid] = .failed }
+        }
         return until[ssid]!.timeIntervalSince(now)
     }
 
@@ -590,6 +605,7 @@ struct WiFiBenches: Sendable {
     /// lid opened).
     mutating func clear(_ ssid: String) {
         until[ssid] = nil
+        pausedFor[ssid] = nil
         failures[.refused]?[ssid] = nil
         failures[.failed]?[ssid] = nil
     }
