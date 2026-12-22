@@ -747,7 +747,7 @@ test('(4) one scope line under the table and one under the pause point; each clo
   const screen = t.frame();
   const plain = screen.split('\n').map(l => l.replace(/\x1b\[[0-9;]*m/g, ''));
   // The sentence wraps over a few lines: it starts once under the table, and its last words are all there.
-  assert.equal(plain.filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud's edited/.test(l)).length, 1,
+  assert.equal(plain.filter(l => /For this Mac's accounts\. Cloud accounts follow the cloud's edited/.test(l)).length, 1,
     'under the table, once (the one under t is on the pause-point list):\n' + screen);
   // The sentence is wrapped over lines: joined with single spaces it reads whole, start to end.
   const sentence = plain.join(' ').replace(/\s+/g, ' ');
@@ -760,7 +760,7 @@ test('(4) one scope line under the table and one under the pause point; each clo
   const pos = screen.split('\n');
   assert.ok(pos.findIndex(l => /Applies to this Mac's/.test(l)) > pos.findIndex(l => /^ +ChatGPT /.test(l)), 'it sits under the table');
   t.key('t');
-  assert.match(t.frame(), /Applies to this Mac's accounts/, 'under the pause point');
+  assert.match(t.frame().replace(/\x1b\[[0-9;]*m/g, ''), /For this Mac's accounts/, 'under the pause point');
   const team = new AccountManager([oauth('c1')], 0.9, { routingMode: 'prefer-claude' }).getStatus();
   const custom = new AccountManager([oauth('c1')], 0.9, { routingMode: 'prefer-claude',
     moveTable: { version: 1, from: 'prefer-claude', cells: { ...presetMoveTable('prefer-claude'), codex: { claude: 'never', zai: 'never', kimi: 'never' } } } }).getStatus();
