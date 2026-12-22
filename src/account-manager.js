@@ -5581,15 +5581,15 @@ export class AccountManager {
   _movePolicy(account) {
     const local = this._moveTable();
     if (!account.remote) return local;
-    void local;
+    // A mirror follows the serving pool's table only when that pool's own router would apply
+    // one: it reports `mode: custom` exactly then (routing-settings.js). A pool with no table
+    // of its own leaves its rows to this pool's rules, as before the move-over table existed.
     const status = account.remote.link?.status;
     if (!status || typeof status !== 'object') return null;
     this._reportedPolicies ??= new WeakMap();
     if (!this._reportedPolicies.has(status)) {
-      // The cloud's own edited cells, judged against the preset of ITS mode and keys. A cloud
-      // that reports no edit leaves its rows to this pool's legacy rules, as before.
       const r = readReportedSettings(status);
-      const t = r?.moveTable ?? null;
+      const t = r?.mode?.value === 'custom' ? r.moveTable : null;
       const fb = (x) => (x?.value === 'never' || x?.value === 'when-exhausted' || x?.value === 'always' ? x.value : 'never');
       const preset = t?.from ? presetMoveTable(t.from, fb(r.claudeToGlm), fb(r.claudeToKimi),
         r.chatgptSessions?.value === 'same-provider' ? 'same-provider' : undefined) : null;

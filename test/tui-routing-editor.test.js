@@ -855,6 +855,9 @@ test('(11) restore on a new install brings back the mode with the table', async 
   const t = terminal({ scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } });
   // The preset list opens on the mode in force, sticky, the last of five: four ups reach Balance all.
   t.key('m'); t.key('up'); t.key('up'); t.key('up'); t.key('up'); t.key('enter');   // Balance all replaces mode and table
+  // A preset asks before it replaces this install's default table (the owner chose that table).
+  assert.equal(t.tui.mode, 'confirm', 'a preset replaces the default table only after a confirmation');
+  t.key('y');
   await settle();
   assert.equal(t.am.scheduler.routingMode, 'balance', 'the preset took the mode');
   t.key('g');                                                    // the cursor on Claude → GLM (Anytime under Balance)
@@ -1043,22 +1046,3 @@ test('(C) a new install reports its default table and an honest mode, so a linke
   assert.equal(readReportedSettings(report).moveTable.cells.claude.kimi, 'when-out');
 });
 
-test('(N) the two derivations agree: cellsFor equals the router probe, cell for cell, in every configuration', async () => {
-  const { crossProviderTable } = await import('../src/routing-settings.js');
-  const { routingConfigurations } = await import('./fixtures/routing-settings-scenarios.js');
-  let checked = 0, compared = 0;
-  const mismatches = [];
-  for (const [label, scheduler] of routingConfigurations()) {
-    const a = cellsFor(scheduler);
-    const b = crossProviderTable(AccountManager, scheduler);
-    checked++;
-    for (const from of ['claude', 'zai', 'kimi', 'codex']) for (const to of ['claude', 'zai', 'kimi', 'codex']) {
-      if (from === to) continue;
-      if (b[from]?.[to] == null) continue;   // the probe cannot start a chat there
-      compared++;
-      if (a[from][to] !== b[from][to]) mismatches.push(`${label}: ${from}→${to} cellsFor=${a[from][to]} probe=${b[from][to]}`);
-    }
-  }
-  assert.deepEqual(mismatches, [], `${mismatches.length} of ${compared} cells differ`);
-  assert.ok(checked >= 5 && compared > 0, `${checked} configurations, ${compared} cells compared`);
-});

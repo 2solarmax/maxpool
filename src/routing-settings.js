@@ -213,7 +213,7 @@ export function routingSettingsStatusLines(data) {
     : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
   const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
   const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`;
-  if (s.moveTable) {
+  if (s.moveTable?.source === 'local') {
     const label = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
     // From the reported CELLS, never the g/k keys: with a table in force the keys are inert,
     // and a new install's table (Claude → GLM and Kimi When out) would read "never".
