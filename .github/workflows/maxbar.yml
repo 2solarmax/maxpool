@@ -286,12 +286,12 @@ jobs:
             'after a join that went through, a different readable network is not the target'
           # The dead-phone rules (2026-12-21): each is checked alone.
           run_mutant linked-wait-four "$H" \
-            'return onPhone == true ? 4 : 8' \
-            'return onPhone == true ? 4 : 4' \
+            'return slow ? 24 : 8' \
+            'return slow ? 24 : 4' \
             'seven failures on the new route are not enough'
           run_mutant phone-wait-eight "$H" \
-            'return onPhone == true ? 4 : 8' \
-            'return onPhone == true ? 8 : 8' \
+            'if onPhone == true { return 4 }' \
+            'if onPhone == true { return 8 }' \
             'the phone keeps its old four-check rule'
           run_mutant no-link-wait-eight "$H" \
             'guard associated == true else { return 2 }' \
@@ -334,13 +334,33 @@ jobs:
             'guard let hold, hold.until > now,' \
             'internet over the Wi-Fi itself ends the hold'
           run_mutant hold-uncapped "$H" \
-            'until: since.addingTimeInterval(kWiFiCooldownSeconds)' \
-            'until: since.addingTimeInterval(kWiFiCooldownMaxSeconds)' \
+            'until = since.addingTimeInterval(kWiFiCooldownSeconds)' \
+            'until = since.addingTimeInterval(kWiFiCooldownMaxSeconds)' \
             'the hold lasts 10 minutes from the return'
           run_mutant hold-any-network "$H" \
-            'path.networkName == hold.wifi else { return false }' \
+            'let name = path.networkName, hold.wifis.contains(name) else { return false }' \
             'path.associated else { return false }' \
             'on another network the ordinary outage rules apply'
+          run_mutant hold-forgets-first "$H" \
+            'wifis.insert(wifi) }' \
+            'wifis = [wifi] }' \
+            'a hold that followed a join covers both the new Wi-Fi and the one it left'
+          run_mutant slow-as-lost "$H" \
+            'return slow ? 24 : 8' \
+            'return 8' \
+            'pages time out but pings are answered: the Wi-Fi is kept past eight checks'
+          run_mutant slow-forever "$H" \
+            'return slow ? 24 : 8' \
+            'return slow ? 999 : 8' \
+            'a Wi-Fi that serves no page for 24 checks is left all the same'
+          run_mutant login-page-unseen "$H" \
+            'answered = status != "000"' \
+            'answered = status == "200" && exit != 0' \
+            'a login page is an answer, not a pass'
+          run_mutant race-waits-for-all "$H" \
+            'if enough(results[results.count - 1]) { break }' \
+            '_ = enough' \
+            'a good answer does not wait for the slow site'
           # A refused network must not be retried at every look: 9 tries an hour against 6.
           run_mutant refusal-retried-every-look "$H" \
             'let factor = transientJoin ? kWiFiRefusedBackoffFactor : 2' \
@@ -423,8 +443,8 @@ jobs:
             'let searchChoice = fallbackChoice; if held != nil { outage = OutageGate(); return }' \
             'during the hold a working saved Wi-Fi is still found'
           run_watchdog_mutant hold-does-not-follow \
-            'fallbackHold = PhoneHold(wifi: joined, until: held.until)' \
-            '_ = (joined, held)' \
+            'fallbackHold?.follow(to: joined)' \
+            '_ = joined' \
             'the hold follows the Mac onto another dead Wi-Fi'
           run_watchdog_mutant left-wifi-not-recorded \
             'if choice == fallbackChoice { phoneFallback = left; earlyReturnLooked = false }' \
@@ -446,6 +466,18 @@ jobs:
             'phoneFallback = nil   // this link works: a later outage on it is judged afresh' \
             '' \
             'a phone that had internet gets no early return: four checks, not two'
+          run_watchdog_mutant slow-not-passed \
+            'online: online, slow: probe.slow)' \
+            'online: online)' \
+            'a slow Mac keeps its Wi-Fi: pages time out, pings are answered'
+          run_watchdog_mutant hold-after-phone-worked \
+            'fallbackHold = nil; fallbackHoldLogged = false   // on the phone too: it works again' \
+            'if !onHotspot { fallbackHold = nil; fallbackHoldLogged = false }' \
+            'a phone seen working again is no longer held off'
+          run_watchdog_mutant hold-over-choice \
+            'if let held, searchChoice == fallbackChoice {' \
+            'if let held {' \
+            'a lid opened during a held search ends the hold at once'
           settle
           [ "$failed" = 0 ]
       - name: Build Maxbar.app (ad-hoc signed)

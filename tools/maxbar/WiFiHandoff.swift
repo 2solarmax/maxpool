@@ -82,19 +82,56 @@ struct WiFiPath: Equatable, Sendable {
     }
 }
 
+/// One web check, read from curl's output: the page, then the HTTP status, then the address
+/// the request left from (missing when it never connected).
+struct WebCheck: Equatable, Sendable {
+    let passed: Bool     // the expected page
+    let answered: Bool   // a page, the expected one or not
+    let localAddress: String?
+
+    /// `expecting`: text the page must contain; nil for a check that must answer 204, no content.
+    init(exit: Int32, output: String, expecting: String?) {
+        var lines = output.components(separatedBy: "\n")
+        func isStatus(_ line: String?) -> Bool { line.map { $0.count == 3 && Int($0) != nil } ?? false }
+        localAddress = isStatus(lines.last) ? nil : lines.popLast()
+        let status = isStatus(lines.last) ? lines.removeLast() : "000"
+        answered = status != "000"
+        passed = exit == 0 && (expecting.map { lines.joined(separator: "\n").contains($0) } ?? (status == "204"))
+    }
+}
+
+/// Results handed from background work to one waiting reader. Every access holds the lock.
+private final class Finished<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock(), ready = DispatchSemaphore(value: 0)
+    private var items: [T] = []
+    func add(_ item: T) { lock.withLock { items.append(item) }; ready.signal() }
+    func next() -> T { ready.wait(); return lock.withLock { items.removeFirst() } }
+}
+
+/// Run all of `work` at once and return the results in the order they finish, up to the first
+/// that satisfies `enough`. The rest finish on their own.
+func race<T: Sendable>(_ work: [@Sendable () -> T], until enough: (T) -> Bool) -> [T] {
+    let finished = Finished<T>()
+    for job in work { DispatchQueue.global(qos: .userInitiated).async { finished.add(job()) } }
+    var results: [T] = []
+    for _ in work {
+        results.append(finished.next())
+        if enough(results[results.count - 1]) { break }
+    }
+    return results
+}
+
 /// Outage evidence belongs to one route. Never send probes outside a VPN.
 /// When Wi-Fi stays associated, failures on a tunnel cannot establish that the
 /// physical link failed. A confirmed lost link still permits ordinary failover.
 struct OutageGate {
     private(set) var failures = 0
     private var path: WiFiPath?
-    /// No link: two checks. The phone: four, as before. A Wi-Fi that stays connected: eight
-    /// (twice what it was: 2 to 4 min, as a failing check itself takes up to 16 s). On 2026-12-21 four
-    /// checks moved the Mac from a home Wi-Fi to a phone that had no internet either.
-    var due: Bool { failures >= outageChecks(associated: path?.associated, onPhone: path?.isPhone) }
+    private var slow = false
+    var due: Bool { failures >= outageChecks(associated: path?.associated, onPhone: path?.isPhone, slow: slow) }
 
-    mutating func observe(before: WiFiPath?, after: WiFiPath?, online: Bool) {
-        defer { path = after }
+    mutating func observe(before: WiFiPath?, after: WiFiPath?, online: Bool, slow: Bool = false) {
+        defer { path = after; self.slow = slow }
         guard !online, let after, before == after, !after.protectedByTunnel else {
             failures = 0
             return
@@ -103,23 +140,31 @@ struct OutageGate {
     }
 }
 
-/// Failed checks before Maxbar acts on an outage (OutageGate.due).
-func outageChecks(associated: Bool?, onPhone: Bool?) -> Int {
+/// Failed checks before Maxbar acts on an outage (OutageGate.due). No link: two. The phone: four,
+/// as before. A Wi-Fi that stays connected: eight (twice what it was: 2 to 4 min, as a failing
+/// check itself takes up to 13 s); on 2026-12-21 four moved the Mac from a home Wi-Fi to a phone
+/// that had no internet either. `slow`, the internet still answers pings: 24 (6 to 12 min), so a
+/// loaded Mac keeps its Wi-Fi, and a Wi-Fi that really serves no pages is still left.
+func outageChecks(associated: Bool?, onPhone: Bool?, slow: Bool = false) -> Int {
     guard associated == true else { return 2 }
-    return onPhone == true ? 4 : 8
+    if onPhone == true { return 4 }
+    return slow ? 24 : 8
 }
 
-/// The Mac went from a phone with no internet to `wifi`: that phone is not dialed before
-/// `until`, 10 minutes later (phoneHeldOff).
+/// The Mac went from a phone with no internet to a Wi-Fi: that phone is not dialed from it
+/// before `until`, 10 minutes later (phoneHeldOff).
 struct PhoneHold: Equatable, Sendable {
-    let wifi: String
+    /// That Wi-Fi, and any a search joined since. All of them: a join that timed out may leave
+    /// the Mac where it was.
+    private(set) var wifis: Set<String>
     let until: Date
-}
 
-extension PhoneHold {
     init(wifi: String, since: Date) {
-        self.init(wifi: wifi, until: since.addingTimeInterval(kWiFiCooldownSeconds))
+        wifis = [wifi]
+        until = since.addingTimeInterval(kWiFiCooldownSeconds)
     }
+
+    mutating func follow(to wifi: String) { wifis.insert(wifi) }
 }
 
 /// Whether a search from this link may try a saved Wi-Fi that is paused only for having no
@@ -148,7 +193,7 @@ extension WiFiBenches {
 /// either, so the Mac does not move between two dead links; after that the phone is tried again.
 func phoneHeldOff(_ hold: PhoneHold?, online: Bool, path: WiFiPath?, now: Date) -> Bool {
     guard let hold, hold.until > now, !online, let path, !path.isPhone,
-          path.networkName == hold.wifi else { return false }
+          let name = path.networkName, hold.wifis.contains(name) else { return false }
     return true
 }
 

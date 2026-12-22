@@ -119,17 +119,26 @@ func simulatedOutageActive() -> Bool {
 /// sleep at screen lock), which used to make the app dial the phone over healthy
 /// Wi-Fi. Both are page fetches, not DNS lookups: a hotel login page answers DNS
 /// but serves its own page, and must still read as offline.
-func internetProbe() -> (online: Bool, localAddress: String?) {
-    if simulatedOutageActive() { return (false, nil) }
+/// They run together, 10 s each: on 2026-12-23 a loaded Mac took 1 to over 5 s to open any
+/// connection, even to its own router, while pings took 5 to 50 ms. `slow` is that state: no
+/// page from anyone, yet the internet answers a ping. Not online, but no proof of a lost Wi-Fi.
+func internetProbe() -> (online: Bool, localAddress: String?, slow: Bool) {
+    if simulatedOutageActive() { return (false, nil, false) }
     // Record the successful socket's source address, never force a route outside a VPN.
-    let (code, out) = run("/usr/bin/curl",
-                          ["-s", "-m", "5", "-w", "\n%{local_ip}", "http://captive.apple.com/hotspot-detect.html"], timeout: 8)
-    if code == 0 && out.contains("Success") { return (true, out.components(separatedBy: "\n").last) }
-    let (gCode, gOut) = run("/usr/bin/curl",
-                            ["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}\n%{local_ip}",
-                             "http://connectivitycheck.gstatic.com/generate_204"], timeout: 8)
-    let fields = gOut.components(separatedBy: "\n")
-    return (gCode == 0 && fields.first == "204", fields.last)
+    let pages = race([("http://captive.apple.com/hotspot-detect.html", "Success"),
+                      ("http://connectivitycheck.gstatic.com/generate_204", nil)].map { url, body in
+        { @Sendable in
+            let (code, out) = run("/usr/bin/curl", ["-s", "-m", "10", "-w", "\n%{http_code}\n%{local_ip}", url], timeout: 13)
+            return WebCheck(exit: code, output: out, expecting: body)
+        }
+    }, until: { $0.passed })
+    if let good = pages.first(where: { $0.passed }) { return (true, good.localAddress, false) }
+    // A page that is not the expected one (a login page) is an answer: that network is not slow.
+    guard !pages.contains(where: { $0.answered }) else { return (false, nil, false) }
+    let pings = race(["1.1.1.1", "8.8.8.8"].map { host in
+        { @Sendable in run("/sbin/ping", ["-n", "-c", "1", "-t", "3", host], timeout: 5).0 == 0 }
+    }, until: { $0 })
+    return (false, nil, pings.contains(true))
 }
 
 func internetReachable() -> Bool { internetProbe().online }
@@ -1218,7 +1227,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     /// The lid opened: a phone or Wi-Fi judged with the lid closed (weak antennas) may be fine
     /// now. Drop the way back and the hold, and let the next look try that Wi-Fi at once.
     private func forgivePhoneFallback() {
-        if let name = phoneFallback ?? fallbackHold?.wifi { benches.clear(name) }
+        for name in (fallbackHold?.wifis ?? []).union(phoneFallback.map { [$0] } ?? []) { benches.clear(name) }
         forgetPhoneFallback()
     }
 
@@ -1523,7 +1532,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         // restart) — a remembered Wi-Fi in range wins (owner 2026-11-10). Only a phone
         // you joined with "Join hotspot now" is left alone until the Mac leaves it.
         let after = await offMain { wifiPath() }
-        outage.observe(before: before, after: after, online: online)
+        outage.observe(before: before, after: after, online: online, slow: probe.slow)
         guard let path = after, before == path else {
             log("Wi-Fi or VPN route changed or unreadable during probe; discarding result")
             retireOvertimedTrial()
@@ -1649,7 +1658,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         }
 
         if online {
-            if !onHotspot { fallbackHold = nil; fallbackHoldLogged = false }
+            fallbackHold = nil; fallbackHoldLogged = false   // on the phone too: it works again
             phoneFallback = nil   // this link works: a later outage on it is judged afresh
             outageLogged = false
             joinAttempts = 0
@@ -1679,7 +1688,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             if !onHotspot { lookForWiFiNow = false }
         } else if trialWiFi == nil {
             if !outageLogged {
-                log("No internet — Wi-Fi link \(path.associated ? "connected" : "disconnected")\(onHotspot ? ", on phone" : "")")
+                log("No internet — Wi-Fi link \(path.associated ? "connected" : "disconnected")\(onHotspot ? ", on phone" : "")\(probe.slow ? "; web pages time out but pings are answered" : "")")
                 outageLogged = true
             }
             let due = dialNow || outage.due || (onHotspot && lookForWiFiNow)
@@ -1721,15 +1730,15 @@ final class MaxbarController: NSObject, NSMenuDelegate {
                 if held == nil { fallbackHold = nil; fallbackHoldLogged = false }
                 let searchChoice = fallbackChoice
                 if await tryKnownWiFi(reason: "internet lost", fromPhone: false, benchCurrent: true, lookStarted: pollStarted, path: path) {
-                    if let held, searchChoice == fallbackChoice, let joined = lastSearchJoined {
-                        fallbackHold = PhoneHold(wifi: joined, until: held.until)
+                    if held != nil, searchChoice == fallbackChoice, let joined = lastSearchJoined {
+                        fallbackHold?.follow(to: joined)
                     }
                     renderMenu(); return
                 }
                 guard outage.failures > 0 else { renderMenu(); return }   // internet came back: stay put
-                if let held {
+                if let held, searchChoice == fallbackChoice {
                     if !fallbackHoldLogged {
-                        log("Not dialing the phone: it had no internet when Maxbar left it for \(held.wifi); looking only for Wi-Fi until \(ISO8601DateFormatter().string(from: held.until))")
+                        log("Not dialing the phone: it had no internet when Maxbar left it; looking only for Wi-Fi until \(ISO8601DateFormatter().string(from: held.until))")
                         fallbackHoldLogged = true
                     }
                     outage = OutageGate()   // look again after a full wait, not on every poll

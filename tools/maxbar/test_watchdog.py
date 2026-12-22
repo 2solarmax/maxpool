@@ -53,6 +53,7 @@ final class Radio: @unchecked Sendable {
     var worksOn: String?   // the one network with internet
     var connected: Bool { online || (name != nil && name == worksOn) }
     var acceptPhone = true, acceptWiFi = true, searches = 0
+    var slow = false, neverLands: String?
     var refuseWiFi = false, lidOpenedDuringDial = false, noAddress = false, events: [String] = []
 }
 nonisolated(unsafe) var radio = Radio()
@@ -68,7 +69,7 @@ func wifiPath() -> WiFiPath? {
 }
 func sleepDisabled() -> Bool? { radio.awake }
 func internetReachable() -> Bool { radio.connected }
-func internetProbe() -> (online: Bool, localAddress: String?) { (radio.connected, "192.0.2.4") }
+func internetProbe() -> (online: Bool, localAddress: String?, slow: Bool) { (radio.connected, "192.0.2.4", !radio.connected && radio.slow) }
 func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
     radio.onScan?()
     radio.searches += 1
@@ -83,6 +84,7 @@ func joinWiFi(network: String?, name: String, route: inout String, gate: () -> J
     radio.requests.append(name); route = "fake"
     guard radio.acceptWiFi else { return JoinAnswer("refused") }
     if radio.refuseWiFi { return JoinAnswer("Error: -3900  The operation couldn't be completed. (invalid parameter)") }
+    if name == radio.neverLands { return JoinAnswer("Error: -3905  The operation couldn't be completed.") }
     radio.name = name
     return JoinAnswer(nil)
 }
@@ -311,6 +313,37 @@ let k = await start(10)
 radio.visible = [home, other]
 await k.tick(30)
 check(radio.requests == [phone, home, other], "the hold follows the Mac onto another dead Wi-Fi")
+let nl = await start(10)
+radio.visible = [home, other]
+radio.neverLands = other
+await nl.tick(34)
+check(radio.requests.contains(other) && radio.requests.filter { $0 == phone }.count == 1,
+      "a join that times out and never lands does not end the hold")
+let pw = await start(10)
+await pw.tick(4)
+radio.name = phone; radio.online = true
+await pw.tick()
+radio.name = home; radio.online = false
+await pw.tick(10)
+check(radio.requests.filter { $0 == phone }.count == 2, "a phone seen working again is no longer held off")
+let ld = await start(10)
+await ld.tick(4)
+let beforeLid = radio.requests.filter { $0 == phone }.count
+duringSearch = { ld.lidOpened(); duringSearch = nil }
+await ld.tick(8)
+check(beforeLid == 1 && radio.requests.filter { $0 == phone }.count == 2, "a lid opened during a held search ends the hold at once")
+let sl = await start()
+radio.slow = true
+await sl.tick(23)
+check(radio.requests.isEmpty && !sl.cooling(home), "a slow Mac keeps its Wi-Fi: pages time out, pings are answered")
+await sl.tick()
+check(radio.requests == [phone], "a Wi-Fi that serves no page for 24 checks is left")
+let sq = await start()
+radio.slow = true
+await sq.tick(12)
+radio.slow = false
+await sq.tick()
+check(radio.requests == [phone], "when pings stop too, the outage is acted on at once")
 
 let h = await start()
 radio.name = nil; radio.visible = []

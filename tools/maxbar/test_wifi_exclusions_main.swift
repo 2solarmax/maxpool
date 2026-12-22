@@ -242,6 +242,30 @@ do {
     check(!WiFiPath(associated: true, router: "172.20.100.1", route: "en0").isPhone, "a similar address is not tethering")
     check(!WiFiPath(associated: false, router: "172.20.10.1", route: "en0").isPhone, "a stale router without a link is not the phone")
 }
+// What curl printed: the page, the status, the address the request left from.
+do {
+    let apple = WebCheck(exit: 0, output: "<BODY>Success</BODY>\n200\n192.0.2.4", expecting: "Success")
+    check(apple.passed && apple.localAddress == "192.0.2.4", "the expected page passes, with the address it came over")
+    let google = WebCheck(exit: 0, output: "204\n192.0.2.4", expecting: nil)
+    check(google.passed && google.localAddress == "192.0.2.4", "an empty 204 passes")
+    let login = WebCheck(exit: 0, output: "<html>Log in\n200\n192.0.2.4", expecting: "Success")
+    check(!login.passed && login.answered, "a login page is an answer, not a pass")
+    let redirect = WebCheck(exit: 0, output: "302\n192.0.2.4", expecting: nil)
+    check(!redirect.passed && redirect.answered, "a redirect to a login page is an answer, not a pass")
+    let timeout = WebCheck(exit: 28, output: "000", expecting: "Success")
+    check(!timeout.passed && !timeout.answered && timeout.localAddress == nil, "a timeout is no answer")
+    let silent = WebCheck(exit: 28, output: "000\n192.0.2.4", expecting: nil)
+    check(!silent.passed && !silent.answered, "a connection that never sent a page is no answer")
+    check(!WebCheck(exit: -1, output: "launch failed: x", expecting: "Success").answered, "a check that could not run is no answer")
+    check(!WebCheck(exit: 9, output: "", expecting: nil).passed, "a killed check does not pass")
+}
+// The two sites are asked together and the first good answer decides.
+do {
+    let began = Date()
+    let first = race([{ @Sendable in Thread.sleep(forTimeInterval: 5); return 1 }, { @Sendable in 2 }], until: { $0 == 2 })
+    check(first == [2] && Date().timeIntervalSince(began) < 4, "a good answer does not wait for the slow site")
+    check(race([{ @Sendable in 1 }, { @Sendable in 3 }], until: { $0 == 2 }).sorted() == [1, 3], "with no good answer every result is in")
+}
 // A connected link, a tunnel taking the route, then a teardown mid-check.
 do {
     let wifi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
@@ -253,17 +277,28 @@ do {
     g.observe(before: vpn, after: wifi, online: false)
     check(g.failures == 0, "discard check spanning tunnel teardown")
     // A Wi-Fi that stays connected gets eight failed checks (each check can take up to
-    // 16 s, so about 2 min): the 2026-12-21 switch to the phone came after four.
+    // 13 s, so 2 to 4 min): the 2026-12-21 switch to the phone came after four.
     for _ in 0..<7 { g.observe(before: wifi, after: wifi, online: false) }
     check(!g.due, "seven failures on the new route are not enough while associated")
     g.observe(before: wifi, after: wifi, online: false)
     check(g.due, "lasting ordinary Wi-Fi outage still reaches the phone")
     g.observe(before: wifi, after: wifi, online: true)
     check(!g.due && g.failures == 0, "recovery clears the clock")
+    for _ in 0..<23 { g.observe(before: wifi, after: wifi, online: false, slow: true) }
+    check(!g.due, "pages time out but pings are answered: the Wi-Fi is kept past eight checks")
+    g.observe(before: wifi, after: wifi, online: false, slow: true)
+    check(g.due, "a Wi-Fi that serves no page for 24 checks is left all the same")
+    g = OutageGate()
+    for _ in 0..<9 { g.observe(before: wifi, after: wifi, online: false, slow: true) }
+    g.observe(before: wifi, after: wifi, online: false)
+    check(g.due, "once pings stop too, the failures so far count")
     var phoneGate = OutageGate()
     var onPhone = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
     for _ in 0..<3 { phoneGate.observe(before: onPhone, after: onPhone, online: false) }
     check(!phoneGate.due, "four failed checks still decide on the phone")
+    var slowPhone = OutageGate()
+    for _ in 0..<4 { slowPhone.observe(before: onPhone, after: onPhone, online: false, slow: true) }
+    check(slowPhone.due, "a slow phone still gets its Wi-Fi search after four")
     phoneGate.observe(before: onPhone, after: onPhone, online: false)
     check(phoneGate.due, "the phone keeps its old four-check rule")
     // A phone with no internet: a saved Wi-Fi paused only for having no internet is tried again.
@@ -316,6 +351,11 @@ do {
     check(!phoneHeldOff(hold, online: false, path: elsewhere, now: soon), "on another network the ordinary outage rules apply")
     check(!phoneHeldOff(hold, online: false, path: ownPhone, now: soon), "on the phone the hold does not apply")
     check(!phoneHeldOff(nil, online: false, path: atHome, now: soon), "no hold recorded: ordinary rules")
+    var followed = hold
+    followed.follow(to: car)
+    check(phoneHeldOff(followed, online: false, path: elsewhere, now: soon) && phoneHeldOff(followed, online: false, path: atHome, now: soon),
+          "a hold that followed a join covers both the new Wi-Fi and the one it left")
+    check(followed.until == hold.until, "following a join does not extend the hold")
     check(!phoneHeldOff(hold, online: false, path: nil, now: soon), "an unreadable link holds nothing")
     g.observe(before: lost, after: lost, online: false)
     check(!g.due, "one disconnected poll is insufficient")
