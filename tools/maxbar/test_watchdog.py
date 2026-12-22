@@ -243,9 +243,9 @@ await v2.tick(60)
 check(radio.requests.filter { $0 == home }.count <= 13, "a Wi-Fi refused again and again backs off from a dead phone too")
 let w = await start(8)
 radio.noAddress = true
-await w.tick()
+await w.tick(2)   // two polls with the hotspot associated but no address yet
 radio.noAddress = false
-await w.tick(5)
+await w.tick(4)
 check(radio.requests.prefix(2) == [phone, home], "a phone link with no address yet keeps the retry")
 let x = await start(8)
 radio.name = nil
