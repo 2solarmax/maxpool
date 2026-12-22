@@ -443,7 +443,9 @@ test('the drawn table agrees with the router\'s own decisions, in every mode and
     // Requests 2,3,4 and 13..18 are chats a Claude user may send; a provider serving one is a move.
     for (const i of [2, 3, 4, 13, 14, 15, 16, 17, 18]) { const f = fam(r.picks[i]); if (f && f !== 'claude') reached.add(f); }
     checked++;
-    for (const to of ['zai', 'kimi', 'codex']) {
+    // ChatGPT takes only Codex-compatible requests, and the recorded set sends none from a Claude
+    // chat: it says nothing about Claude → ChatGPT, so that cell is not judged here.
+    for (const to of ['zai', 'kimi']) {
       if (row[to] === 'anytime' && !reached.has(to)) wrong.push(`${r.scenario}: Claude→${to} drawn Anytime, never reached`);
       if (row[to] === 'never' && reached.has(to)) wrong.push(`${r.scenario}: Claude→${to} drawn Never, reached ${claudeOut ? 'with Claude out' : 'while Claude had room'}`);
       if (row[to] === 'when-out' && reached.has(to) && !claudeOut) wrong.push(`${r.scenario}: Claude→${to} drawn When out, reached while Claude had room`);
@@ -466,7 +468,11 @@ test('a cloud with an edited table has that table applied to its rows on a Mac w
   const cloud = { ...glm('g-cloud'), remote: { link, remoteName: 'g-cloud', linkName: 'team' } };
   const am = new AccountManager([oauth('a1'), cloud], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
   ready(am);
+  const ri = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', model: 'claude-opus-5-5', now: Date.now() };
+  assert.ok(am._movePolicy(cloud), 'precondition: the cloud reports an edited table and the Mac reads it');
   assert.equal(turn(am), 'claude', 'Claude has room: When out keeps the chat on Claude');
   spent(am, 'claude');
+  assert.equal(quiet(() => am._isAvailable(cloud, { allowWeeklyReserve: true })), true, 'precondition: the cloud GLM row is otherwise usable');
+  assert.equal(am._matchesRequest(cloud, 'all', ri), true, 'with Claude out, the table lets the chat move to the cloud GLM row');
   assert.equal(turn(am), 'zai', "the cloud's own table lets the chat move to its GLM row When out");
 });
