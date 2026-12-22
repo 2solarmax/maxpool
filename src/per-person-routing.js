@@ -147,9 +147,11 @@ export function routingForDisk(diskRouting, memoryRouting, appliedSwitch) {
   const disk = diskRouting && typeof diskRouting === 'object' ? diskRouting : {};
   const current = disk.perPerson;
   const block = perPersonForDisk(current, memoryRouting?.perPerson, appliedSwitch) ?? current;
+  const pin = memoryRouting?.mode === 'preferred' ? memoryRouting?.pinExpiresAt : undefined;
   return {
     mode: memoryRouting?.mode || 'automatic',
     preferredAccount: memoryRouting?.preferredAccount || null,
+    ...(pin != null ? { pinExpiresAt: pin } : {}),
     ...(block !== undefined ? { perPerson: block } : {}),
     ...(disk.limits !== undefined ? { limits: disk.limits } : {}),
   };
@@ -196,6 +198,8 @@ export function routingFromDisk(diskRouting, memoryRouting, switchState) {
   return {
     mode: onDisk.mode || 'automatic',
     preferredAccount: onDisk.preferredAccount || null,
+    // The pin's end (design 6) rides with the pin: absent means a pin with no end, as before.
+    ...(onDisk.pinExpiresAt != null ? { pinExpiresAt: onDisk.pinExpiresAt } : {}),
     ...(block !== undefined ? { perPerson: block } : {}),
     // routing.limits follows the disk, presence and absence alike (hand-edited only): the
     // 'off' switch and every bound apply within one sync and stay applied.

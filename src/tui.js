@@ -18,11 +18,19 @@ import { describeLinkError } from './pool-link.js';
 import { AccountManager, normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
 import { crossProviderTable, readReportedSettings, PROVIDERS, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
+import { DEFAULT_PEAK_CAP, DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
+import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
+  tableLines, controlLines, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
+  pinAccountLines, pinDurationLines, switchesLines, wrap} from './routing-panel.js';
+// Namespace import: cellsFor / editTable / sessionThresholdOf are called, never linked by
+// name, so an older move-table.js fails at the call with a clear error, not at load.
+import * as moveTable from './move-table.js';
+import { isCustomTable, isDefaultTable, isNewInstall } from './move-table.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -1020,10 +1028,11 @@ function historyReason({ history, open, unproven, withheld }, win) {
  *  by this Mac (its cutoff) and by the cloud (its own, reported in routingSettings), so the
  *  lower one is what the row really pauses at. GLM and Kimi pause at 100% on both. */
 function pausePoint(am, a, now = Date.now()) {
-  const bench = am?._sessionBenchThreshold?.(a, now);
-  if (!Number.isFinite(bench) || !a?.remote || a.type === 'provider') return bench;
-  const cloud = readReportedSettings(a.remote.link?.status)?.pausePoint?.value;
-  return Number.isFinite(cloud) && cloud < bench ? cloud : bench;
+  // The router's own bench and nothing else. A cloud account's own pause point above the
+  // cloud's reported default used to be lowered to that default here, so the row read
+  // "5h paused" while the account was serving. The cloud's default is shown on the routing
+  // screen as `cloud`; it is not this account's bench.
+  return am?._sessionBenchThreshold?.(a, now);
 }
 
 /** The session (5h) window is what keeps traffic off this account: a pure mirror of
@@ -1082,7 +1091,7 @@ function capBenched(am, a) {
 
 export function weeklyPolicyText(am, account) {
   if (!am?._weeklyState || !account || account.type === 'provider') return '';
-  const state = am._weeklyState(account);
+  const state = am._weeklyState(account, Date.now(), { peek: true });   // a redraw must not end a cap lift
   // USAGE CAP: the reservation outranks every tier label — a capped account is NOT
   // exhausted, it's deliberately held, and labelling it "Wk exhausted 50%" (red team)
   // while the bar shows half-full misstates the owner's own setting.
@@ -1267,6 +1276,9 @@ export function decideLoginTarget({ mirror, links, existing, accountUuid }) {
  *  typing while the screen was busy). A longer chunk outside text input is a paste and is
  *  ignored, as before. */
 const MAX_COALESCED_KEYS = 4;
+// Whole at 80 columns: a cut legend explains nothing (a test pins both strings).
+export const PANEL_LEGEND = 'Never waits · When out: only once its own provider is out · Anytime: any turn';
+export const PANEL_HINT = 'Arrows move · Enter changes · g/k/o jump to a row';
 
 export class TUI {
   constructor({ accountManager, config, saveConfig, syncAccounts, onQuotaRecheck, onQuit, onRestart, spawnDetached,
@@ -1311,6 +1323,9 @@ export class TUI {
     this.confirmCb = null;
     this.confirmReturnMode = 'normal';
     this.codexResets = null;
+    // The editable routing screen (design stages 2b to 5). Created lazily so a TUI that
+    // never opens it carries no state, and reset per open so a cursor never leaks in.
+    this._panel = null;
     this.frame = 0;
     this.running = false;
     this.timer = null;
@@ -1382,6 +1397,7 @@ export class TUI {
     this.forceRender();
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPINNER.length;
+      this._expirePinIfDue();   // an ended pin leaves the file even when no frame is drawn
       this.requestRender();
     }, 500);
     if (rawWhenDrained && modeSwitcher) {
@@ -1558,7 +1574,10 @@ export class TUI {
 
   _onData(d) {
     if (d === '\x1b[A') return this._key('up');
-    if (d === '\x1b[B') return this._key('down');
+    if (d === '\x1b[B' || d === '\x1bOB') return this._key('down');
+    if (d === '\x1bOA') return this._key('up');
+    if (d === '\x1b[C' || d === '\x1bOC') return this._key('right');
+    if (d === '\x1b[D' || d === '\x1bOD') return this._key('left');
     if (d === '\x1b') return this._key('esc');
     if (d === '\x03') return this._key('ctrl-c');
     if (d === '\x7f' || d === '\x08') return this._key('bs');
@@ -1614,11 +1633,13 @@ export class TUI {
 
   _key(k) {
     if (k === 'ctrl-c') { this.stop(); this.onQuit?.(); return; }
+    this._pinEndedFor = null;   // "Pin ended" is shown once: until the next key
 
     switch (this.mode) {
       case 'normal': this._keyNormal(k); break;
       case 'accounts': this._keyAccounts(k); break;
       case 'routing': this._keyRouting(k); break;
+      case 'routingPanel': this._keyRoutingPanel(k); break;
       case 'updates': this._keyUpdates(k); break;
       case 'capacity': this._keyCapacity(k); break;
       case 'people': this._keyPeople(k); break;
@@ -1669,7 +1690,7 @@ export class TUI {
     } else if (k === 'a') {
       this.mode = 'accounts';
     } else if (k === 'm') {
-      this.mode = 'routing';
+      this._openRoutingPanel();
     } else if (k === 's') {
       this._confirm(
         'Sync accounts now?',
@@ -1753,6 +1774,19 @@ export class TUI {
         + colour(this.am._claudeFallbackFor?.(a.provider) || 'never'));
       return `  ${dim('·')}  ${dim('Cross-provider:')} ${parts.join(dim(' / '))}`;
     }
+  }
+
+  /** The header's cross-provider fragment when a table is in force, read from its cells:
+   *  `Cross-provider: GLM when out · Kimi when out`. The old g/k keys no longer decide, so
+   *  saying "never" beside a table that lets a chat move contradicted the screen. */
+  _tableCrossProviderText() {
+    const row = moveTable.cellsFor(this.am.scheduler || {}).claude;
+    const has = (p) => this.am.accounts.some(a => a.type === 'provider' && a.provider === p);
+    const targets = has('zai') || has('kimi') ? [['zai', 'GLM'], ['kimi', 'Kimi']].filter(([p]) => has(p)) : [['zai', 'GLM']];
+    const word = { never: 'never', 'when-out': 'when out', anytime: 'anytime' };
+    const colour = v => (v === 'never' ? yellow(v) : v === 'anytime' ? green(v) : cyan(v));
+    const parts = targets.map(([p, label]) => `${label} ${colour(word[row?.[p]] ?? 'never')}`);
+    return `  ${dim('·')}  ${dim('Cross-provider:')} ${parts.join(dim(' · '))}`;
   }
 
   /** The peak fragment for the routing header: `GLM peak · ends in 2h05m` while any
@@ -2025,11 +2059,527 @@ export class TUI {
     try {
       await this.saveConfig(applySettingsChange({ ...this.config }, patch), null, patch);
     } catch (e) {
+      this._saveError = e.message;   // the routing screen shows it in place
       this._addLog(`Could not save: ${e.message}`);
       return false;
     }
+    this._saveError = null;
     applySettingsChange(this.config, patch);
     return true;
+  }
+
+  // ── the editable routing screen (design stages 2b to 5) ─────────────────────────────
+  // A separate mode from the older 'routing' detail, which stays for its own tests. Every
+  // sub-view lives in this._panel.view, so no step drops back to the normal screen.
+
+  _openRoutingPanel() {
+    this._panel = createPanelState();
+    this.mode = 'routingPanel';
+  }
+
+  /** The twelve cells in force: the router's contract, else the stage-2 projection. */
+  /** The twelve cells in force, through the router's own derivation: the same one the
+   *  router routes by, so the screen can never draw a table nothing enforces. */
+  _panelCells() {
+    return moveTable.cellsFor(this.am.scheduler || {});
+  }
+
+  _panelPins() {
+    const am = this.am;
+    if (am.routingMode !== 'preferred' || !am.preferredAccountName) return null;
+    const endAt = this.config.routing?.pinExpiresAt ?? am.pinExpiresAt ?? null;
+    return { account: am.preferredAccountName, endAt: Number.isFinite(endAt) ? endAt : null };
+  }
+
+  /** Run one write at a time: a press while a save is running is refused out loud. */
+  async _panelWrite(fn) {
+    const st = this._panel;
+    if (!st) return false;
+    if (st.saveBusy) { st.notice = 'A save is still running. Try again in a moment.'; return false; }
+    st.saveBusy = true; st.notice = null;
+    try {
+      const ok = await fn();
+      if (ok === false) st.notice = `Could not save: ${this._saveError || 'unknown error'}`;
+      return ok !== false && ok !== null;
+    } catch (e) {
+      st.notice = `Could not save: ${e.message}`;
+      return false;
+    } finally {
+      st.saveBusy = false;
+      this.forceRender();
+    }
+  }
+
+  _peakTargets() { return PEAK_FAMILIES; }
+
+  _thresholdTargets() {
+    const dflt = this.am.switchThreshold ?? 0.9;
+    const rows = [{ label: 'Claude and ChatGPT default', value: dflt, isDefault: true }];
+    for (const a of this.am.accounts) {
+      if (a.remote) continue;   // a cloud account's pause point is the cloud's to set
+      const own = a.sessionThreshold;
+      // GLM and Kimi pause at 100% unless the account says otherwise (design 2.5).
+      const fallback = a.type === 'provider' ? 1 : dflt;
+      rows.push({ label: a.name, value: own ?? fallback, own: own != null, account: a });
+    }
+    return rows;
+  }
+
+  async _saveDefaultThreshold(fraction) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ top: { switchThreshold: fraction } })) return false;
+      this.am.switchThreshold = fraction;
+      this._addLog(`5-hour pause point: ${Math.round(fraction * 100)}% for Claude and ChatGPT`);
+      return true;
+    });
+  }
+
+  async _saveAccountThreshold(account, fraction) {
+    return this._panelWrite(async () => {
+      const loc = this._configLocation(account);
+      if (fraction != null && moveTable.sessionThresholdOf({ sessionThreshold: fraction }) == null) throw new Error('pause point must be 1-100%');
+      if (loc) {
+        const before = this.config[loc.array][loc.index];
+        const entry = { ...before };
+        if (fraction == null) delete entry.sessionThreshold; else entry.sessionThreshold = fraction;
+        this.config[loc.array][loc.index] = entry;
+        try {
+          await this.saveConfig(this.config, { collection: loc.array, before, after: entry, fields: ['sessionThreshold'] });
+        } catch (error) {
+          this.config[loc.array][loc.index] = before;
+          throw error;
+        }
+      }
+      account.sessionThreshold = fraction ?? null;
+      this._addLog(fraction == null ? `"${account.name}" uses the default pause point again`
+        : `"${account.name}" pauses for new chats at ${Math.round(fraction * 100)}%`);
+      return true;
+    });
+  }
+
+  async _saveCell(from, to, value) {
+    return this._panelWrite(async () => {
+      // Computed now, from the settings in force at save time, never from an earlier look.
+      const table = moveTable.editTable(this.am.scheduler || {}, from, to, value);
+      if (!await this._saveSettings({ scheduler: { moveTable: table } })) return false;
+      this.am.scheduler.moveTable = table;
+      this._addLog(`${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]}: ${CELL_LABEL[value]}`);
+      return true;
+    });
+  }
+
+  /** The table is edited: move-table.js's one predicate (nothing here decides it). */
+  _tableEdited() {
+    return isCustomTable(this.am.scheduler || {});
+  }
+
+  /** What restore means here: on a new install, back to its default table; elsewhere,
+   *  back to the mode and keys. */
+  /** This install started life with the default table of design 10.1. */
+  _newInstall() {
+    return isNewInstall(this.am.scheduler);
+  }
+
+  /** The default table is in force: a new install AND a saved table equal to the default.
+   *  The marker alone is not enough: a preset deletes the table, an edit changes it. */
+  _defaultTable() {
+    return isDefaultTable(this.am.scheduler);
+  }
+
+  /** What is in force, named for the Mode line. Only a saved table equal to the default
+   *  reads `default table`; its cells differ from the mode's preset (design 10.1). */
+  _modeInForce() {
+    const label = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+    return this._defaultTable() ? `${label} · default table` : label;
+  }
+
+  async _restoreTable() {
+    return this._panelWrite(async () => {
+      if (this._newInstall()) {
+        // The default table is its mode's table: both come back together.
+        const table = moveTable.newInstallMoveTable();
+        const mode = table.from ?? 'sticky';
+        if (!await this._saveSettings({ scheduler: { routingMode: mode, moveTable: table } })) return false;
+        this.am.setProviderRoutingMode?.(mode);
+        this.am.scheduler.moveTable = table;
+        this._addLog('Routing restored to this install\'s default table');
+        return true;
+      }
+      // An edited table remembers the mode it started from: go back to that mode's own table.
+      const from = this.am.scheduler.moveTable?.from;
+      if (from && from !== (this.am.scheduler.routingMode || 'sticky')) {
+        if (!await this._saveSettings({ scheduler: { routingMode: from }, clearMoveTable: true })) return false;
+        this.am.setProviderRoutingMode?.(from);
+        delete this.am.scheduler.moveTable;
+        this._addLog(`Routing restored to ${this._routingModeDef(from).label}`);
+        return true;
+      }
+      if (!await this._saveSettings({ clearMoveTable: true })) return false;
+      delete this.am.scheduler.moveTable;
+      this._addLog('Routing restored to the mode and keys it started from');
+      return true;
+    });
+  }
+
+  async _savePreset(id) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { routingMode: id }, clearMoveTable: true })) return false;
+      this.am.setProviderRoutingMode?.(id);
+      delete this.am.scheduler.moveTable;
+      this._addLog(`Routing: ${this._routingModeDef(id).label}`);
+      return true;
+    });
+  }
+
+  async _saveSwitch(id, next) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { [id]: next } })) return false;
+      this.am.scheduler[id] = next;
+      return true;
+    });
+  }
+
+  async _saveLocalPeak(family, patch) {
+    return this._panelWrite(async () => {
+      const providers = { [family]: patch };
+      if (!await this._saveSettings({ providers })) return false;
+      this.am.setPeakSettingsForProvider?.(family, patch);
+      return true;
+    });
+  }
+
+  async _savePin(name, id) {
+    return this._panelWrite(async () => {
+      await this._setPreferredRouting(name, pinEndTime(id));
+      return true;
+    });
+  }
+
+  _expirePinIfDue(now = Date.now()) {
+    // The router also ends a pin itself while routing, so the signal is the end time it
+    // records, not this call's return value: each end is handled once.
+    this.am.expirePin?.(now);
+    const info = this.am.lastPinEnded;
+    const at = info?.at ?? this.am.lastPinEndedAt;
+    if (!at || at === this._seenPinEnd) return;
+    this._seenPinEnd = at;
+    this._pinEndedFor = at;
+    // Rewrite the file only for the pin that ended: a newer pin set since is not ours to clear.
+    const gone = this.config.routing || {};
+    const same = info && gone.preferredAccount === info.account && (gone.pinExpiresAt ?? null) === (info.expiresAt ?? null);
+    if (same) {
+      this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
+      delete this.config.routing.pinExpiresAt;
+      // The normal save; a failed one is retried on the next tick, so the file never keeps a dead pin.
+      const written = this.config.routing;
+      Promise.resolve(this.saveConfig(this.config)).catch(e => {
+        // Put the dead pin back on the config only if nothing replaced it meanwhile; the
+        // router stays automatic, and the next tick retries the save.
+        if (this.config.routing === written) this.config.routing = gone;
+        this._seenPinEnd = null;
+        this._addLog(`Could not save: ${e.message}`);
+      });
+    }
+  }
+
+  _keyRoutingPanel(k) {
+    const st = this._panel || (this._panel = createPanelState());
+    const arrow = ['up', 'down', 'left', 'right'].includes(k);
+    // One write at a time: a key pressed while a save runs is refused, out loud, never queued.
+    if (st.saveBusy && k !== 'esc') { st.notice = 'A save is still running. Try again in a moment.'; return; }
+    if (st.view !== 'threshold' && st.view !== 'cap') st.notice = null;
+    const cells = this._panelCells();
+    switch (st.view) {
+      case 'main': return this._panelMain(k, st, cells, arrow);
+      case 'cell': {
+        const cur = cells?.[st.cell.from]?.[st.cell.to];
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(moveTable.CELL_VALUES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const value = moveTable.CELL_VALUES[st.pick];
+          const { from, to } = st.cell;
+          st.view = 'main';
+          if (value === cur) { st.notice = 'No change'; return; }
+          this._confirm(`Set ${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]} to ${CELL_LABEL[value]}?`,
+            value === 'never' ? 'A chat started on this provider will wait for it, even when another provider is idle.'
+              : value === 'when-out' ? 'A chat moves only when no account of its own provider can take it.'
+                : 'A chat may move on any turn when the order of choice prefers the other provider.',
+            () => this._saveCell(from, to, value), 'routingPanel');
+        }
+        return;
+      }
+      case 'preset': {
+        const modes = TUI.ROUTING_MODES;
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(modes.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const id = modes[st.pick].id;
+          st.view = 'main';
+          const apply = () => this._savePreset(id);
+          // Replacing the default table asks too: a preset deletes it (r brings it back on a new install).
+          if (this._tableEdited() && this.am.scheduler.moveTable || this._defaultTable()) {
+            const fresh = this._newInstall();
+            this._confirm(`Replace ${this._defaultTable() ? 'this install\'s default table' : 'your edited table'} with ${this._routingModeDef(id).label}?`,
+              fresh ? 'The preset replaces the table and your edits go; r brings the default table back.'
+                : 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.',
+              apply, 'routingPanel');
+          }
+          else apply();
+        }
+        return;
+      }
+      case 'threshold': return this._panelThreshold(k, st);
+      case 'cap': return this._panelCap(k, st);
+      case 'pinAccount': {
+        const list = this._pinnable();
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(list.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter' && list[st.pick]) { st.pinAccount = list[st.pick].name; st.view = 'pinDuration'; st.pick = 0; }
+        return;
+      }
+      case 'pinDuration': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(PIN_DURATIONS.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const name = st.pinAccount; const id = PIN_DURATIONS[st.pick].id;
+          st.view = 'main';
+          this._savePin(name, id);
+        }
+        return;
+      }
+      case 'switches': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(SWITCHES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') { const sw = SWITCHES[st.pick]; this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
+        return;
+      }
+    }
+  }
+
+  _pinnable() { return this.am.accounts.filter(a => a.type !== 'provider' && a.enabled && !a.remote); }
+
+  _panelMain(k, st, cells, arrow) {
+    if (arrow) { st.cell = moveCursor(st.cell, k); return; }
+    const goCell = (from, to) => { st.cell = { from, to }; };
+    const family = st.peakFamily;
+    if (k === 'esc' || k === 'q') { this.mode = 'normal'; this._panel = null; }
+    else if (k === 'enter') {
+      const cur = cells?.[st.cell.from]?.[st.cell.to];
+      st.view = 'cell';
+      st.pick = Math.max(0, moveTable.CELL_VALUES.indexOf(cur));
+    }
+    else if (k === 'g') goCell('claude', 'zai');
+    else if (k === 'k') goCell('claude', 'kimi');
+    else if (k === 'o') goCell('codex', 'claude');
+    else if (k === 'm' || k === 'f' || k === 'M' || k === 'F') {
+      st.view = 'preset';
+      st.pick = Math.max(0, TUI.ROUTING_MODES.findIndex(m => m.id === (this.am.scheduler?.routingMode || 'sticky')));
+    }
+    else if (k === 'r') {
+      // On a new install r is always live: the table is edited unless it IS the default.
+      if (!this._tableEdited()) st.notice = this._newInstall() ? 'Nothing edited: this is the default table' : 'Nothing edited: the table is already what this mode and its keys produce';
+      else this._confirm('Restore the original settings?', this._newInstall() ? 'This install\'s default table and its mode apply again; your edits and any preset you chose go.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
+    }
+    else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
+    else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
+    else if (k === 's') { st.view = 'switches'; st.pick = 0; }
+    else if (k === 'p') {
+      if (!this._pinnable().length) st.notice = 'No enabled local Claude account to pin';
+      else { st.view = 'pinAccount'; st.pick = 0; }
+    }
+    else if (k === 'a') {
+      if (this.am.routingMode !== 'preferred') st.notice = 'No account is pinned';
+      else this._confirm('Unpin and use automatic routing?', 'New requests are spread across all healthy accounts again.', () => this._panelWrite(async () => { await this._setAutomaticRouting(); return true; }), 'routingPanel');
+    }
+    else if (k === '[' || k === ']') {
+      const i = PEAK_FAMILIES.indexOf(family);
+      st.peakFamily = PEAK_FAMILIES[(i + (k === ']' ? 1 : PEAK_FAMILIES.length - 1)) % PEAK_FAMILIES.length];
+    }
+    else if (k === 'd' || k === 'c') {
+      const cfg = this.am._peakSettingsFor?.(family);
+      if (!cfg) return;
+      if (k === 'd') this._saveLocalPeak(family, { peakDepreference: !cfg.depreference });
+      else {
+        const order = [1, 0.75, 0.5, 0.25, 0];
+        const idx = order.findIndex(v => Math.abs(v - cfg.cap) < 1e-9);
+        const next = order[(idx + 1) % order.length];
+        if (next === 0) {
+          this._confirm(`No ${PROVIDER_LABEL[family]} requests during peak hours?`,
+            `Every ${PROVIDER_LABEL[family]} account refuses new requests for the whole peak window, even when nothing else can serve.`,
+            () => this._saveLocalPeak(family, { peakCap: 0 }), 'routingPanel');
+        } else this._saveLocalPeak(family, { peakCap: next });
+      }
+    }
+    else if (k === 'b' || k === 'B' || k === 'w' || k === 'W') {
+      // These two save through _saveSettings, which records the failure; an env-pinned
+      // wait changes nothing and only logs, which is not a failure.
+      this._panelWrite(async () => {
+        this._saveError = null;
+        if (k === 'b' || k === 'B') await this._cycleStickyBusyBudget(); else await this._toggleWeeklyAware();
+        if (this._saveError) { this._panel.notice = `Could not save: ${this._saveError}`; return null; }
+        return true;
+      });
+    }
+    else if (k === 'e' || k === 'E') this._panelWrite(async () => { this._saveError = null; await this._togglePerPerson(); return this._saveError ? false : true; });
+  }
+
+  _panelThreshold(k, st) {
+    const targets = this._thresholdTargets();
+    if (!st.typing) {
+      if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+      else if (k === 'down') st.pick = Math.min(targets.length - 1, st.pick + 1);
+      else if (k === 'esc' || k === 'q') st.view = 'main';
+      else if (k === 'enter' && targets[st.pick]) { st.target = targets[st.pick]; st.typing = true; st.buf = ''; }
+      return;
+    }
+    if (k === 'esc') { st.typing = false; st.buf = ''; }
+    else if (k === 'bs') st.buf = st.buf.slice(0, -1);
+    else if (/^\d$/.test(k) && st.buf.length < 3) st.buf += k;
+    else if (k === 'enter') {
+      const t = st.target;
+      if (st.buf === '') {
+        if (t.isDefault) { st.notice = 'Type 1-100'; return; }
+        st.typing = false; st.view = 'main'; this._saveAccountThreshold(t.account, null); return;
+      }
+      const pct = Number(st.buf);
+      if (!(pct >= 1 && pct <= 100)) { st.notice = 'Pause point must be 1-100%'; return; }
+      st.typing = false; st.view = 'main';
+      if (t.isDefault) this._saveDefaultThreshold(pct / 100); else this._saveAccountThreshold(t.account, pct / 100);
+    }
+  }
+
+  _panelCap(k, st) {
+    const list = this.am.accounts.filter(a => !a.remote);
+    if (!st.typing) {
+      if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+      else if (k === 'down') st.pick = Math.min(Math.max(0, list.length - 1), st.pick + 1);
+      else if (k === 'esc' || k === 'q') st.view = 'main';
+      else if (k === 'enter' && list[st.pick]) { st.target = list[st.pick]; st.typing = true; st.buf = ''; }
+      return;
+    }
+    if (k === 'esc') { st.typing = false; st.buf = ''; }
+    else if (k === 'bs') st.buf = st.buf.slice(0, -1);
+    else if (k.length === 1 && /[0-9fd]/i.test(k) && st.buf.length < 4) st.buf += k;
+    else if (k === 'enter') {
+      const idx = this.am.accounts.indexOf(st.target);
+      const raw = st.buf;
+      st.typing = false; st.view = 'main';
+      this._panelWrite(async () => { this._saveError = null; await this._doSetCap(idx, raw); return this._saveError ? false : true; });
+    }
+  }
+
+  _panelSwitches() {
+    return Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])]));
+  }
+
+  /** Source tags (cloud / local / default / env) for the switch rows, from the settings
+   *  description: a switch is `local` once it is on, otherwise the shipped default. */
+  _switchTags() {
+    const s = this.am.routingSettings?.() || {};
+    return Object.fromEntries(SWITCHES.map(sw => [sw.id, sourceTag(s[sw.id]?.source)]));
+  }
+
+  /** Source tags for the control rows. Per-person routing is not in the settings
+   *  description: it is this pool's own switch, so off reads `local` and on `default`. */
+  _controlTags(fam) {
+    const s = this.am.routingSettings?.() || {};
+    return {
+      pause: sourceTag(s.pausePoint?.source),
+      peak: fam ? this._peakTag(fam) : '',
+      busy: sourceTag(s.busyWaitMs?.source),
+      weekly: sourceTag(s.weeklyAware?.source),
+      perPerson: sourceTag(this.am.perPerson?.config?.().enabled === false ? 'local' : 'default'),
+      switches: this._switchesTag(),
+    };
+  }
+
+  /** The peak row's tag. The settings description covers GLM and Kimi only; another
+   *  family (Claude, ChatGPT) is read from its own settings against the shipped cap. */
+  _peakTag(fam) {
+    const s = this.am.routingSettings?.() || {};
+    const described = s.peak?.[fam.family];
+    if (described) return sourceTag(described.cap.source);
+    const shipped = (DEFAULT_PEAK_PROVIDERS[fam.family] || {}).peakCap ?? DEFAULT_PEAK_CAP;
+    return sourceTag(fam.cap === shipped ? 'default' : 'local');
+  }
+
+  _switchesTag() {
+    return sourceTag(this.am.scheduler && SWITCHES.some(sw => this.am.scheduler[sw.id]) ? 'local' : 'default');
+  }
+
+  /** One dim line per linked cloud: its mode, or `custom table` when it holds an edited table. */
+  _cloudLines() {
+    const out = [];
+    for (const link of this.am.poolLinks || []) {
+      const r = readReportedSettings(link.status);
+      const name = clipText(cleanLabel(link.name), 20);
+      const what = !r?.mode ? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')
+        : r.mode.value === 'custom' ? 'custom table'
+          : `${this._routingModeDef(r.mode.value).label}${r.defaultTable ? dim(' · default table') : ''}`;
+      out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}`);
+    }
+    return out;
+  }
+
+  /** The screen's body as [essential lines, hint lines]. The renderer drops the hints
+   *  first when the terminal is short, so the controls stay on screen at 80x24. */
+  _renderPanelBody(W, H = 24) {
+    const listMax = Math.max(3, H - 16);
+    const st = this._panel || (this._panel = createPanelState());
+    const out = [];
+    const hint = [];
+    const pin = this._panelPins();
+    if (this._pinEndedFor) out.push(` ${yellow('Pin ended')} ${dim('· routing is automatic again')}`);
+    if (pin) out.push(pinBanner(pin));
+    if (st.notice) out.push(` ${red(st.notice)}`);
+    const s = this.am.routingSettings?.();
+    const cells = this._panelCells();
+    const edited = this._tableEdited();
+    const saved = edited ? this.am.scheduler.moveTable : null;
+    const started = saved?.from ? this._routingModeDef(saved.from).label : null;
+        // A new install's default table is the shipped state: no second "default" after its name.
+    const modeTag = this._defaultTable() ? '' : ` ${sourceTag(s?.mode?.source)}`;
+    out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))}${modeTag} ${dim('· m presets · r restore')}`);
+    const finish = () => {
+      const fit = (l) => truncLine(l, W);
+      return [out.map(fit), hint.map(fit)];
+    };
+    switch (st.view) {
+      case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
+      case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, this._defaultTable() ? 'this install\'s default table' : edited ? 'your edited cells' : '')); break;
+      case 'threshold':
+        out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
+        out.push(...this._cloudLines());
+        out.push(...wrap(APPLIES_TO));
+        break;
+      case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
+      case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
+      case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
+      case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
+      default: {
+        out.push(...tableLines(cells, st.cell));
+        try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
+        hint.push(` ${dim(PANEL_LEGEND)}`);
+        hint.push(` ${dim(PANEL_HINT)}`);
+        out.push(...wrap(APPLIES_TO));
+        const fam = this.am._peakSettingsFor?.(st.peakFamily);
+        out.push(...controlLines({
+          pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
+          weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin, tags: this._controlTags(fam),
+          switches: this._panelSwitches(),
+          peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
+        }));
+        out.push(...this._cloudLines());
+        const caps = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
+        if (caps.length) out.push(` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
+      }
+    }
+    return finish();
   }
 
   async _saveViewChoice(next) {
@@ -2500,9 +3050,11 @@ export class TUI {
       await this.saveConfig(this.config);
     } catch (e) {
       this.config.routing = previous;
+      this._saveError = e.message;   // the routing screen shows it
       this._addLog(`Could not save: ${e.message}`);
       return;
     }
+    this._saveError = null;
     // SCOPE (TUI-01): `e` sets THIS pool's switch. A linked team pool keeps its own, set on
     // its host (`maxpool per-person on|off`); say so, with the state it reports.
     const team = this._teamPerPerson?.() ?? [];
@@ -2524,7 +3076,8 @@ export class TUI {
     const out = [];
     const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
     const sticky = s.mode.value === 'sticky';
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
+    const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
+    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())}${this._defaultTable() ? '' : ` ${sourceTag(s.mode.source)}`}`, W));
     if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
       out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
         + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
@@ -2580,7 +3133,7 @@ export class TUI {
     const sch = this.am.scheduler || {};
     const providers = Object.fromEntries(Object.entries(sch.providers || {})
       .map(([p, v]) => [p, [v?.claudeFallback, v?.sessionRouting]]));
-    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers]);
+    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers, sch.moveTable]);
     if (this._moveTableKey !== key) {
       this._moveTableKey = key;
       try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
@@ -2613,7 +3166,7 @@ export class TUI {
     const waiting = this.am.queueState?.waiting || [];
     if (!waiting.length) return [];
     const out = [];
-    const table = this._currentMoveTable();
+    const table = moveTable.cellsFor(this.am.scheduler || {});
     const couldUse = (to, ri = {}) => (ri.profile || 'claude') === 'all'
       && (!ri.onlyProvider || ri.onlyProvider === to) && !ri.largeContext && !ri.pinAccount
       && !(to === 'kimi' && ri.hasImage)
@@ -2633,10 +3186,28 @@ export class TUI {
       // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
-        const cell = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        // Who holds this cloud's rows back, by the router's own rules:
+        // 1. A cloud with an EDITED table (it reports custom) decides its rows here: its cell.
+        // 2. Otherwise this pool's earlier Claude → GLM / Kimi key, but only in the one-account-
+        //    per-session mode (account-manager._isRequestCompatible gates on it there and nowhere
+        //    else). No key on any reachable screen changes it; the cloud editing its table does.
+        // 3. Otherwise an older cloud in that mode with no table refuses on ITS OWN key.
         const theirs = room.filter(a => a.remote?.link === link).length;
-        if (r?.mode?.value === 'sticky' && cell?.value === 'never' && theirs) {
-          out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
+        if (!theirs) continue;
+        const who = clipText(cleanLabel(link.name), 16);
+        if (r?.mode?.value === 'custom') {
+          if ((to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) === 'never') {
+            out.push(`${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
+          }
+          continue;
+        }
+        if (this.am.scheduler?.routingMode === 'sticky' && this.am._claudeFallbackFor?.(to) === 'never') {
+          out.push(`${who} cloud: ${theirs} ${label} idle, barred here · edit the cloud's table`);
+          continue;
+        }
+        const theirKey = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        if (r?.mode?.value === 'sticky' && !r.defaultTable && theirKey?.value === 'never') {
+          out.push(`${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
         }
       }
     }
@@ -2742,11 +3313,11 @@ export class TUI {
           this._addLog(`Enable "${account.name}" before selecting it as the manual preference`);
           return;
         }
-        this._confirm(
-          `Use manual preference for "${account.name}"?`,
-          'Move idle sessions on their next request; fail over and return automatically.',
-          () => this._setPreferredRouting(account.name),
-        );
+        // The pin needs an end: choose how long on the routing screen, the one place that saves it.
+        this._openRoutingPanel();
+        this._panel.pinAccount = account.name;
+        this._panel.view = 'pinDuration';
+        this._panel.pick = 0;
       } else if (this.selAction === 'toggle') {
         const enable = !account.enabled;
         this._confirm(
@@ -3212,6 +3783,7 @@ export class TUI {
       const digits = v.replace(/[fd]/g, '');
       pct = parseInt(digits, 10);
       if (!Number.isInteger(pct) || pct < 1 || pct > 99) {
+        this._saveError = `usage cap must be 1-99, optionally f-prefixed for fixed (0 to remove), not "${raw}"`;
         this._addLog(`Usage cap must be 1-99, optionally f-prefixed for fixed (0 to remove) — got "${raw}"`);
         return;
       }
@@ -3435,7 +4007,9 @@ export class TUI {
 
   async _setAutomaticRouting() {
     const previous = this.config.routing;
-    this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+    const routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+    delete routing.pinExpiresAt;
+    this.config.routing = routing;
     try {
       await this.saveConfig(this.config);
     } catch (error) {
@@ -3446,20 +4020,23 @@ export class TUI {
     this._addLog('Routing set to automatic load balancing');
   }
 
-  async _setPreferredRouting(name) {
+  /** `expiresAt` (epoch ms) is the pin's end; omitted, the pin has none (the old behaviour). */
+  async _setPreferredRouting(name, expiresAt = null) {
     const account = this.am.accounts.find(candidate => candidate.name === name);
     if (!account?.enabled || account.type === 'provider') {
       throw new Error(`Claude account "${name}" must be enabled before it can be preferred`);
     }
     const previous = this.config.routing;
-    this.config.routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
+    const routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
+    if (expiresAt != null) routing.pinExpiresAt = expiresAt; else delete routing.pinExpiresAt;
+    this.config.routing = routing;
     try {
       await this.saveConfig(this.config);
     } catch (error) {
       this.config.routing = previous;
       throw error;
     }
-    this.am.setRoutingMode('preferred', name);
+    this.am.setRoutingMode('preferred', name, expiresAt ?? undefined);
     this._addLog(`Routing now prefers "${name}" with automatic failover`);
   }
 
@@ -3656,8 +4233,18 @@ export class TUI {
       return;
     }
 
+    this._expirePinIfDue();
     if (this.mode === 'analytics') {
-      this._writeScreen(this._renderAnalyticsPage(W, H), W, H);
+      const page = this._renderAnalyticsPage(W, H);
+      const pin = this._panelPins();
+      // The pin banner is on every screen: it takes the row under the page title.
+      if (pin && Array.isArray(page)) {
+        page.splice(1, 0, truncLine(pinBanner(pin, Date.now(), 'other'), W));
+        const footer = page.pop();
+        page.length = Math.max(1, H - 1);
+        page.push(footer);
+      }
+      this._writeScreen(page, W, H);
       return;
     }
 
@@ -3678,7 +4265,9 @@ export class TUI {
     lines.push(' ' + dim('─'.repeat(W - 2)));
     // Usage by person (owner 2026-10-29: "the only thing missing is usage by person").
     // Local named callers + each linked team pool's callers, one compact line.
-    const people = this._peopleLine(W);
+    // Not on the routing screen: it needs its rows for the controls.
+    const panelOpen = this.mode === 'routingPanel' || (this.mode === 'confirm' && this.confirmReturnMode === 'routingPanel');
+    const people = panelOpen ? null : this._peopleLine(W);
     if (people) lines.push(people);
     // Restart/reload in progress: admission is paused while active requests drain, then
     // the process swaps. Without live feedback the screen looks FROZEN (identical
@@ -3736,6 +4325,9 @@ export class TUI {
       // the log line when the mode changes) — inlining it here pushed the provider-volume
       // and cross-provider fragments off the right edge at 120 columns.
       routing = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+      // A saved table is its own mode: name it, and the mode it started from.
+      const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
+      if (savedTable) routing = `custom (started from ${this._routingModeDef(savedTable.from).label})`;
     }
     if (ppOff) routing += `  ·  ${yellow(ppOff)}`;
     // WHERE CLAUDE CODE ROUTES (owner 2026-11-01: "can the app show where the Claude
@@ -3763,7 +4355,7 @@ export class TUI {
       // byte-identical to today (render parity, TEST PLAN H1).
       // Cross-provider fragment is sticky-only — under other modes it is inert and
       // reading "always" next to "Balance all" looked like two conflicting controls.
-      if (mode === 'sticky') xpText = this._crossProviderText();
+      if (mode === 'sticky') xpText = this.am.scheduler?.moveTable ? this._tableCrossProviderText() : this._crossProviderText();
       // PEAK note is APPENDED after, never before: the sticky assignment above
       // overwrites xpText wholesale, so prepending silently discarded the peak note
       // in sticky — which is DEFAULT_SCHEDULER.routingMode, the TUI's own fallback,
@@ -3781,12 +4373,15 @@ export class TUI {
       if (provReq > 0) xpText += `  ${dim('·')}  ${yellow(`providers: ${provReq} req/15m`)}`;
     }
     lines.push(this._routingLine(routing, xpText));
+    // The pin banner is on every screen; the routing screen draws its own, with its notice.
+    const bannerPin = !panelOpen && this._panelPins();
+    if (bannerPin) lines.push(truncLine(pinBanner(bannerPin, Date.now(), 'other'), W));
     const efficiencyNow = Date.now();
-    const cacheLine = this._cacheLine(W, efficiencyNow);
+    const cacheLine = panelOpen ? null : this._cacheLine(W, efficiencyNow);
     if (cacheLine != null) lines.push(cacheLine);
-    const movesLine = this._movesLine(W, efficiencyNow);
+    const movesLine = panelOpen ? null : this._movesLine(W, efficiencyNow);
     if (movesLine != null) lines.push(movesLine);
-    const capacityLine = this._capacityLine(W, efficiencyNow);
+    const capacityLine = panelOpen ? null : this._capacityLine(W, efficiencyNow);
     if (capacityLine != null) lines.push(capacityLine);
     lines.push(...this._cloudLinkLines(W));
     const queuedCount = this.am.queueState?.waiting?.length || 0;
@@ -3816,8 +4411,25 @@ export class TUI {
       } catch { /* display-only; never let the oracle break the render */ }
       lines.push(` ${cyan(' Parked')} ${dim(`${queuedCount} request${queuedCount === 1 ? '' : 's'} held  oldest ${formatMs(oldest)}  ·  ${why}`)}`);
       try {
-        for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));
+        if (!panelOpen) for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));   // the routing screen shows them once, itself
       } catch { /* display-only */ }
+    }
+
+    // ── Routing screen: dedicated and editable. No account list: the Accounts screen has it.
+    if (panelOpen) {
+      const confirming = this.mode === 'confirm';
+      // The controls are the point of this screen. The body comes as [essential lines,
+      // hint lines]: on a short terminal the hints are dropped first, from the bottom.
+      const room = Math.max(0, H - lines.length - (confirming ? 3 : 2));
+      const [essential, hints = []] = this._renderPanelBody(W, H);
+      lines.push(...essential.slice(0, room));
+      lines.push(...hints.slice(0, Math.max(0, room - essential.length)));
+      while (lines.length < H - (confirming ? 3 : 2)) lines.push('');
+      lines.push(' ' + dim('─'.repeat(W - 2)));
+      if (confirming) lines.push(` ${this.confirmDetail}`);
+      lines.push(this._renderFooter());
+      this._writeScreen(lines, W, H);
+      return;
     }
 
     // ── Capacity page — a DEDICATED screen, not a footer panel. It replaces the
@@ -5151,6 +5763,14 @@ export class TUI {
       }
       case 'addtype':
         return ` ${bold('1')}-${bold('5')} pick a type  ${bold('Esc')} Back`;
+      case 'routingPanel': {
+        const v = this._panel?.view || 'main';
+        const keys = v === 'main'
+          ? `${dim('↑↓←→')} cell  ${bold('Enter')} change  ${bold('m')} presets  ${bold('t')} pause  ${bold('u')} cap  ${bold('p')} pin  ${bold('r')} restore  `
+          : v === 'threshold' || v === 'cap' ? `${dim('↑↓')} choose  ${bold('Enter')} type  `
+            : `${dim('↑↓')} choose  ${bold('Enter')} next  `;
+        return ` ${keys}${bold('Esc')} ${v === 'main' ? 'Back' : 'Cancel'}`;
+      }
       case 'routing': {
         const mode = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky');
         const hasProviders = this.am.accounts.some(a => a.type === 'provider');

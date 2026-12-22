@@ -125,7 +125,7 @@ async function checkTerminal(configPath, label, action) {
     term.cmd('read');
     await until(async () => (await term.screen()).includes('m Routing'), 10_000, 'the main screen');
     term.key('m');
-    await until(async () => (await term.screen()).includes(`f Routing: ${label}`), 10_000, `routing mode ${label}`);
+    await until(async () => (await term.screen()).includes(`Mode  ${label}`), 10_000, `routing mode ${label}`);
     if (action) await action(term);
   } finally {
     assert.equal((await term.quit()).trim(), 'EXIT 0');
@@ -147,7 +147,19 @@ for (const [initial, before, expected, after] of [
     }));
     await checkTerminal(configPath, before, async term => {
       assert.equal((await readJson(configPath)).scheduler.routingMode, initial);
+      // The preset menu, the way a person drives it: f opens it on the mode in force, the
+      // arrows move to the wanted one, Enter picks it (an unedited table needs no confirmation).
+      const ids = ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky'];
+      const here = ids.indexOf(initial ?? 'sticky');
       term.key('f');
+      await until(async () => (await term.screen()).includes('fills the whole table'), 10_000, 'the preset menu');
+      // One key per read, as a person types: a terminal read that carries more than
+      // MAX_COALESCED_KEYS keys is treated as a paste and dropped whole (src/tui.js), so
+      // four arrows and Enter sent back to back would all be ignored.
+      const press = async k => { term.key(k); await sleep(150); };
+      for (let i = here; i < ids.indexOf(expected); i++) await press('\x1b[B');
+      for (let i = here; i > ids.indexOf(expected); i--) await press('\x1b[A');
+      await press('\r');
       await until(async () => (await readJson(configPath)).scheduler.routingMode === expected, 10_000, 'the mode on disk');
       const saved = (await readJson(configPath)).scheduler;
       assert.equal(saved.stickyBusyBudgetMs, 15000, 'an unrelated scheduler setting survives the save');

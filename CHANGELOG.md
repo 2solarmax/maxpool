@@ -5,6 +5,49 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.157] - 2026-12-22
+
+### Changed
+
+- The restore and source-tag tests drive the panel the way a person does
+- The source-tag test leaves the per-person switch to the pool's own tests
+- The recorded set says nothing about Claude→ChatGPT; the cloud-table test names its preconditions
+- The cloud-table test marks its row as a mirror the way the link does
+- The scope-sentence check reads the wrapped frame with single spaces
+- Drop three names the linter found unused
+- The scope-line test follows the sentence's new first words
+- The scope-line position check follows the sentence's new opening words
+- Drop a binding the linter found unused
+
+### Fixed
+
+- A saved table acts only where its cells were edited; council and second review findings fixed
+- The routing panel's scope line, mode label, header fragment and peak tags; tests follow the panel
+- A new install's default table is told apart from an edit everywhere, the cloud's reported table is applied, status prints the table
+- A stray bracket kept every module that imports the settings from loading
+- The status keeps a hand-set key's source, a cloud's edited table reaches its rows, and the drawn table is checked against the router's recorded decisions
+- A pool reports custom exactly when its router applies an edited table, so a new-install cloud's table reaches its rows on a linked Mac; the screen says what governs cloud rows
+- Every cell of a cloud's custom table is the rule for its rows on a linked Mac; the older-cloud notice, preset confirmation and 80-column rows restored
+- The wrapped scope sentence is dimmed once, so no escape code is nested
+- The screen names what really holds a cloud's rows back (this Mac's earlier key, never the cloud's inert ones); status prints the cells whenever it says custom
+- The cloud notice follows the router's own rules: a custom cloud's cell, this Mac's earlier key only in the one-account mode, an older cloud's own key; no key it cannot change is offered
+- The scope sentence fits two lines, so the controls stay on an 80x24 screen
+
+## [1.24.156] - 2026-12-21
+
+### Changed
+
+- Stage 2b editable move-over table, owned limits and order switches (unverified)
+- Fix the first rented run's 14 failures (tests and one measurement bug)
+- Fix the ordered-choice and preset-menu tests
+- Fix the review's verified findings (router, terminal, owned limits, measurement)
+- Drop an unused binding the linter refused
+
+### Fixed
+
+- The routing panel's legend and hint fit 80 columns whole
+- Count a Claude account with no five-hour window as having room by its weekly usage
+
 ## [1.24.155] - 2026-12-21
 
 ### Fixed

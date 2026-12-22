@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { TUI, __tuiTest } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
 import { describeRoutingSettings, readReportedSettings, crossProviderTable, PROVIDERS } from '../src/routing-settings.js';
+import { newInstallMoveTable, presetMoveTable } from '../src/move-table.js';
 
 const { strip } = __tuiTest;
 const HOUR = 3_600_000;
@@ -160,7 +161,8 @@ test('a Claude row with no 5-hour reading says its pause point is not in force',
 test('a Never cell that leaves accounts idle while chats wait gets a notice naming the key', () => {
   const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky' });
   Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
-  // g2 stands for an account on the cloud (a mirror row of a reachable link).
+  // g2 stands for an account on the cloud (a mirror row of a reachable link). The cloud is an
+  // older install with no table: its rows on this pool follow this pool's earlier g key.
   const link = { name: 'team', lastOkAt: Date.now(), status: new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' }).getStatus() };
   am.poolLinks = [link];
   am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
@@ -176,10 +178,74 @@ test('a Never cell that leaves accounts idle while chats wait gets a notice nami
   assert.deepEqual(tui._unusedCapacityNotices(), [], 'no idle GLM account: no notice');
   am.accounts[1].inFlight = 0; am.accounts[2]._remoteInflightCount = 0;
   am.setClaudeFallbackForProvider('zai', 'when-exhausted');
-  const after = tui._unusedCapacityNotices();
-  assert.ok(!after.some(n => n.startsWith('Claude → GLM')), 'When out: this pool\'s setting is not holding GLM back');
-  assert.deepEqual(after, ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud'], 'the cloud still bars it for the requests it serves');
+  // This pool lets the move through; the older cloud in the same mode refuses it on its own key.
+  assert.deepEqual(tui._unusedCapacityNotices(), ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud'],
+    'an older cloud with no table bars the move itself (as before this release)');
   am.queueState.waiting.length = 0;
+});
+
+test('a Mac outside the one-account mode never blames its earlier key: the router does not read it there', () => {
+  for (const mode of ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi']) {
+    const cloudPool = new AccountManager([oauth('c1')], 0.9, { routingMode: 'balance' });
+    const link = { name: 'team', lastOkAt: Date.now(), status: cloudPool.getStatus() };
+    const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: mode, crossProviderFallbackPolicy: 'never' });
+    Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
+    am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
+    am.poolLinks = [link];
+    am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+    assert.ok(!tuiFor(am)._unusedCapacityNotices().some(n => n.includes('barred here')), `${mode}: the cloud's rows move, nothing bars them`);
+  }
+});
+
+test('a cloud on a new install\'s default table is not reported as Never: its inert keys are never read', () => {
+  // The cloud is a new install: sticky, the default table (Claude → GLM When out), and g/k keys that
+  // still read never. Reading those keys would send the owner to change a setting that is not Never.
+  const cloudPool = new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' });
+  cloudPool.scheduler.moveTable = { version: 1, from: 'sticky', cells: newInstallMoveTable().cells };
+  cloudPool.scheduler.moveTableDefaults = 1;
+  const link = { name: 'team', lastOkAt: Date.now(), status: cloudPool.getStatus() };
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } });
+  Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
+  am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
+  am.poolLinks = [link];
+  const tui = tuiFor(am);
+  am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } }, { queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  assert.deepEqual(tui._unusedCapacityNotices(), [], 'nobody holds GLM back: this pool says When out, and the cloud\'s rows follow that');
+});
+
+test('when this Mac\'s table lets a move through but its earlier key still bars a cloud\'s rows, the notice names that key', () => {
+  // A Mac that saved a table (its rows follow the table) beside a cloud with no table of its own
+  // (its rows on this Mac follow the earlier g key, never here, which the table hid).
+  const cloudPool = new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' });
+  const link = { name: 'team', lastOkAt: Date.now(), status: cloudPool.getStatus() };
+  const cells = presetMoveTable('sticky'); cells.claude.zai = 'anytime';
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  am.scheduler.moveTable = { version: 1, from: 'sticky', cells };
+  Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
+  am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
+  am.poolLinks = [link];
+  const tui = tuiFor(am);
+  am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } }, { queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  const notices = tui._unusedCapacityNotices();
+  assert.equal(notices.length, 1, `one notice, for the cloud's rows only: ${JSON.stringify(notices)}`);
+  assert.equal(notices[0], "team cloud: 1 GLM idle, barred here · edit the cloud's table",
+    'it says what holds them (this Mac) and the one reachable thing that opens them (the cloud editing its table)');
+  assert.ok(!/\bg\b.*changes/.test(notices[0]), 'it does not offer g: g edits this Mac\'s table, which these rows do not follow');
+});
+
+test('a cloud with an EDITED table decides its own rows: its Never cell is reported, set on the cloud', () => {
+  const cells = newInstallMoveTable().cells; cells.claude.zai = 'never';
+  const cloudPool = new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' });
+  cloudPool.scheduler.moveTable = { version: 1, from: 'sticky', cells };
+  const link = { name: 'team', lastOkAt: Date.now(), status: cloudPool.getStatus() };
+  assert.equal(link.status.routingSettings.mode.value, 'custom');
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' }, kimi: { claudeFallback: 'when-exhausted' } } });
+  Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
+  am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
+  am.poolLinks = [link];
+  const tui = tuiFor(am);
+  am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } }, { queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  assert.deepEqual(tui._unusedCapacityNotices(), ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud']);
 });
 
 test('maxpool status names each routing setting\'s source; an older pool shows only its switch point', async () => {

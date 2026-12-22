@@ -354,9 +354,12 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
-### 2026-12-21 · #18 — Maxbar goes back from a hotspot with no internet
+### 2026-12-21 · #19 — Maxbar goes back from a hotspot with no internet
 
 On 2026-12-21 Maxbar moved a Mac from its Wi-Fi to the hotspot after four failed checks (about 1.5 minutes). The hotspot had no internet either, and the Wi-Fi's 10-minute retry delay then kept the Mac on the dead hotspot until it was switched back by hand. The rule dates from 2026-11-19, so this is not a regression. Now a connected Wi-Fi needs eight failed checks (about 2 minutes) before Maxbar leaves it. Hotspot and no-link thresholds are unchanged. When the hotspot Maxbar dialed fails its first two checks too, Maxbar goes back to the Wi-Fi it left, setting aside that Wi-Fi's retry delay for that search. If the Wi-Fi is not heard, it keeps looking for up to 10 minutes from the dial while the usual hotspot redial continues. Back on the Wi-Fi, the hotspot is not dialed again from it within those 10 minutes, unless internet returns. A hotspot that had internet, a hand-chosen or other phone, an opened lid, Auto-join off, a renamed hotspot and Location access off all keep the ordinary rules. `tools/maxbar/test_watchdog.py` replays the real poll, search and dial code against a scripted radio; it fails on the previous build.
+### 2026-12-21 · #18 — A Claude peer with no five-hour window has room by its weekly
+
+The reset hold (keep a banked weekly reset while two other accounts have room) counted a Claude peer only with a five-hour reading. Since Anthropic stopped sending that window, no Claude peer counted and every reset was spent at the weekly wall. A peer whose quota says `fiveHourAbsent` and holds no 5h reading is now judged by its weekly room, as a Codex peer with no five-hour window already was. Every other hold rule is unchanged.
 
 ### 2026-12-21 · #17 — Claude rows Anthropic reports no five-hour window for
 
