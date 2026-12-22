@@ -289,32 +289,34 @@ do {
     do {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var b = WiFiBenches()
-        b.bench(home, kind: .failed, now: start)
+        b.bench(home, kind: .failed, now: start, noInternet: true)
         check(b.retryableFromDeadPhone(home, now: start.addingTimeInterval(1)), "a Wi-Fi paused for having no internet is tried again from a dead phone")
         check(!b.retryableFromDeadPhone(home, now: start.addingTimeInterval(600)), "not once its pause has run out: nothing to lift")
         check(!b.retryableFromDeadPhone(car, now: start), "a Wi-Fi with no pause is nothing special")
         b.bench(home, kind: .refused, now: start.addingTimeInterval(60))
         check(!b.retryableFromDeadPhone(home, now: start.addingTimeInterval(60 + 44)), "a Wi-Fi macOS just refused waits its short pause")
-        b.bench(home, kind: .failed, now: start.addingTimeInterval(60))
+        b.bench(home, kind: .failed, now: start.addingTimeInterval(60), noInternet: true)
         check(!b.retryableFromDeadPhone(home, now: start.addingTimeInterval(60 + 44)),
               "a no-internet failure behind a running refusal does not lift that refusal")
         check(b.benched(home, now: start.addingTimeInterval(1259)) != nil && b.benched(home, now: start.addingTimeInterval(1260)) == nil,
               "and that second no-internet failure still backs off for 20 min")
+        b.bench(car, kind: .failed, now: start)
+        check(!b.retryableFromDeadPhone(car, now: start.addingTimeInterval(1)), "a Wi-Fi whose join failed for another reason waits its pause")
     }
     // The hold: back on a Wi-Fi from a dead phone, the phone is not dialed from it for 10 minutes.
-    let dialed = Date(timeIntervalSince1970: 1_800_000_000), soon = dialed.addingTimeInterval(30)
-    let hold = PhoneFallback(leftFor: home, dialedAt: dialed)
+    let returned = Date(timeIntervalSince1970: 1_800_000_000), soon = returned.addingTimeInterval(30)
+    let hold = PhoneHold(wifi: home, since: returned)
     var elsewhere = atHome
     applyLinkNames(&elsewhere, associatedName: car)
-    check(hold.until == dialed.addingTimeInterval(600), "the hold lasts 10 minutes from the dial")
-    check(phoneFallbackHold(hold, online: false, path: atHome, now: soon),
+    check(hold.until == returned.addingTimeInterval(600), "the hold lasts 10 minutes from the return")
+    check(phoneHeldOff(hold, online: false, path: atHome, now: soon),
           "back on the Wi-Fi it went to, a dead link does not send the Mac to the phone again")
-    check(!phoneFallbackHold(hold, online: false, path: atHome, now: hold.until), "the hold ends at its 10 minutes")
-    check(!phoneFallbackHold(hold, online: true, path: atHome, now: soon), "internet over the Wi-Fi itself ends the hold")
-    check(!phoneFallbackHold(hold, online: false, path: elsewhere, now: soon), "on another network the ordinary outage rules apply")
-    check(!phoneFallbackHold(hold, online: false, path: ownPhone, now: soon), "on the phone the hold does not apply")
-    check(!phoneFallbackHold(nil, online: false, path: atHome, now: soon), "no hold recorded: ordinary rules")
-    check(!phoneFallbackHold(hold, online: false, path: nil, now: soon), "an unreadable link holds nothing")
+    check(!phoneHeldOff(hold, online: false, path: atHome, now: hold.until), "the hold ends at its 10 minutes")
+    check(!phoneHeldOff(hold, online: true, path: atHome, now: soon), "internet over the Wi-Fi itself ends the hold")
+    check(!phoneHeldOff(hold, online: false, path: elsewhere, now: soon), "on another network the ordinary outage rules apply")
+    check(!phoneHeldOff(hold, online: false, path: ownPhone, now: soon), "on the phone the hold does not apply")
+    check(!phoneHeldOff(nil, online: false, path: atHome, now: soon), "no hold recorded: ordinary rules")
+    check(!phoneHeldOff(hold, online: false, path: nil, now: soon), "an unreadable link holds nothing")
     g.observe(before: lost, after: lost, online: false)
     check(!g.due, "one disconnected poll is insufficient")
     g.observe(before: lost, after: lost, online: false)

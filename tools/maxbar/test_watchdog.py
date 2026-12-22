@@ -33,7 +33,7 @@ def controller(src):
     func choosePhone() { handJoined = true }
     func busy() { manualJoining = true }
     func turnAutoJoinOff() { autoJoin = false; forgetPhoneFallback() }
-    func lidOpened() { forgivePhoneFallback() }
+    func lidOpened() { forgivePhoneFallback(); lookForWiFiNow = true }
     func cooling(_ name: String) -> Bool { benches.benched(name, now: radio.now) != nil }
     func tick(_ count: Int = 1) async {
         for _ in 0..<count { radio.now += kPollSeconds; await poll() }
@@ -50,6 +50,8 @@ final class Radio: @unchecked Sendable {
     var visible = [home], excluded: [String] = [], requests: [String] = []
     var onScan: (@Sendable () -> Void)?
     var onRescan: (@Sendable () -> Void)?
+    var worksOn: String?   // the one network with internet
+    var connected: Bool { online || (name != nil && name == worksOn) }
     var acceptPhone = true, acceptWiFi = true, searches = 0
     var refuseWiFi = false, lidOpenedDuringDial = false, noAddress = false, events: [String] = []
 }
@@ -65,8 +67,8 @@ func wifiPath() -> WiFiPath? {
     return p
 }
 func sleepDisabled() -> Bool? { radio.awake }
-func internetReachable() -> Bool { radio.online }
-func internetProbe() -> (online: Bool, localAddress: String?) { (radio.online, "192.0.2.4") }
+func internetReachable() -> Bool { radio.connected }
+func internetProbe() -> (online: Bool, localAddress: String?) { (radio.connected, "192.0.2.4") }
 func surveyKnownWiFi(authorized: Bool) -> WiFiSurvey {
     radio.onScan?()
     radio.searches += 1
@@ -142,8 +144,8 @@ let d = await start(8)
 let searchesBefore = radio.searches
 await d.tick(5)   // dial, two dead-phone checks, back on the Wi-Fi, its trial begins
 check(radio.requests == [phone, home], "the Mac is back on the Wi-Fi it left")
-await d.tick(30)  // 450 s: inside the hold, which runs 10 minutes from the dial
-check(radio.requests == [phone, home], "no redial within 10 minutes of the dial")
+await d.tick(30)  // 450 s: inside the hold, which runs 10 minutes from the return
+check(radio.requests == [phone, home], "no redial within 10 minutes of the return")
 check(radio.searches - searchesBefore <= 12, "a hold searches after a full wait, not every poll")
 await d.tick(16)
 check(radio.requests == [phone, home, phone, home] && radio.name == home,
@@ -165,14 +167,12 @@ await q.tick(6)
 check(radio.requests == [phone, home], "and with Auto-join back on, the next ordinary look goes to the Wi-Fi")
 let r = await start(8)
 radio.visible = []
-let searchesAtDial = radio.searches
 await r.tick(8)
 check(radio.requests.filter { $0 == phone }.count == 2, "with the Wi-Fi out of range the dead phone is still redialed")
 // Only Maxbar's own first dial earns the early look; a redial of the dead phone does not.
 let firstRedialSearches = radio.searches
 await r.tick(2)
 check(radio.searches == firstRedialSearches, "a redial of the dead phone does not earn another early look")
-check(radio.searches - searchesAtDial == 3, "on a dead phone one poll runs one search: an early look, then one per four checks")
 radio.visible = [home]
 radio.refuseWiFi = true
 await r.tick(40)
@@ -245,12 +245,12 @@ let w = await start(8)
 radio.noAddress = true
 await w.tick(2)   // two polls with the hotspot associated but no address yet
 radio.noAddress = false
-await w.tick(4)
+await w.tick(2)   // the early look, before the ordinary fourth check
 check(radio.requests.prefix(2) == [phone, home], "a phone link with no address yet keeps the retry")
 let x = await start(8)
 radio.name = nil
-await x.tick(3)
-await x.tick(3)
+await x.tick(3)   // no link: redialed at the second check, then one dead-phone check
+await x.tick()    // the early look
 check(radio.requests.prefix(3) == [phone, phone, home], "a dropped phone link keeps the retry")
 let y = await start(10)
 radio.name = nil
@@ -265,7 +265,7 @@ radio.name = other
 await z.tick(1)
 check(radio.requests == [phone], "a network picked by hand meanwhile is left alone")
 radio.name = phone
-await z.tick(1)   // the second check, where the early look would have been
+await z.tick(2)   // the second check, where the early look would have been
 check(radio.requests == [phone], "another network picked meanwhile ends the early return")
 await z.tick(2)   // the fourth check: the ordinary look
 check(radio.requests == [phone, home], "the ordinary search still tries the paused Wi-Fi")
@@ -274,8 +274,43 @@ radio.lidOpenedDuringDial = true
 dialHook = { u.lidOpened() }
 await u.tick()
 radio.lidOpenedDuringDial = false
-await u.tick(3)
-check(radio.requests == [phone], "a lid opened during the dial leaves the ordinary rules in charge")
+await u.tick()
+check(radio.requests == [phone, home], "a lid opened during the dial gets its look at the next check")
+let l = await start()
+radio.name = phone
+await l.tick()
+check(radio.requests.isEmpty, "one failed check on a phone moves nothing")
+l.lidOpened()
+await l.tick()
+check(radio.requests == [home], "opening the lid on a dead phone looks for Wi-Fi at the next check")
+let m = await start(7)
+radio.name = phone
+await m.tick(3)
+check(radio.requests.isEmpty, "a phone reached after Wi-Fi failures gets its own four checks")
+await m.tick()
+check(radio.requests == [home], "and then the ordinary search runs")
+let n = await start(8)
+radio.visible = []
+await n.tick(44)   // 11 minutes away from the Wi-Fi
+radio.visible = [home]
+await n.tick(5)
+let dialsAtReturn = radio.requests.filter { $0 == phone }.count
+await n.tick(25)
+check(radio.name == home && radio.requests.filter { $0 == phone }.count == dialsAtReturn,
+      "a late return gets the full 10 minutes too")
+let o = await start(8)
+radio.acceptWiFi = false
+await o.tick(20)
+check(radio.requests.filter { $0 == home }.count == 1, "a join that fails outright waits its pause, dead phone or not")
+let j = await start(10)
+radio.visible = [home, other]
+radio.worksOn = other
+await j.tick(8)
+check(radio.requests == [phone, home, other] && radio.name == other, "during the hold a working saved Wi-Fi is still found")
+let k = await start(10)
+radio.visible = [home, other]
+await k.tick(30)
+check(radio.requests == [phone, home, other], "the hold follows the Mac onto another dead Wi-Fi")
 
 let h = await start()
 radio.name = nil; radio.visible = []
