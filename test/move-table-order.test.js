@@ -458,21 +458,28 @@ test('the drawn table agrees with the router\'s own decisions, in every mode and
 });
 
 test('a cloud with an edited table has that table applied to its rows on a Mac with no table of its own', () => {
-  // The cloud set Claude → GLM to When out (edited from its sticky default): it reports custom.
-  const cells = presetMoveTable('sticky'); cells.claude.zai = 'when-out';
-  const status = { routingSettings: { version: 1, mode: { value: 'custom', source: 'local' },
-    claudeToGlm: { value: 'never', source: 'default' }, claudeToKimi: { value: 'never', source: 'default' },
-    moveTable: { value: { version: 1, from: 'sticky', cells }, source: 'local' } } };
+  // The cloud, as it really is: a pool that edited Claude → GLM to When out, reporting its own status.
+  const cloudCells = presetMoveTable('sticky'); cloudCells.claude.zai = 'when-out';
+  const cloudPool = new AccountManager([oauth('c-claude'), glm('g-cloud')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  cloudPool.scheduler.moveTable = { version: 1, from: 'sticky', cells: cloudCells };
+  const status = cloudPool.getStatus();
+  assert.equal(status.routingSettings.mode.value, 'custom', 'precondition: the cloud reports an edited table');
+  // The Mac: its own Claude account, the cloud's GLM row as a mirror, no table of its own.
+  // A mirror is a row of this pool marked after construction (the link adds its rows to a live
+  // pool; the constructor keeps no `remote` field), as the other link tests do it.
+  const am = new AccountManager([oauth('a1'), glm('g-cloud')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
   const link = { lastOkAt: Date.now() };
   link.status = status;
-  const cloud = { ...glm('g-cloud'), remote: { link, remoteName: 'g-cloud', linkName: 'team' } };
-  const am = new AccountManager([oauth('a1'), cloud], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  const cloud = am.accounts[1];
+  // Every field the link sets on a mirror (account-manager, the link's row sync): no key of
+  // its own, the cloud's quota readings, the link it belongs to.
+  Object.assign(cloud, { remote: { linkName: 'team', remoteName: 'g-cloud', url: 'http://127.0.0.1:9', key: 'k', link },
+    credential: null, refreshToken: null, accountUuid: null, remoteUuid: null });
   ready(am);
-  const ri = { sessionKey: 'chat', affinityKey: 'chat:h', profile: 'all', path: '/v1/messages', model: 'claude-opus-5-5', now: Date.now() };
-  assert.ok(am._movePolicy(cloud), 'precondition: the cloud reports an edited table and the Mac reads it');
-  assert.equal(turn(am), 'claude', 'Claude has room: When out keeps the chat on Claude');
+  assert.ok(cloud.remote, 'precondition: the GLM row is a cloud mirror');
+  assert.ok(am._movePolicy(cloud)?.edited?.has('claude>zai'), "precondition: the Mac reads the cloud's edited cell");
+  assert.equal(turn(am), 'claude', 'Claude has room on the Mac: When out keeps the chat on Claude');
   spent(am, 'claude');
-  assert.equal(quiet(() => am._isAvailable(cloud, { allowWeeklyReserve: true })), true, 'precondition: the cloud GLM row is otherwise usable');
-  assert.equal(am._matchesRequest(cloud, 'all', ri), true, 'with Claude out, the table lets the chat move to the cloud GLM row');
-  assert.equal(turn(am), 'zai', "the cloud's own table lets the chat move to its GLM row When out");
+  assert.equal(turn(am), 'zai', "with Claude out, the cloud's own table lets the chat move to its GLM row");
 });
+
