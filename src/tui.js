@@ -2319,7 +2319,7 @@ export class TUI {
           st.view = 'main';
           const apply = () => this._savePreset(id);
           // Replacing the default table asks too: a preset deletes it (r brings it back on a new install).
-          if (this._tableEdited()) {
+          if (this._tableEdited() && this.am.scheduler.moveTable || this._defaultTable()) {
             const fresh = this._newInstall();
             this._confirm(`Replace ${this._defaultTable() ? 'this install\'s default table' : 'your edited table'} with ${this._routingModeDef(id).label}?`,
               fresh ? 'The preset replaces the table; r brings the default table back.'
@@ -3187,7 +3187,8 @@ export class TUI {
         const r = readReportedSettings(link.status);
         // Only a cloud with an EDITED table decides its rows (it reports custom); with none,
         // this pool's own rules above already describe what happens to its cloud rows.
-        const cloudCell = r?.mode?.value === 'custom' ? (to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) : null;
+        const cloudCell = r?.mode?.value === 'custom' ? (to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi)
+          : r?.mode?.value === 'sticky' ? (to === 'zai' ? r.claudeToGlm?.value : r.claudeToKimi?.value) : null;
         const theirs = room.filter(a => a.remote?.link === link).length;
         if (cloudCell === 'never' && theirs) {
           out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);

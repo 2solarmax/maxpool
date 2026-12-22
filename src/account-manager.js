@@ -5589,12 +5589,14 @@ export class AccountManager {
     if (!status || typeof status !== 'object') return null;
     this._reportedPolicies ??= new WeakMap();
     if (!this._reportedPolicies.has(status)) {
+      // `custom` is the serving pool's own word that ITS router applies this table
+      // (routing-settings.js), so every cell of it is the rule for its rows here. This pool
+      // does not re-derive "which cells are edits": the other pool may edit against a starting
+      // table this pool cannot see (a new install's default), and a cell it set to Never would
+      // then be missed (council, final round 2026-12-22).
       const r = readReportedSettings(status);
       const t = r?.mode?.value === 'custom' ? r.moveTable : null;
-      const fb = (x) => (x?.value === 'never' || x?.value === 'when-exhausted' || x?.value === 'always' ? x.value : 'never');
-      const preset = t?.from ? presetMoveTable(t.from, fb(r.claudeToGlm), fb(r.claudeToKimi),
-        r.chatgptSessions?.value === 'same-provider' ? 'same-provider' : undefined) : null;
-      this._reportedPolicies.set(status, t && preset && !sameCells(t.cells, preset) ? withEdits(t, preset) : null);
+      this._reportedPolicies.set(status, t ? withEdits(t, null) : null);
     }
     return this._reportedPolicies.get(status);
   }

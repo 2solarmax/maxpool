@@ -745,10 +745,14 @@ test('(3) the notice reads the cells the panel draws, and a cloud\'s custom tabl
 test('(4) one scope line under the table and one under the pause point; each cloud\'s mode or custom is named', () => {
   const t = terminal();
   const screen = t.frame();
-  const scope = screen.split('\n').filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud's edited table/.test(l));
-  assert.equal(scope.length, 1, 'under the table, once (the one under t is on the pause-point list):\n' + screen);
+  const plain = screen.split('\n').map(l => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  // The sentence wraps over a few lines: it starts once under the table, and its last words are all there.
+  assert.equal(plain.filter(l => /Applies to this Mac's accounts\. Cloud accounts follow the cloud's edited/.test(l)).length, 1,
+    'under the table, once (the one under t is on the pause-point list):\n' + screen);
+  assert.ok(plain.some(l => /Claude → Kimi apply to them\.$/.test(l)), 'the sentence ends whole, never cut:\n' + screen);
   // The whole sentence fits 80 columns: it wraps, it is never cut.
-  for (const l of screen.split('\n')) assert.ok(l.replace(/\x1b\[[0-9;]*m/g, '').length <= 80, `a line over 80 columns: ${JSON.stringify(l)}`);
+  for (const l of plain) assert.ok(l.length <= 80, `a line over 80 columns: ${JSON.stringify(l)}`);
+  assert.ok(!plain.some(l => /no peak ho$/.test(l)), 'no row is cut mid-word');
   const pos = screen.split('\n');
   assert.ok(pos.findIndex(l => /Applies to this Mac's/.test(l)) > pos.findIndex(l => /^ +ChatGPT /.test(l)), 'it sits under the table');
   t.key('t');
@@ -1018,7 +1022,7 @@ test('(B2) maxpool status prints Claude → GLM and Claude → Kimi from the rep
   assert.equal(status.routingSettings.claudeToGlm.value, 'never');
   const lines = routingSettingsStatusLines(status);
   assert.equal(lines[0], 'Routing mode:   One account per session · default table (default)');
-  assert.equal(lines[1], 'Claude → GLM:   When out (local)');
+  assert.equal(lines[1], 'Claude → GLM:   When out (default)');
   assert.equal(lines[2], 'Claude → Kimi:  When out (local)');
   const custom = new AccountManager([], 0.9, { routingMode: 'prefer-kimi', crossProviderFallbackPolicy: 'never' });
   custom.scheduler.moveTable = { version: 1, from: 'prefer-kimi', cells: withCell(balance(), 'claude', 'zai', 'anytime') };
@@ -1034,7 +1038,7 @@ test('(C) a new install reports its default table and an honest mode, so a linke
   const dflt = describeRoutingSettings(new AccountManager([], 0.9, { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 }), {});
   assert.equal(dflt.mode.value, 'sticky', 'the mode is honest');
   assert.equal(dflt.defaultTable, true, 'and flags the default table');
-  assert.equal(dflt.moveTable.source, 'local', 'a saved table is this pool\'s setting, reported for a linked Mac');
+  assert.equal(dflt.moveTable.source, 'default', 'the default table is the shipped choice; nobody set it');
   assert.deepEqual(dflt.moveTable.value.cells, newInstallMoveTable().cells);
   const edited = describeRoutingSettings(new AccountManager([], 0.9, { routingMode: 'balance',
     moveTable: { version: 1, from: 'balance', cells: withCell(balance(), 'claude', 'zai', 'never') } }), {});

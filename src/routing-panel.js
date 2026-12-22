@@ -181,7 +181,9 @@ export function controlLines(ctx) {
   const capPart = pk.cap === 0
     ? `${bold('c')} ${yellow('No requests during peak hours')}`
     : `${bold('c')} back of queue from ${cyan(share)}`;
-  out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${capPart}${tag('peak')}${pk.windows ? '' : dim('  · no peak hours set')}`);
+  // Every word fits 80 columns: no "peak hours set" note on the row (the provider has none
+  // when d and c read as shipped and no window is in force; the help under the row says it).
+  out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${capPart}${tag('peak')}`);
   const on = SWITCHES.filter(sw => ctx.switches?.[sw.id]).length;
   out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}${tag('switches')}`);
   out.push(` ${bold('p')} Pin  ${ctx.pin ? `${cyan(ctx.pin.account)} ${dim('· a unpin')}` : dim('no account pinned · choose one, then how long')}`);
