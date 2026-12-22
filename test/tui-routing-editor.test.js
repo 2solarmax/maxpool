@@ -758,7 +758,7 @@ test('(4) one scope line under the table and one under the pause point; each clo
   for (const l of plain) assert.ok(l.length <= 80, `a line over 80 columns: ${JSON.stringify(l)}`);
   assert.ok(!plain.some(l => /no peak ho$/.test(l)), 'no row is cut mid-word');
   const pos = screen.split('\n');
-  assert.ok(pos.findIndex(l => /Applies to this Mac's/.test(l)) > pos.findIndex(l => /^ +ChatGPT /.test(l)), 'it sits under the table');
+  assert.ok(plain.findIndex(l => /For this Mac's accounts/.test(l)) > plain.findIndex(l => /^ +ChatGPT /.test(l)), 'it sits under the table');
   t.key('t');
   assert.match(t.frame().replace(/\x1b\[[0-9;]*m/g, ''), /For this Mac's accounts/, 'under the pause point');
   const team = new AccountManager([oauth('c1')], 0.9, { routingMode: 'prefer-claude' }).getStatus();
