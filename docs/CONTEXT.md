@@ -354,9 +354,13 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
-### 2026-12-23 · #21 — Maxbar mutes sound at night
+### 2026-12-23 · #22 — Maxbar mutes sound at night
 
 Notifications kept waking people beside an awake Mac. Maxbar can now mute every output between two times of day and restore only what it muted. It mutes when the night starts and when the screen is locked; between those, a hand unmute or newly connected headphones are left alone. Muting is off by default. What Maxbar has to restore is saved before anything is muted, so a restart does not lose it.
+
+### 2026-12-23 · #21 — A busy Claude peer's room is read from its own replies
+
+The reset hold trusted only the background usage check (5 minutes or newer). That endpoint is rate-limited per address, so checks can fall 7–8 minutes apart, and peers that were serving with plenty of weekly room stopped counting: a held reset was then spent. A Claude reply carries the same weekly number, so it now counts as the reading (`quota.weeklyHeaderAt`, same 5 minutes). An account with a five-hour window needs that number from a reply too. The last check must still be under 30 minutes old, because only the check reads the per-model limits. Two roomy accounts per held wall, and every other hold rule, are unchanged.
 
 ### 2026-12-23 · #20 — Maxbar goes back from a hotspot with no internet
 
