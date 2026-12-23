@@ -163,37 +163,68 @@ test('at 80x24 with cache data, a pin, a link and a notice, every control and th
   assert.doesNotMatch(screen, /Cache misses/);
 });
 
-test('at 80x24 no mix of header lines, notices and extra lines cuts a control off', () => {
-  const CONTROLS = [/^ Mode /m, /^ {3}Claude /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m, /^ s Order of choice/m,
-    /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m, /Enter change.*Esc Back/];
-  for (let mix = 0; mix < 64; mix++) {
-    const [pin, parked, peak, link, caps, misses] = [1, 2, 4, 8, 16, 32].map(bit => Boolean(mix & bit));
-    const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: peak ? { zai: PEAK } : {} },
-      accounts: [oauth('a1', caps ? { capUtilization: 0.75 } : {}), glm('g1')], routing: pin ? { mode: 'preferred', preferredAccount: 'a1' } : {} });
-    if (pin) t.am.setRoutingMode('preferred', 'a1');
-    if (link) t.am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status: new AccountManager([oauth('c1')], 0.95).getStatus(), lastOkAt: Date.now(), lastError: null }];
-    if (misses) serve(t.am, 'a1', { in: 1000, cr: 90_000, cc: 0, out: 10 });
-    Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
-    if (parked) t.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+test('at 80x24 every control and the first notice stay, whatever else the screen has to say', () => {
+  const STAYS = [/^ Mode /m, /^ {3}Claude /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m, /^ s Order of choice/m,
+    /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m];
+  const NAMES = ['pin', 'parked', 'peak', 'link', 'down', 'caps', 'misses', 'update', 'throttle', 'error'];
+  for (let mix = 0; mix < 2 ** NAMES.length; mix++) {
+    const on = Object.fromEntries(NAMES.map((n, i) => [n, Boolean(mix & (1 << i))]));
+    const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: on.peak ? { zai: PEAK } : {} },
+      accounts: [oauth('a1', on.caps ? { capUtilization: 0.75 } : {}), glm('g1'), kimi('k1')], routing: on.pin ? { mode: 'preferred', preferredAccount: 'a1' } : {} });
+    if (on.pin) t.am.setRoutingMode('preferred', 'a1');
+    const status = new AccountManager([oauth('c1')], 0.95).getStatus();
+    t.am.poolLinks = [];
+    if (on.link) t.am.poolLinks.push({ name: 'team', url: 'http://127.0.0.1:9', status, lastOkAt: Date.now(), lastError: null });
+    if (on.down) t.am.poolLinks.push({ name: 'down', url: 'http://127.0.0.1:8', status: null, lastOkAt: null, lastError: 'refused' });
+    if (on.misses) serve(t.am, 'a1', { in: 1000, cr: 90_000, cc: 0, out: 10 });
+    if (on.update) t.am.versionInfo = { current: '1.0.0', latest: '1.0.1', hasUpdate: true };
+    if (on.throttle) t.am.upstreamThrottle.until = Date.now() + 60_000;
+    if (on.error) t.tui._panel.notice = 'Not saved: fixture disk full';
+    for (const a of t.am.accounts.slice(1)) Object.assign(a.quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+    if (on.parked) t.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
     const screen = t.frame();
-    const name = JSON.stringify({ pin, parked, peak, link, caps, misses });
-    assert.equal(screen.split('\n').length, 24, name);
-    for (const c of CONTROLS) assert.match(screen, c, `${name}\n${screen}`);
-    if (pin) assert.match(screen, /^ Pinned to a1 /m, name);
-    if (parked) assert.match(screen, /Unused Claude → GLM Never/, `${name}\n${screen}`);
+    const why = `${NAMES.filter(n => on[n]).join(' ')}\n${screen}`;
+    const lines = screen.split('\n');
+    assert.equal(lines.length, 24, why);
+    assert.match(lines[23], /Enter change.*Esc Back/, why);
+    for (const c of STAYS) assert.match(screen, c, why);
+    if (on.pin) assert.match(screen, /^ Pinned to a1 /m, why);
+    if (on.error) assert.match(screen, /^ Not saved: fixture disk full$/m, why);
+    if (on.parked) assert.match(screen, /^ Unused Claude → GLM Never/m, why);
     // The scope sentence is whole or absent, never a part of it.
     const flat = screen.replace(/\s+/g, ' ');
-    assert.equal(flat.includes(APPLIES_TO.slice(0, 30)), flat.includes(APPLIES_TO), `${name}\n${screen}`);
+    assert.equal(flat.includes(APPLIES_TO.slice(0, 30)), flat.includes(APPLIES_TO), why);
   }
 });
 
-test('each linked cloud names its own pause point beside its mode', () => {
+test('a row the routing screen takes from the header is back on the normal screen, and is taken only when needed', () => {
   const t = terminal();
-  t.am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status: new AccountManager([oauth('c9')], 0.95).getStatus(), lastOkAt: Date.now(), lastError: null },
-    { name: 'old', url: 'http://127.0.0.1:8', status: { accounts: [] }, lastOkAt: Date.now(), lastError: null }];
-  const screen = t.frame({ H: 40 });
-  assert.match(screen, /^ {3}cloud team: .* · pause point 95%$/m, screen);
-  assert.match(screen, /^ {3}cloud old: settings not reported$/m, 'a pool that reports none claims none');
+  t.am.versionInfo = { current: '1.0.0', latest: '1.0.1', hasUpdate: true };
+  assert.match(t.frame({ H: 40 }), /Update available: v1\.0\.0/, 'room for everything');
+  t.key('esc');
+  assert.equal(t.tui.mode, 'normal');
+  assert.match(t.frame(), /Update available: v1\.0\.0/);
+});
+
+test('each linked cloud names the pause point its accounts are held to; a long name never shortens the number', () => {
+  const link = (name, status) => ({ name, url: 'http://127.0.0.1:9', status, lastOkAt: Date.now(), lastError: null });
+  const t = terminal();
+  const line = (name, status) => {
+    t.am.poolLinks = [link(name, status)];
+    return t.frame({ H: 40 }).split('\n').find(l => l.startsWith('   cloud '));
+  };
+  const fresh = { scheduler: { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 } };
+  for (const at of [0.95, 1]) {
+    const status = new AccountManager([oauth('c9')], at, fresh.scheduler).getStatus();
+    for (const name of ['team', 'thirteen-char', 'honestwriter-1', 'x'.repeat(20), 'y'.repeat(40)]) {
+      const shown = line(name, status);
+      assert.ok(shown.length <= 80, shown);
+      assert.match(shown, new RegExp(`: pause point ${at * 100}% · One account per session( · default table)?$`), shown);
+    }
+  }
+  assert.match(line('team', new AccountManager([oauth('c9')], 0.95, fresh.scheduler).getStatus()), / · default table$/, 'said when it fits');
+  assert.equal(line('old', { accounts: [], switchThreshold: 0.95 }), '   cloud old: pause point 95% · mode not reported', 'an older cloud: the figure the router uses');
+  assert.equal(line('older', { accounts: [] }), '   cloud older: settings not reported', 'none reported, none claimed');
 });
 
 test('larger terminals get the same screen plus the hint lines', () => {
@@ -649,7 +680,7 @@ test('the cloud\'s table is shown as cloud, one value, and no override is offere
   const { frame, am } = terminal();
   am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status: team, lastOkAt: Date.now(), lastError: null }];
   const screen = frame();
-  assert.match(screen, /cloud team: custom table/);
+  assert.match(screen, /cloud team: pause point 95% · custom table/);
   assert.doesNotMatch(screen, /override/i);
 });
 
@@ -853,7 +884,7 @@ test('(4) one scope line under the table and one under the pause point; each clo
   const u = terminal();
   u.am.poolLinks = [{ name: 'team', url: 'x', status: team, lastOkAt: 1 }, { name: 'east', url: 'x', status: custom, lastOkAt: 1 }];
   const withClouds = u.frame();
-  assert.match(withClouds, /cloud team: Prefer Claude/);
+  assert.match(withClouds, /cloud team: pause point \d+% · Prefer Claude/);
   assert.match(withClouds, /cloud east: custom table/);
 });
 

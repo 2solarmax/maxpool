@@ -95,7 +95,7 @@ test('the routing screen names each value\'s source, the team pool\'s values and
   for (const l of text.slice(text.indexOf(' Mode  ')).split('\n')) assert.ok(l.length <= 80, `fits 80 columns: "${l}" (${l.length})`);
   assert.match(text, /^ Mode {2}One account per session · default · m presets · r restore$/m);
   assert.match(text, /t Pause point {2}Claude and ChatGPT 90% · default/);
-  assert.match(text, /^ {3}cloud team: One account per session · pause point 95%$/m);
+  assert.match(text, /^ {3}cloud team: pause point 95% · One account per session$/m);
   assert.match(text, /^ {3}cloud old: settings not reported$/m);
   assert.match(text, /^ {3}cloud new: connecting$/m, 'a link not polled yet is not blamed on a version');
   assert.match(text, /Where a chat may move/);

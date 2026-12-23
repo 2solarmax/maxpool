@@ -19,6 +19,7 @@ import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manage
 import { readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
 import { DEFAULT_PEAK_CAP } from './peak-window.js';
+import { readCloudLimits } from './owned-limits.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
@@ -1279,8 +1280,9 @@ const MAX_COALESCED_KEYS = 4;
 export const PANEL_LEGEND = 'Never waits · When out: only once its own provider is out · Anytime: any turn';
 export const PANEL_HINT = 'Arrows move · Enter changes · g/k/o jump to a row';
 /** The line groups a short terminal gives up on the routing screen, first to last. The mode,
- *  the table, the pin banner, an error and the controls are in no group: they stay. */
-const PANEL_GIVES_WAY = ['misses', 'hint', 'legend', 'caps', 'scope', 'peakNote', 'cloud', 'unused'];
+ *  the table, the pin banner, an error, the first unused-capacity notice and the controls are
+ *  in no group: they stay. */
+const PANEL_GIVES_WAY = ['misses', 'hint', 'legend', 'caps', 'scope', 'peakNote', 'cloud', 'moreUnused'];
 
 export class TUI {
   constructor({ accountManager, config, saveConfig, syncAccounts, onQuotaRecheck, onQuit, onRestart, spawnDetached,
@@ -2504,25 +2506,29 @@ export class TUI {
     return sourceTag(this.am.scheduler && SWITCHES.some(sw => this.am.scheduler[sw.id]) ? 'local' : 'default');
   }
 
-  /** One dim line per linked cloud: its mode, or `custom table` when it holds an edited table. */
-  _cloudLines() {
+  /** One line per linked cloud: the pause point its accounts are held to here (read as the
+   *  router reads it, so an older cloud's is shown too), then its mode, or `custom table` when
+   *  it holds an edited table. The figure comes first: a cut end must never shorten a number. */
+  _cloudLines(W = 80) {
     const out = [];
     for (const link of this.am.poolLinks || []) {
       const r = readReportedSettings(link.status);
-      const name = clipText(cleanLabel(link.name), 20);
-      const what = !r?.mode ? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')
-        : r.mode.value === 'custom' ? 'custom table'
-          : `${this._routingModeDef(r.mode.value).label}${r.defaultTable ? dim(' · default table') : ''}`;
-      // Its accounts pause at its own point, not at the one in the row above.
-      const pause = r?.pausePoint?.value ? ` ${dim('· pause point')} ${Math.round(r.pausePoint.value * 100)}%` : '';
-      out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}${pause}`);
+      const pause = readCloudLimits(link.status).pausePoint;
+      const parts = [];
+      if (pause != null) parts.push(`${dim('pause point')} ${Math.round(pause * 100)}%`);
+      parts.push(!r?.mode ? dim(link.lastOkAt == null ? 'connecting' : pause != null ? 'mode not reported' : 'settings not reported')
+        : r.mode.value === 'custom' ? 'custom table' : this._routingModeDef(r.mode.value).label);
+      const line = `   ${cyan('cloud')} ${clipText(cleanLabel(link.name), 20)}${dim(':')} ${parts.join(dim(' · '))}`;
+      const tail = r?.mode && r.mode.value !== 'custom' && r.defaultTable ? dim(' · default table') : '';
+      out.push(vw(line + tail) <= W ? line + tail : line);
     }
     return out;
   }
 
-  /** The screen's body, at most `room` lines. The controls are the point of this screen: on a
-   *  short terminal the main view gives up whole groups of other lines first, in PANEL_GIVES_WAY
-   *  order, so no control is cut off without a sign (owner 2026-12-20: always whole). */
+  /** The screen's body. The controls are the point of this screen (owner 2026-12-20: always
+   *  whole): when it is longer than `room`, the main view gives up whole groups of other lines,
+   *  in PANEL_GIVES_WAY order. What is left may still be longer; _render then takes rows from
+   *  the header. */
   _renderPanelBody(W, H = 24, room = Infinity) {
     const listMax = Math.max(3, H - 16);
     const st = this._panel || (this._panel = createPanelState());
@@ -2544,14 +2550,14 @@ export class TUI {
     const finish = () => {
       let kept = out.map((line, i) => ({ line, name: group.get(i) }));
       for (const name of PANEL_GIVES_WAY) if (kept.length > room) kept = kept.filter(l => l.name !== name);
-      return kept.slice(0, room).map(l => truncLine(l.line, W));
+      return kept.map(l => truncLine(l.line, W));
     };
     switch (st.view) {
       case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
       case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, this._defaultTable() ? 'this install\'s default table' : edited ? 'your edited cells' : '')); break;
       case 'threshold':
         out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
-        out.push(...this._cloudLines());
+        out.push(...this._cloudLines(W));
         out.push(...wrap(APPLIES_TO));
         break;
       case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
@@ -2560,7 +2566,11 @@ export class TUI {
       case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
       default: {
         out.push(...tableLines(cells, st.cell));
-        try { add('unused', ...this._unusedCapacityNotices().map(n => ` ${yellow('Unused')} ${n}`)); } catch { /* display only */ }
+        try {
+          const [first, ...more] = this._unusedCapacityNotices().map(n => ` ${yellow('Unused')} ${n}`);
+          if (first) out.push(first);
+          add('moreUnused', ...more);
+        } catch { /* display only */ }
         add('scope', ...wrap(APPLIES_TO));
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
         for (const l of controlLines({
@@ -2569,7 +2579,7 @@ export class TUI {
           switches: this._panelSwitches(),
           peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
         })) { if (l === NO_PEAK_NOTE) add('peakNote', l); else out.push(l); }
-        add('cloud', ...this._cloudLines());
+        add('cloud', ...this._cloudLines(W));
         const caps = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
         if (caps.length) add('caps', ` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
         add('legend', ` ${dim(PANEL_LEGEND)}`);
@@ -3999,6 +4009,9 @@ export class TUI {
     }
 
     const lines = [];
+    // Header rows the routing screen may take on a short terminal, first to last: the normal
+    // screen shows every one of them.
+    const spare = [];
 
     // ── Header
     const v = this.am.versionInfo;
@@ -4043,6 +4056,7 @@ export class TUI {
       // kills. Auto-update ON: it applies itself; either way 'u' pulls + reloads in place.
       const how = this._autoUpdateOn() ? 'applying automatically · or press u now' : 'press u to update now';
       lines.push('  ' + yellow(`↑ Update available: v${v.current} → v${v.latest}`) + dim(`  ·  ${how}`));
+      spare.push(lines.at(-1));
     }
     // Routing header: name the mode. Under `preferred`, show the manual-preference line
     // (the 'p' key on the routing screen).
@@ -4132,7 +4146,9 @@ export class TUI {
     if (movesLine != null) lines.push(movesLine);
     const capacityLine = panelOpen ? null : this._capacityLine(W, efficiencyNow);
     if (capacityLine != null) lines.push(capacityLine);
-    lines.push(...this._cloudLinkLines(W));
+    const linkLines = this._cloudLinkLines(W);
+    lines.push(...linkLines);
+    spare.push(...linkLines);
     const queuedCount = this.am.queueState?.waiting?.length || 0;
     // Throttle and WAITING are different things and used to share one line labelled
     // "Anthropic upstream throttled" — so a request parked purely because every account
@@ -4144,6 +4160,7 @@ export class TUI {
       const remaining = throttle.until ? Math.max(0, Math.ceil((throttle.until - Date.now()) / 1000)) : 0;
       const state = throttle.probeInFlight ? 'probing recovery' : `retry in ${remaining}s`;
       lines.push(` ${yellow(' Anthropic upstream throttled')}  ${dim(state)}`);
+      spare.push(lines.at(-1));
     }
     if (queuedCount) {
       const oldest = Math.max(0, Date.now() - this.am.queueState.waiting[0].queuedAt);
@@ -4159,6 +4176,7 @@ export class TUI {
         }
       } catch { /* display-only; never let the oracle break the render */ }
       lines.push(` ${cyan(' Parked')} ${dim(`${queuedCount} request${queuedCount === 1 ? '' : 's'} held  oldest ${formatMs(oldest)}  ·  ${why}`)}`);
+      spare.push(lines.at(-1));
       try {
         if (!panelOpen) for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));   // the routing screen shows them once, itself
       } catch { /* display-only */ }
@@ -4167,8 +4185,10 @@ export class TUI {
     // ── Routing screen: dedicated and editable. No account list: the Accounts screen has it.
     if (panelOpen) {
       const confirming = this.mode === 'confirm';
-      const room = Math.max(0, H - lines.length - (confirming ? 3 : 2));
-      lines.push(...this._renderPanelBody(W, H, room));
+      const space = () => Math.max(0, H - lines.length - (confirming ? 3 : 2));
+      const body = this._renderPanelBody(W, H, space());
+      while (body.length > space() && spare.length) lines.splice(lines.indexOf(spare.shift()), 1);
+      lines.push(...body.slice(0, space()));
       while (lines.length < H - (confirming ? 3 : 2)) lines.push('');
       lines.push(' ' + dim('─'.repeat(W - 2)));
       if (confirming) lines.push(` ${this.confirmDetail}`);
