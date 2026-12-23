@@ -5383,9 +5383,10 @@ async function queueAndRetryInner(
   // nextRetryForRequest reports no finite recovery (all accounts genuinely gone), so
   // a real outage doesn't spin. Non-streaming requests get a shorter hold (no keepalive).
   if (cause === 'proxy') return false;
-  // A Claude-only call (the connector list) has already tried every Claude account by now, each
-  // for up to its first-byte limit. A linked pool's 503 arrives here as 'network' too.
-  if (cause === 'network' && requestInfo.claudeEndpoint) return false;
+  // A Claude-only call (the connector list) waits out a brief drop, but not after a silent
+  // account has already kept it longer than that wait. A linked pool's 503 is 'network' too.
+  if (cause === 'network' && requestInfo.claudeEndpoint
+    && Date.now() - (requestInfo.startedAt ?? 0) >= (queueConfig.countTokensMaxWaitMs ?? 8000)) return false;
   // A PINNED request (a linked pool chose one specific account here) never holds:
   // the caller owns failover across its whole pool, so answer fast and let it pick
   // the next-best account instead of parking the request on one busy account.

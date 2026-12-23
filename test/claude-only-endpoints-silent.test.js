@@ -9,6 +9,7 @@ import { PoolLink } from '../src/pool-link.js';
 
 process.env.MAXPOOL_TTFB_MS = '5000';
 const { createProxyServer } = await import('../src/server.js');
+const SHORT = { countTokensMaxWaitMs: 1000 };   // below the first-byte limit, as in production
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const stop = async (servers) => { for (const s of servers) { s.closeAllConnections(); await new Promise(r => s.close(r)); } };
 const ask = (port) => fetch(`http://127.0.0.1:${port}/v1/mcp_servers`, {
@@ -20,7 +21,7 @@ async function silentPool() {
   const upstream = http.createServer(() => { seen.hits++; });
   const url = `http://127.0.0.1:${await listen(upstream)}`;
   const { m } = pool([{ ...claude('a1'), upstream: url }]);
-  const proxy = createProxyServer(m, { proxy: { apiKey: 'tc-test' }, upstream: url });
+  const proxy = createProxyServer(m, { proxy: { apiKey: 'tc-test' }, upstream: url, queue: SHORT });
   return { seen, upstream, url, proxy, port: await listen(proxy) };
 }
 
@@ -39,7 +40,7 @@ test('the same through a linked pool: its 503 is not queued as a network failure
   await link.poll();
   edge.setPoolLinks([link]);
   assert.deepEqual(edge.accounts.map(a => a.remote != null), [true]);
-  const front = createProxyServer(edge, { proxy: { apiKey: 'tc-test' }, upstream: p.url });
+  const front = createProxyServer(edge, { proxy: { apiKey: 'tc-test' }, upstream: p.url, queue: SHORT });
   const port = await listen(front);
   try {
     assert.ok((await ask(port)).status >= 500);

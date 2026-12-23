@@ -101,3 +101,21 @@ test('a failing Claude account ends the call soon instead of holding it', async 
     assert.ok(res.status >= 429, `status ${res.status}`);
   } finally { proxy.closeAllConnections(); await close(proxy); await close(upstream); }
 });
+
+test('a connection that drops once is tried again', async () => {
+  let hits = 0;
+  const upstream = http.createServer((req, res) => {
+    if (++hits === 1) { req.socket.destroy(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
+  });
+  const up = await listen(upstream);
+  const { m } = pool([{ ...claude('a1'), upstream: `http://127.0.0.1:${up}` }]);
+  const proxy = createProxyServer(m, { proxy: { apiKey: 'tc-test' }, upstream: `http://127.0.0.1:${up}` });
+  const port = await listen(proxy);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}${LIST}`, {
+      signal: AbortSignal.timeout(20_000), headers: { 'x-api-key': 'tc-test', 'x-maxpool-profile': 'all' } });
+    assert.equal(res.status, 200);
+    assert.equal(hits, 2);
+  } finally { for (const s of [proxy, upstream]) { s.closeAllConnections(); await close(s); } }
+});
