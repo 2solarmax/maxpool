@@ -170,6 +170,64 @@ test('ROOM: a Claude peer Anthropic reports no five-hour window for counts by it
   assert.equal(count(codexOnly, now), 0, "Codex's flag never stands in for a Claude account's");
 });
 
+test('ROOM: a Claude peer whose usage check is behind counts by the weekly its live replies carry (2026-12-22)', () => {
+  const now = Date.now();
+  const reply = (am, i, extra = {}) => am.updateQuota(i, {
+    'anthropic-ratelimit-unified-7d-utilization': '0.32',
+    'anthropic-ratelimit-unified-7d-reset': String(Math.floor((now + 3 * DAY) / 1000)), ...extra });
+  const behind = (minutes = 8) => {
+    const am = pool(3, now);
+    for (const a of am.accounts.slice(1)) Object.assign(a.quota,
+      { unified5h: null, unified5hReset: null, fiveHourAbsent: true, lastProbeOkAt: now - minutes * 60_000 });
+    return am;
+  };
+  const am = behind();
+  assert.equal(count(am), 0, 'checks 8 minutes old and no reply since: unknown room');
+  reply(am, 1); reply(am, 2);
+  assert.equal(count(am), 2, 'both are serving: their replies are the reading');
+  assert.equal(why(acct({ now }), listing({ grants: [G({}, now)], now }), { peersWithRoom: () => count(am) }, now).reason, HOLD,
+    'so the banked reset is kept');
+  assert.equal(count(am, Date.now() + 6 * 60_000), 0, 'a reply older than 5 minutes is no longer a reading');
+
+  const other = behind();
+  reply(other, 1);
+  other.updateQuota(2, { 'x-ratelimit-limit': '100', 'x-ratelimit-remaining': '90' });
+  assert.equal(count(other), 1, 'a reply without the weekly number confirms nothing');
+
+  const full = behind();
+  reply(full, 1); reply(full, 2, { 'anthropic-ratelimit-unified-7d-utilization': '0.9' });
+  assert.equal(count(full), 1, 'the reply can also show the room is gone');
+
+  const dark = behind(31);
+  reply(dark, 1); reply(dark, 2);
+  assert.equal(count(dark), 0, 'no check for over 30 minutes: the per-model limits are unknown');
+
+  const session = behind();
+  for (const a of session.accounts.slice(1)) Object.assign(a.quota, { unified5h: 0.2, unified5hReset: now + H, fiveHourAbsent: false });
+  reply(session, 1); reply(session, 2, { 'anthropic-ratelimit-unified-5h-utilization': '0.2' });
+  assert.equal(count(session), 1, 'an account with a five-hour window needs that number from a reply too');
+});
+
+test('PROBER: a wall held by two busy peers stays held while their usage checks are behind (2026-12-22)', async () => {
+  const am = pool(3);
+  const self = am.accounts[0];
+  const posts = [];
+  const prober = new Prober(am, { intervalMs: 0, log: () => {}, providerProbeFn: async () => null,
+    probeFn: async () => ({ fiveHour: null, sevenDay: { utilization: 1, resetAt: Date.now() + 35 * H }, weeklyAbsent: false, fiveHourAbsent: true }),
+    grantsFn: async () => listing({ grants: [G()] }) });
+  for (const [i, a] of am.accounts.entries()) {
+    if (a === self) continue;
+    Object.assign(a.quota, { unified5h: null, unified5hReset: null, fiveHourAbsent: true, lastProbeOkAt: Date.now() - 8 * 60_000 });
+    am.updateQuota(i, { 'anthropic-ratelimit-unified-7d-utilization': '0.32' });
+  }
+  const restore = stubFetch(posts);
+  try {
+    await prober.probeOne(self);
+    assert.equal(posts.length, 0, 'no reset is spent');
+    assert.equal(am.isHoldingWall(self), true, 'the hold is registered');
+  } finally { restore(); }
+});
+
 test('RT2-4 (minor): a peer whose identity cannot be resolved is not counted (unknown identity = unknown capacity)', () => {
   const now = Date.now();
   const am = pool(3, now);

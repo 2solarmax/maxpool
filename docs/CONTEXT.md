@@ -354,8 +354,12 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
-### 2026-12-23 · #21 — Requests only Claude can answer go to a Claude account
+### 2026-12-23 · #22 — Requests only Claude can answer go to a Claude account
 Owner decision. Claude Code asks for its connector list (`GET /v1/mcp_servers`), and the pool spread that request like chat traffic, so GLM accounts answered 404 and the session could miss its connectors. Every `/v1` path outside `/v1/messages` and `/v1/models` now goes to a Claude account when one can take it (`preferClaudeEndpoint`). With none available it routes as before. If no Claude account then answers, a network failure (a linked pool's 503 included) is returned at once and any other wait has the short `count_tokens` limit. The request claims no account for its person and never binds a chat, nor touches one whose home or current account is another provider's: a GLM chat waiting out peak hours on Claude still goes home. A pin, a named provider and the terminal's profile still win, so a GLM-only terminal is unchanged. Either end of a link applies it to the requests it places.
+
+### 2026-12-23 · #21 — A busy Claude peer's room is read from its own replies
+
+The reset hold trusted only the background usage check (5 minutes or newer). That endpoint is rate-limited per address, so checks can fall 7–8 minutes apart, and peers that were serving with plenty of weekly room stopped counting: a held reset was then spent. A Claude reply carries the same weekly number, so it now counts as the reading (`quota.weeklyHeaderAt`, same 5 minutes). An account with a five-hour window needs that number from a reply too. The last check must still be under 30 minutes old, because only the check reads the per-model limits. Two roomy accounts per held wall, and every other hold rule, are unchanged.
 
 ### 2026-12-23 · #20 — Maxbar goes back from a hotspot with no internet
 

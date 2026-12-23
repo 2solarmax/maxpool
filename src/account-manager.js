@@ -155,6 +155,9 @@ function emptyQuota() {
     // staleness marker tell "probe stale but bars fresh from live traffic" (a busy
     // account — NOT stale) from "genuinely nothing refreshed it" (idle — stale).
     lastHeaderQuotaAt: null,    // ms
+    // When a live reply last carried the WEEKLY utilization itself (updateQuota). Lets a
+    // reset hold count a busy peer whose background usage check is rate-limited.
+    weeklyHeaderAt: null,       // ms
   };
 }
 
@@ -5815,7 +5818,8 @@ export class AccountManager {
    *  per-model count. The number
    *  feeds decideClaudeWithReason's hold gate (opts.peersWithRoom), so it must be
    *  computed LIVE from current account state — the hold re-evaluates every sweep.
-   *  Conservative per peer: only a probe-FRESH (≤ CLAIM_FRESH_MS) reading counts,
+   *  Conservative per peer: only a FRESH (≤ CLAIM_FRESH_MS) reading counts — the usage
+   *  check's, or for Claude the one a live reply carried (_peerReadingFresh),
    *  every disqualifier means "cannot confirm room" (claim, never hold on a guess):
    *   - serves the SAME traffic (red-team r3 #4, r4 #5): counted PER routing profile
    *     self serves, by the router's own _matchesProfile, and the THINNEST profile
@@ -5899,11 +5903,6 @@ export class AccountManager {
       // same gates as a local row. Its cooldown is the cloud's, copied separately.
       if (p.remote && p.remoteCooldownUntil && p.remoteCooldownUntil > now) continue;
       const q = p.quota || {};
-      // Probe-fresh only: a peer whose reading predates this sweep's decision is
-      // unknown capacity, and unknown capacity must not hold a claim.
-      const readingAt = family === 'codex' ? q.codexWeeklyReadingAt : q.lastProbeOkAt;
-      const fresh = readingAt != null && now - readingAt <= CLAIM_FRESH_MS;
-      if (!fresh) continue;
       const wkCeiling = this._effectiveCap(p, 'wk', now) ?? 1;
       if (!roomLeft(q.unified7d, wkCeiling, POLICY.holdPeerWeeklyRoom)) continue;
       // A peer whose provider reports no five-hour window has no session limit to keep
@@ -5914,6 +5913,9 @@ export class AccountManager {
       const noSessionLimit = family === 'codex'
         ? q.codexFiveHourAbsent === true
         : q.fiveHourAbsent === true && q.unified5h == null;
+      // Fresh only: a peer nobody has measured lately is unknown capacity, and unknown
+      // capacity must not hold a claim.
+      if (!this._peerReadingFresh(q, family, noSessionLimit, now)) continue;
       if (!noSessionLimit
         && !roomLeft(q.unified5h, this._sessionBenchThreshold(p, now), POLICY.holdPeerSessionRoom)) continue;
       if (family === 'codex' && Object.values(q.codexScopedFiveHour || {}).some(e => e && !roomLeft(e.utilization, 1, POLICY.holdPeerSessionRoom))) continue;
@@ -5926,6 +5928,23 @@ export class AccountManager {
     if (!selfProfiles.length) return 0;
     return Math.min(...selfProfiles.map(pr =>
       new Set(roomy.filter(({ p }) => family === 'codex' || this._matchesProfile(p, pr)).map(({ key }) => key)).size));
+  }
+
+  /** Is a peer's room reading recent enough to hold a claim on? The usage check's own
+   *  reading (≤ CLAIM_FRESH_MS) always was. A Claude reply carries the same weekly number,
+   *  so a peer serving right now is measured by its replies while its check is behind
+   *  (2026-12-22: the shared usage endpoint answered 429, checks came 7–8 minutes apart,
+   *  and a reset was spent while four accounts with room were serving). Its five-hour
+   *  number must come from a reply too when the account has that window, and the last
+   *  check must be within POLICY.holdPeerProbeMaxMs: only the check reads per-model
+   *  buckets. */
+  _peerReadingFresh(q, family, noSessionLimit, now) {
+    const within = (at, ms) => Number.isFinite(at) && now - at <= ms;
+    if (family === 'codex') return within(q.codexWeeklyReadingAt, CLAIM_FRESH_MS);
+    if (within(q.lastProbeOkAt, CLAIM_FRESH_MS)) return true;
+    return within(q.weeklyHeaderAt, CLAIM_FRESH_MS)
+      && (noSessionLimit || within(q.fiveHourReadAt, CLAIM_FRESH_MS))
+      && within(q.lastProbeOkAt, POLICY.holdPeerProbeMaxMs);
   }
 
   // ── R7 hold register (red-team r2 #1/#2) ──────────────────────────────────
@@ -7798,6 +7817,7 @@ export class AccountManager {
     if (!isNaN(u7d)) {
       account.quota.unified7dRaw = u7d;
       account.quota.unified7d = clamp01(u7d);
+      account.quota.weeklyHeaderAt = Date.now();
     }
 
     this._noteFiveHourWindow(account, headers);
