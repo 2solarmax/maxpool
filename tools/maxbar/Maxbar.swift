@@ -809,9 +809,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         }
 
         timer = Timer.scheduledTimer(withTimeInterval: kPollSeconds, repeats: true) { [weak self] _ in
-            // Apart from poll(), which can wait minutes on a join.
-            Task { @MainActor in await self?.checkNightMute() }
-            Task { @MainActor in await self?.poll() }
+            Task { @MainActor in self?.runChecks() }
         }
         // Lid watcher: with sleep off, closing the lid no longer triggers the system
         // lock (that lock rides on sleep). Check the lid every 2s and lock on close.
@@ -829,6 +827,11 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         ) { [weak self] _ in
             Task { @MainActor in await self?.checkNightMute(locked: true) }
         }
+        runChecks()
+    }
+
+    /// Two tasks, because poll() can wait minutes on a join.
+    private func runChecks() {
         Task { await checkNightMute() }
         Task { await poll() }
     }
