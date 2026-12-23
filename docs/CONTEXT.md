@@ -16,6 +16,24 @@
 
 ---
 
+## 2026-12-23 — a continued turn is placed as its own chat
+
+A chat's id is hashed from its system prompt and first message. Claude Code's
+`thread: {type: "continue"}` turn carries only the messages since the last reply, so
+its hash was new every time: 5,215 of 5,239 turns refused with 400 or 404 between
+2026-12-20 and 12-23 carried an id never served before. Each was placed like a new
+chat, reached an account without its thread, and was resent in full. The reply a turn
+continues now names its chat (`ThreadOwners.threadConversation`), on this pool and on
+one that only relays the reply over a link. The reply is recorded when its id is read,
+because the client can send the next turn before the upstream closes the last one.
+
+This does not pin a thread to its account (rejected 2026-09-11): a chat that routing
+moves still costs one refusal and one full resend. Three things still move one. Sticky
+mode reads no chat id, only the terminal header, so a sticky pool serving clients without
+one keeps rotating its own rows. The busy wait is judged by the body's size, so a small
+continued turn of a large chat leaves a busy row at once. Reply ids live in memory, so the
+first continued turn after a restart is judged by its text, as before.
+
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
 Stamp usage with the login's own identity, not the workspace inferred for
