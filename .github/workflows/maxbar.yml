@@ -56,18 +56,36 @@ jobs:
           }
           run_mutant midnight 'minute >= from || minute < until' 'minute >= from && minute < until' \
             'night runs past midnight'
-          run_mutant fights-the-user 'if done.contains(output.uid) {' 'if false {' \
+          run_mutant fights-the-user '} else if handled.contains(output.uid) {' \
+            '} else if false {' \
             'sound turned back on at night stays on'
-          run_mutant lock-ignored '(locked && !wasLocked)' 'false' \
+          run_mutant unmute-after-lock 'if output.muted {' \
+            'if output.muted { continue }; if output.muted {' \
+            'after a lock and unlock, the first unmute by hand holds'
+          run_mutant lock-ignored '(locked && !wasLocked)' \
+            'false' \
             'locking the screen mutes it again'
-          run_mutant relocks '(locked && !wasLocked)' 'locked' \
+          run_mutant relocks '(locked && !wasLocked)' \
+            'locked' \
             'a screen that stays locked does not mute it again'
-          run_mutant restores-a-hand-mute '} else if owed.contains(output.uid) {' '} else {' \
+          run_mutant cuts-headphones 'sweep || locked || owed.contains(output.uid)' \
+            'true' \
+            'headphones connected while the Mac is in use keep their sound'
+          run_mutant locked-newcomer 'sweep || locked || owed.contains(output.uid)' \
+            'sweep || owed.contains(output.uid)' \
+            'an output that appears while the screen is locked is muted'
+          run_mutant returned-output 'handled.intersection(outputs.map(\.uid))' \
+            'handled' \
+            'a muted output that drops out and returns with sound is muted again'
+          run_mutant restores-a-hand-mute 'owed.contains($0.uid) && set($0.uid, false)' \
+            'set($0.uid, false)' \
             'sound muted by hand before the night stays muted'
-          run_mutant takeover-restored 'owed.remove(output.uid)   // turned' '// turned' \
+          run_mutant takeover-restored 'owed.remove(output.uid)   // turned' \
+            '// turned' \
             'sound taken over by hand'
-          run_mutant failure-counted '} else if set(output.uid, true) {' '} else if set(output.uid, true) || true {' \
-            'a failed mute is not counted as muted'
+          run_mutant saved-too-late '        save(owed)' \
+            '        _ = owed' \
+            'what Maxbar must restore is saved before it is muted'
       - name: Watchdog decisions (replayed with synthetic links)
         run: python3 tools/maxbar/test_watchdog.py
       - name: Checks fail on a broken matcher (mutation)

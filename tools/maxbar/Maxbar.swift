@@ -770,6 +770,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
     private var nightMute = NightMute(owed: Set(UserDefaults.standard.stringArray(forKey: kPrefsNightMuteOwed) ?? []))
     private var checkingNightMute = false
     private var nightMuteFailed = false
+    private var unmutableOutputs: [String] = []   // names, for the menu only
 
     override init() {
         super.init()
@@ -784,7 +785,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             .separator(),
             screenLockItem,
             .separator(),
-            nightMuteItem, nightHoursItem,
+            nightMuteItem, nightNoteItem, nightHoursItem,
             .separator(),
             claudeRoutingItem, claudeNoteItem,
             codexRoutingItem, codexNoteItem,
@@ -822,6 +823,11 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         ) { [weak self] _ in
             log("Mac woke up")
             Task { @MainActor in await self?.checkNightMute() }
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.checkNightMute(locked: true) }
         }
         Task { await checkNightMute() }
         Task { await poll() }
@@ -870,6 +876,12 @@ final class MaxbarController: NSObject, NSMenuDelegate {
 
     private lazy var nightMuteItem = NSMenuItem(
         title: "Mute sound at night", action: #selector(toggleNightMute), keyEquivalent: "")
+
+    private lazy var nightNoteItem: NSMenuItem = {
+        let i = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        i.isEnabled = false; i.isHidden = true
+        return i
+    }()
 
     private lazy var nightHoursItem = NSMenuItem(
         title: "Set night hours…", action: #selector(setNightHours), keyEquivalent: "")
@@ -1185,7 +1197,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         row.frame = NSRect(origin: .zero, size: row.fittingSize)
         let alert = NSAlert()
         alert.messageText = "Night hours"
-        alert.informativeText = "Maxbar mutes all sound between these times, then turns it back on. " +
+        alert.informativeText = "Maxbar mutes sound between these times, then turns it back on. " +
             "If you unmute at night, sound stays on until you lock the screen"
         alert.accessoryView = row
         alert.addButton(withTitle: "Save")
@@ -1198,8 +1210,7 @@ final class MaxbarController: NSObject, NSMenuDelegate {
             return
         }
         hours.save(to: .standard)
-        nightMuteOn = true
-        log("Night mute hours set, night mute on")
+        log("Night mute hours set")
         renderMenu()
         Task { await checkNightMute() }
     }
@@ -1210,23 +1221,28 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         return Calendar.autoupdatingCurrent.date(from: day) ?? Date()
     }
 
-    /// Runs every 15s and on wake. Off or outside the hours it only restores what Maxbar muted.
-    private func checkNightMute() async {
-        let night = nightMuteOn && NightHours(defaults: .standard).contains(Date())
-        guard !checkingNightMute, night || nightMute != NightMute() else { return }
+    /// Runs every 15s, at launch, on wake, when the screen locks and after a menu change.
+    /// Off or outside the hours it only restores what Maxbar muted.
+    private func checkNightMute(locked: Bool = sessionLocked()) async {
+        let on = nightMuteOn, night = on && NightHours(defaults: .standard).contains(Date())
+        guard !checkingNightMute, on || nightMute != NightMute() else { return }
         checkingNightMute = true
         defer { checkingNightMute = false }
-        let before = nightMute, locked = sessionLocked()
-        let (after, done) = await offMain {
+        let before = nightMute
+        let (after, done, unmutable) = await offMain {
             var state = before
-            let done = state.step(night: night, locked: locked, outputs: soundOutputs()) { setSoundOutput($0, muted: $1) }
-            return (state, done)
+            let found = soundOutputs()
+            let done = state.step(night: night, locked: locked, outputs: found.outputs, save: saveNightMuteOwed) {
+                setSoundOutput($0, muted: $1)
+            }
+            return (state, done, found.unmutable)
         }
         nightMute = after
-        if after.owed != before.owed { UserDefaults.standard.set(after.owed.sorted(), forKey: kPrefsNightMuteOwed) }
+        if after.owed != before.owed { saveNightMuteOwed(after.owed) }
+        if unmutable != unmutableOutputs { unmutableOutputs = unmutable; renderMenu() }
         if done.muted > 0 { log("Night mute: muted \(done.muted) output(s)") }
         if done.unmuted > 0 { log("Night mute: sound back on for \(done.unmuted) output(s)") }
-        if done.failed > 0, !nightMuteFailed { log("Night mute: \(done.failed) output(s) did not change; trying again every 15s") }
+        if done.failed > 0, !nightMuteFailed { log("Night mute: \(done.failed) output(s) did not change yet; checking again every 15s") }
         nightMuteFailed = done.failed > 0
     }
 
@@ -1902,6 +1918,8 @@ final class MaxbarController: NSObject, NSMenuDelegate {
         nightMuteItem.state = nightMuteOn ? .on : .off
         nightMuteItem.title = "Mute sound at night (" +
             [hours.from, hours.until].map { nightTime($0).formatted(date: .omitted, time: .shortened) }.joined(separator: " to ") + ")"
+        nightNoteItem.isHidden = !nightMuteOn || unmutableOutputs.isEmpty
+        nightNoteItem.title = "Can’t mute \(unmutableOutputs.joined(separator: ", "))"
         let claudeIsPool = claudeRoutingIsPool()
         switch claudeIsPool {
         case .some(true):  claudeRoutingItem.title = "Claude routing: Pool (click for Direct)"

@@ -49,39 +49,57 @@ struct SoundOutput: Equatable, Sendable {
     let muted: Bool
 }
 
-/// Which outputs to mute or unmute now. Each output is muted once a night, so sound turned
-/// back on by hand stays on; locking the screen mutes it again. In the morning only the
-/// outputs Maxbar muted come back: one muted by hand stays muted.
+/// Which outputs to mute or unmute now. Everything is muted when the night starts and again
+/// when the screen is locked. In between, sound turned back on by hand stays on, and so does
+/// an output connected while the Mac is unlocked: someone is using it. In the morning only
+/// the outputs Maxbar muted come back: one muted by hand stays muted.
 struct NightMute: Equatable, Sendable {
-    private(set) var owed: Set<String>
-    private var done: Set<String> = []
-    private var wasLocked = false
+    private(set) var owed: Set<String>          // muted by Maxbar, or sent a mute it may still obey
+    private var handled: Set<String> = []       // present and settled since the last sweep
+    private var wasNight = false, wasLocked = false
 
     init(owed: Set<String> = []) { self.owed = owed }
 
-    /// `set` mutes (true) or unmutes (false) one output and says whether it worked; a
-    /// failed one is tried again on the next step.
-    mutating func step(night: Bool, locked: Bool, outputs: [SoundOutput],
+    /// `save` gets the owed outputs before any is muted, so a kill in between loses none.
+    /// `set` mutes (true) or unmutes (false) one output and says whether it did; otherwise
+    /// the next step looks again, as a change can show up late.
+    mutating func step(night: Bool, locked: Bool, outputs: [SoundOutput], save: (Set<String>) -> Void,
                        set: (String, Bool) -> Bool) -> (muted: Int, unmuted: Int, failed: Int) {
-        var muted = 0, unmuted = 0, failed = 0
-        if !night || (locked && !wasLocked) { done = [] }
-        wasLocked = locked
+        guard night else {
+            (handled, wasNight, wasLocked) = ([], false, false)
+            for output in outputs where !output.muted { owed.remove(output.uid) }
+            let back = outputs.filter { owed.contains($0.uid) && set($0.uid, false) }
+            let failed = outputs.filter { owed.contains($0.uid) }.count - back.count
+            owed.subtract(back.map(\.uid))
+            return (0, back.count, failed)
+        }
+        let sweep = !wasNight || (locked && !wasLocked)
+        (wasNight, wasLocked) = (true, locked)
+        // An output that went away is new when it returns.
+        handled = sweep ? [] : handled.intersection(outputs.map(\.uid))
+        var toMute: [String] = []
         for output in outputs {
-            if night {
-                guard !output.muted else { continue }
-                if done.contains(output.uid) {
-                    owed.remove(output.uid)   // turned back on by hand: no longer ours to restore
-                } else if set(output.uid, true) {
-                    done.insert(output.uid); owed.insert(output.uid); muted += 1
-                } else { failed += 1 }
-            } else if owed.contains(output.uid) {
-                if !output.muted { owed.remove(output.uid) }
-                else if set(output.uid, false) { owed.remove(output.uid); unmuted += 1 }
-                else { failed += 1 }
+            if output.muted {
+                handled.insert(output.uid)
+            } else if handled.contains(output.uid) {
+                owed.remove(output.uid)   // turned back on by hand: no longer ours to restore
+            } else if sweep || locked || owed.contains(output.uid) {
+                toMute.append(output.uid)
+            } else {
+                handled.insert(output.uid)
             }
         }
-        return (muted, unmuted, failed)
+        guard !toMute.isEmpty else { return (0, 0, 0) }
+        owed.formUnion(toMute)
+        save(owed)
+        let muted = toMute.filter { set($0, true) }
+        handled.formUnion(muted)
+        return (muted.count, 0, toMute.count - muted.count)
     }
+}
+
+func saveNightMuteOwed(_ owed: Set<String>) {
+    UserDefaults.standard.set(owed.sorted(), forKey: kPrefsNightMuteOwed)
 }
 
 // MARK: - CoreAudio
@@ -101,12 +119,12 @@ private func audioDevices() -> [AudioObjectID] {
     return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
 }
 
-private func audioUID(_ id: AudioObjectID) -> String? {
-    var address = audioAddress(kAudioDevicePropertyDeviceUID)
+private func audioText(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    var address = audioAddress(selector)
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-    var uid: Unmanaged<CFString>?
-    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &uid) == noErr else { return nil }
-    return uid?.takeRetainedValue() as String?
+    var text: Unmanaged<CFString>?
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &text) == noErr else { return nil }
+    return text?.takeRetainedValue() as String?
 }
 
 /// nil when the device has no output mute switch that can be changed.
@@ -119,17 +137,26 @@ private func audioMuted(_ id: AudioObjectID) -> Bool? {
     return value != 0
 }
 
-/// Every output macOS can mute. One without a mute switch (some monitors) is left out.
-func soundOutputs() -> [SoundOutput] {
-    audioDevices().compactMap { id in
-        guard let muted = audioMuted(id), let uid = audioUID(id) else { return nil }
-        return SoundOutput(uid: uid, muted: muted)
-    }
+private func audioHasOutput(_ id: AudioObjectID) -> Bool {
+    var address = audioAddress(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)
+    var size: UInt32 = 0
+    return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr && size > 0
 }
 
-/// Sets the switch and reads it back: a device can accept the call and ignore it.
+/// Every sound output: the ones macOS can mute, and the names of those it cannot (some monitors).
+func soundOutputs() -> (outputs: [SoundOutput], unmutable: [String]) {
+    var outputs: [SoundOutput] = [], unmutable: [String] = []
+    for id in audioDevices() where audioHasOutput(id) {
+        guard let uid = audioText(id, kAudioDevicePropertyDeviceUID) else { continue }
+        if let muted = audioMuted(id) { outputs.append(SoundOutput(uid: uid, muted: muted)) }
+        else { unmutable.append(audioText(id, kAudioObjectPropertyName) ?? "an unnamed output") }
+    }
+    return (outputs, unmutable)
+}
+
+/// Sets the switch and reads it back: a device can accept the call and ignore it, or obey late.
 func setSoundOutput(_ uid: String, muted: Bool) -> Bool {
-    guard let id = audioDevices().first(where: { audioUID($0) == uid }) else { return false }
+    guard let id = audioDevices().first(where: { audioText($0, kAudioDevicePropertyDeviceUID) == uid }) else { return false }
     var address = audioAddress(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput)
     var value: UInt32 = muted ? 1 : 0
     guard AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr else { return false }

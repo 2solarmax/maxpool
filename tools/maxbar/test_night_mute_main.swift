@@ -11,21 +11,27 @@ let speaker = "SyntheticSpeaker", headphones = "SyntheticHeadphones"
 /// A Mac with synthetic outputs: uid -> muted.
 struct Mac {
     var sound: [String: Bool] = [speaker: false]
-    var stuck: Set<String> = []
+    var stuck: Set<String> = []   // refuses
+    var late: Set<String> = []    // obeys, but reads back the old value at first
+    var saved: Set<String> = [], savedFirst = true
     var night = NightMute()
     var calls = 0
 
     mutating func step(night isNight: Bool, locked: Bool = false) {
-        var now = sound, sent = 0
-        let stuck = stuck
+        var now = sound, sent = 0, owed = saved, savedFirst = savedFirst
+        let stuck = stuck, late = late
         _ = night.step(night: isNight, locked: locked,
-                       outputs: sound.keys.sorted().map { SoundOutput(uid: $0, muted: sound[$0]!) }) { uid, muted in
+                       outputs: sound.keys.sorted().map { SoundOutput(uid: $0, muted: sound[$0]!) },
+                       save: { owed = $0 }) { uid, muted in
             sent += 1
+            if muted, !owed.contains(uid) { savedFirst = false }
             guard !stuck.contains(uid) else { return false }
             now[uid] = muted
-            return true
+            return !late.contains(uid)
         }
         sound = now
+        saved = owed
+        self.savedFirst = savedFirst
         calls += sent
     }
 }
@@ -78,6 +84,10 @@ do {
     mac.sound[speaker] = true
     mac.step(night: true); mac.step(night: false)
     check(mac.sound[speaker] == true && mac.calls == 0, "sound muted by hand before the night stays muted in the morning")
+    mac.step(night: true)
+    mac.sound[speaker] = false
+    mac.step(night: true)
+    check(mac.sound[speaker] == false, "sound muted before the night and turned on during it stays on")
 }
 // turned back on by hand
 do {
@@ -98,19 +108,40 @@ do {
     mac.step(night: true)
     check(mac.sound[speaker] == true, "the next night mutes again")
 }
+// the usual evening: muted, locked, unlocked, turned back on
+do {
+    var mac = Mac()
+    mac.step(night: true)
+    mac.step(night: true, locked: true)
+    mac.step(night: true)
+    mac.sound[speaker] = false
+    mac.step(night: true); mac.step(night: true)
+    check(mac.sound[speaker] == false, "after a lock and unlock, the first unmute by hand holds")
+}
 // outputs that come and go
 do {
     var mac = Mac()
     mac.step(night: true)
     mac.sound[headphones] = false
+    mac.step(night: true); mac.step(night: true)
+    check(mac.sound[headphones] == false, "headphones connected while the Mac is in use keep their sound")
+    mac.step(night: true, locked: true)
+    check(mac.sound[headphones] == true, "they are muted when the screen is locked")
+    mac.sound["SyntheticMonitor"] = false
+    mac.step(night: true, locked: true)
+    check(mac.sound["SyntheticMonitor"] == true, "an output that appears while the screen is locked is muted")
+    mac.sound["SyntheticMonitor"] = nil
     mac.step(night: true)
-    check(mac.sound[headphones] == true, "an output connected during the night is muted")
+    mac.sound["SyntheticMonitor"] = false
+    mac.step(night: true)
+    check(mac.sound["SyntheticMonitor"] == true, "a muted output that drops out and returns with sound is muted again")
+    mac.sound["SyntheticMonitor"] = nil
     mac.sound[headphones] = nil
     mac.step(night: false)
-    check(mac.sound[speaker] == false && mac.night.owed == [headphones], "an output missing in the morning is remembered")
+    check(mac.sound[speaker] == false && mac.night.owed == [headphones, "SyntheticMonitor"], "an output missing in the morning is remembered")
     mac.sound[headphones] = true
     mac.step(night: false)
-    check(mac.sound[headphones] == false && mac.night.owed.isEmpty, "it comes back when it is connected again")
+    check(mac.sound[headphones] == false && mac.night.owed == ["SyntheticMonitor"], "it comes back when it is connected again")
 }
 // Maxbar restarted during the night
 do {
@@ -125,7 +156,7 @@ do {
     var mac = Mac()
     mac.stuck = [speaker]
     mac.step(night: true)
-    check(mac.night.owed.isEmpty, "a failed mute is not counted as muted")
+    check(mac.sound[speaker] == false, "a refused mute changes nothing")
     mac.stuck = []
     mac.step(night: true)
     check(mac.sound[speaker] == true, "a failed mute is tried again")
@@ -135,9 +166,20 @@ do {
     mac.step(night: false)
     check(mac.sound[speaker] == false, "a failed unmute is tried again")
 }
+// an output that obeys late
+do {
+    var mac = Mac()
+    mac.late = [speaker]
+    mac.step(night: true); mac.step(night: true)
+    check(mac.calls == 1, "a mute that shows up late is not sent twice")
+    mac.step(night: false); mac.step(night: false)
+    check(mac.sound[speaker] == false && mac.night.owed.isEmpty, "a mute that shows up late is still undone in the morning")
+    check(mac.savedFirst && mac.saved.contains(speaker), "what Maxbar must restore is saved before it is muted")
+}
 // Reading the real outputs must work without changing them.
 do {
-    let outputs = soundOutputs()
+    let (outputs, unmutable) = soundOutputs()
+    print("real outputs: \(outputs.count) can be muted, \(unmutable.count) cannot")
     check(Set(outputs.map(\.uid)).count == outputs.count && !outputs.contains { $0.uid.isEmpty }, "real outputs are listed once each")
     check(!setSoundOutput("no-such-output-\(UUID().uuidString)", muted: true), "an unknown output reports failure")
 }

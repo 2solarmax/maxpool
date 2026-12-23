@@ -356,7 +356,7 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ### 2026-12-23 · #21 — Maxbar mutes sound at night
 
-Notifications kept waking people beside an awake Mac. Maxbar can now mute every output between two times of day and restore only what it muted. Each output is muted once a night, so a hand unmute holds until the screen is locked. Muting is off by default. What Maxbar still has to restore is saved, so a restart cannot leave the Mac silent.
+Notifications kept waking people beside an awake Mac. Maxbar can now mute every output between two times of day and restore only what it muted. It mutes when the night starts and when the screen is locked; between those, a hand unmute or newly connected headphones are left alone. Muting is off by default. What Maxbar has to restore is saved before anything is muted, so a restart does not lose it.
 
 ### 2026-12-23 · #20 — Maxbar goes back from a hotspot with no internet
 
