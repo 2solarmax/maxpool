@@ -5,6 +5,29 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.159] - 2026-12-23
+
+### Changed
+
+- Cover a hotspot that gets its address two polls late
+- The cloud line names the cloud's own pause point
+- The second cloud's line names its pause point first, too
+
+### Documentation
+
+- Separate two decision entries
+
+### Fixed
+
+- Go back to Wi-Fi when the fallback hotspot has no internet
+- Retry Wi-Fi from a hotspot that has no internet
+- Keep looking for Wi-Fi while the dead hotspot is held off
+- Do not take a slow Mac for a lost Wi-Fi
+- Keep a hotspot that has worked through a short gap
+- Leave a hotspot picked after the return alone
+- Keep every routing control on a short terminal; remove the old routing screen
+- The cloud's pause point is never cut short; header rows give way before a control
+
 ## [1.24.158] - 2026-12-22
 
 ### Changed
