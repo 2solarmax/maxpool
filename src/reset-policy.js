@@ -23,6 +23,11 @@ export const POLICY = {
   holdPeerWeeklyRoom: 0.35,
   holdPeerSessionRoom: 0.25,
   holdMinPeers: 2,
+  // A Claude peer's weekly (and five-hour) reading may come from a live reply instead of
+  // the usage check: replies carry it, and the check is rate-limited per address, so it
+  // can fall minutes behind exactly while the peer is busy. Replies do not carry the
+  // per-model buckets, so the last successful check still has to be this recent.
+  holdPeerProbeMaxMs: 30 * 60 * 1000,
   // A hold is tied to the refill it waited for (red-team r4 #4). The same refill is
   // read from two sources with different precision (rate-limit header: whole
   // seconds; usage probe: fractional), so a reading up to this much later is still
