@@ -354,6 +354,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-23 · #23 — Maxbar mutes sound at night
+
+Notifications kept waking people beside an awake Mac. Maxbar can now mute every output between two times of day and restore only what it muted. It mutes when the night starts and when the screen is locked; between those, a hand unmute or newly connected headphones are left alone. Muting is off by default. What Maxbar has to restore is saved before anything is muted, so a restart does not lose it.
+
 ### 2026-12-23 · #22 — Requests only Claude can answer go to a Claude account
 Owner decision. Claude Code asks for its connector list (`GET /v1/mcp_servers`), and the pool spread that request like chat traffic, so GLM accounts answered 404 and the session could miss its connectors. Every `/v1` path outside `/v1/messages` and `/v1/models` now goes to a Claude account when one can take it (`preferClaudeEndpoint`). With none available it routes as before. If no Claude account then answers, it waits at most the short `count_tokens` limit (8 s) for one, and not at all for a network failure (a linked pool's 503 included) that comes after that long, such as an account that never replied. The request claims no account for its person and never binds a chat, nor touches one whose home or current account is another provider's: a GLM chat waiting out peak hours on Claude still goes home. A pin, a named provider and the terminal's profile still win, so a GLM-only terminal is unchanged. Either end of a link applies it to the requests it places.
 
