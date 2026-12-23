@@ -884,8 +884,8 @@ test('(4) one scope line under the table and one under the pause point; each clo
   const u = terminal();
   u.am.poolLinks = [{ name: 'team', url: 'x', status: team, lastOkAt: 1 }, { name: 'east', url: 'x', status: custom, lastOkAt: 1 }];
   const withClouds = u.frame();
-  assert.match(withClouds, /cloud team: pause point \d+% · Prefer Claude/);
-  assert.match(withClouds, /cloud east: custom table/);
+  assert.match(withClouds, /cloud team: pause point 90% · Prefer Claude/);
+  assert.match(withClouds, /cloud east: pause point 90% · custom table/);
 });
 
 test('(5) the peak cycle asks before "No requests during peak hours"; the share steps save at once', async () => {
