@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TUI, __tuiTest } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-import { PROVIDERS } from '../src/routing-settings.js';
+import { MOVE_ROWS as PROVIDERS } from '../src/move-table.js';
 
 const { strip } = __tuiTest;
 const HOUR = 3_600_000;

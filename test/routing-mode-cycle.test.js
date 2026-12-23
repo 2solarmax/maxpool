@@ -1,9 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TUI, __tuiTest } from '../src/tui.js';
+import { TUI } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
-
-const { strip } = __tuiTest;
+import { chooseMode, press, screen, settle } from './helpers/routing-screen.js';
 
 const makeAm = (mode = 'sticky') => {
   const m = new AccountManager([
@@ -19,55 +18,59 @@ const makeTui = (mode = 'sticky') => {
   return { tui, am };
 };
 
-test('f key cycles sticky → balance → prefer-claude → prefer-zai → prefer-kimi → sticky', async () => {
+test('every mode is chosen from the list that m or f opens; each is saved and takes effect', async () => {
   const { tui, am } = makeTui('sticky');
-  tui.mode = 'routing';
   let saved = null;
   tui.saveConfig = async (c) => { saved = c; };
+  press(tui, 'm');
 
-  tui._keyRouting('f');
-  await new Promise(r => setImmediate(r));
-  assert.equal(am.scheduler.routingMode, 'balance', 'sticky → balance');
-  assert.equal(saved.scheduler.routingMode, 'balance', 'persisted to config');
-
-  tui._keyRouting('f');
-  await new Promise(r => setImmediate(r));
-  assert.equal(am.scheduler.routingMode, 'prefer-claude');
-
-  tui._keyRouting('f');
-  await new Promise(r => setImmediate(r));
-  assert.equal(am.scheduler.routingMode, 'prefer-zai', 'GLM mode id is prefer-zai internally');
-
-  tui._keyRouting('f');
-  await new Promise(r => setImmediate(r));
-  assert.equal(am.scheduler.routingMode, 'prefer-kimi');
-
-  tui._keyRouting('f');
-  await new Promise(r => setImmediate(r));
-  assert.equal(am.scheduler.routingMode, 'sticky', 'wraps back to sticky');
+  // f and m open the same list; prefer-zai is the internal id of "Prefer GLM".
+  for (const [opener, mode] of [['f', 'balance'], ['m', 'prefer-claude'], ['f', 'prefer-zai'], ['m', 'prefer-kimi'], ['f', 'sticky']]) {
+    chooseMode(tui, mode, opener);
+    await settle();
+    assert.equal(am.scheduler.routingMode, mode);
+    assert.equal(saved.scheduler.routingMode, mode, 'persisted to config');
+  }
 });
 
-test('m key works the same as f (mnemonic for "mode")', async () => {
+test('opening the list and moving in it changes nothing; the list stops at both ends', async () => {
   const { tui, am } = makeTui('sticky');
-  tui.mode = 'routing';
-  tui.saveConfig = async () => {};
-  tui._keyRouting('m');
-  await new Promise(r => setImmediate(r));
-  assert.equal(am.scheduler.routingMode, 'balance');
+  let saves = 0;
+  tui.saveConfig = async () => { saves++; };
+  press(tui, 'm', 'f');
+  assert.equal(tui._panel.pick, TUI.ROUTING_MODES.length - 1, 'opens on the mode in force, the last one');
+  press(tui, 'down');
+  assert.equal(tui._panel.pick, TUI.ROUTING_MODES.length - 1, 'no wrap past the end');
+  press(tui, 'up', 'up', 'up', 'up', 'up');
+  assert.equal(tui._panel.pick, 0, 'no wrap past the start');
+  press(tui, 'esc');
+  await settle();
+  assert.equal(am.scheduler.routingMode, 'sticky');
+  assert.equal(saves, 0);
 });
 
-test('the routing footer shows the current mode name', () => {
+test('m opens the live routing screen and never the retired routing mode; f does nothing on the normal screen', () => {
+  const { tui } = makeTui('sticky');
+  press(tui, 'f');
+  assert.equal(tui.mode, 'normal');
+  press(tui, 'm');
+  assert.equal(tui.mode, 'routingPanel');
+  assert.match(screen(tui), /Where a chat may move/);
+});
+
+test('the routing screen shows the current mode name', () => {
   const { tui } = makeTui('balance');
-  tui.mode = 'routing';
-  const footer = strip(tui._renderFooter());
-  assert.match(footer, /Balance all/);
+  press(tui, 'm');
+  assert.match(screen(tui), /^ Mode {2}Balance all /m);
 });
 
-test('the routing footer changes when the mode changes', () => {
-  const { tui } = makeTui('prefer-zai');
-  tui.mode = 'routing';
-  const footer = strip(tui._renderFooter());
-  assert.match(footer, /Prefer GLM/);
+test('the mode name on the routing screen changes when the mode changes', async () => {
+  const { tui } = makeTui('balance');
+  tui.saveConfig = async () => {};
+  press(tui, 'm');
+  chooseMode(tui, 'prefer-zai');
+  await settle();
+  assert.match(screen(tui), /^ Mode {2}Prefer GLM /m);
 });
 
 test('the main header names the mode + shows its description', () => {

@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TUI, __tuiTest } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
+import { press, screen } from './helpers/routing-screen.js';
 
 const { strip } = __tuiTest;
 
@@ -48,24 +49,25 @@ test('a provider whose 5h window is full reads "5h paused" in the Status column,
   assert.match(rowFor(text, 'glm ok'), /\bactive\b/);
 });
 
-test('routing menu: the peak cap key names what it limits (GLM, peak hours) and where account caps live', () => {
+test('routing screen: the peak row names the provider it limits, and the cap for one account has its own key', () => {
   const am = new AccountManager([oauth('a1'), provider('glm one')], 0.90, {
     providers: { zai: { peakWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], startMin: 0, endMin: 1440 }], peakTimezone: 'UTC', peakCap: 0.5 } },
   });
   const tui = tuiFor(am);
-  tui.mode = 'routing';
-  const text = captureRender(tui);
-  assert.match(text, /GLM peak cap/, 'the c key must say it is the GLM peak-hours cap');
-  assert.match(text, /GLM accounts only, in GLM peak hours\. Not Claude\./, 'and say it does not limit Claude accounts');
-  assert.match(text, /Usage cap for ONE account: Esc then a → u/, 'the screen must point to where per-account usage caps are set');
+  press(tui, 'm');
+  const text = screen(tui);
+  assert.match(text, /^ \[\] Peak {2}GLM {2}d .* c back of queue from 50%/m, 'the c key sits on the GLM peak row');
+  press(tui, '[');
+  assert.match(screen(tui), /^ \[\] Peak {2}Claude {2}d /m, 'Claude has its own peak row, so the GLM one does not limit it');
+  assert.match(text, /^ u Account cap {2}this Mac's accounts only/m, 'the screen must say where per-account usage caps are set');
 });
 
 test('routing menu: an active manual preference shows the account and how to turn it off', () => {
   const am = new AccountManager([oauth('a1'), oauth('a2')], 0.90);
   am.setRoutingMode('preferred', 'a2');
   const tui = tuiFor(am, { routing: { mode: 'preferred', preferredAccount: 'a2' } });
-  tui.mode = 'routing';
-  const text = captureRender(tui);
+  press(tui, 'm');
+  const text = screen(tui);
   assert.match(text, /Pinned to a2/, 'the pinned account must be named on the routing screen');
   assert.match(text, /a Unpin/, 'the way back to automatic must be shown next to it');
 });
@@ -73,21 +75,24 @@ test('routing menu: an active manual preference shows the account and how to tur
 test('routing menu: with no preference set, p explains what it does', () => {
   const am = new AccountManager([oauth('a1'), oauth('a2')], 0.90);
   const tui = tuiFor(am);
-  tui.mode = 'routing';
-  const text = captureRender(tui);
-  assert.match(text, /p Pin one Claude account/, 'p must say what it does');
+  press(tui, 'm');
+  assert.match(screen(tui), /p Pin {2}no account pinned · choose one, then how long/, 'p must say what it does');
+  press(tui, 'p');
+  assert.match(screen(tui), /Pin one Claude account\n It gets every request it can take; the others only cover for it\./);
 });
 
-test('routing detail fits an 80-column terminal (a truncated explanation explains nothing)', () => {
-  const am = new AccountManager([oauth('max@gomokka.com', { capUtilization: 0.5 }), oauth('kira', { capUtilization: 0.5 }), provider('glm one')], 0.90, {
+test('the routing screen fits an 80-column terminal (a truncated explanation explains nothing)', () => {
+  const long = 'a-long-name@example.com';
+  const am = new AccountManager([oauth(long, { capUtilization: 0.5 }), oauth('second', { capUtilization: 0.5 }), provider('glm one')], 0.90, {
     providers: { zai: { peakWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], startMin: 0, endMin: 1440 }], peakTimezone: 'UTC', peakCap: 0.5 } },
   });
-  am.setRoutingMode('preferred', 'max@gomokka.com');
+  am.setRoutingMode('preferred', long);
   const tui = tuiFor(am);
-  for (const line of tui._renderRoutingDetail()) {
-    assert.ok(strip(line).length <= 80, `line is ${strip(line).length} cols: ${strip(line)}`);
-  }
-  assert.match(tui._renderRoutingDetail().map(strip).join('\n'), /Caps set: max@gomokka\.com 50%, kira 50%/, 'lists the accounts that carry a cap');
+  press(tui, 'm');
+  const body = W => tui._renderPanelBody(W).map(strip);
+  for (const line of body(80)) assert.ok(line.length <= 80, `line is ${line.length} cols: ${line}`);
+  assert.deepEqual(body(80), body(200), 'and nothing was cut to get there');
+  assert.match(body(80).join('\n'), /Caps set: a-long-name@example\.com 50%, second 50%/, 'lists the accounts that carry a cap');
 });
 
 test('a 5h window whose reset has PASSED is not "5h full" — the account is free again', () => {
@@ -127,25 +132,22 @@ test('routing screen on a 24-row terminal: the controls line is never pushed off
   });
   am.setRoutingMode('preferred', 'acct0');
   const tui = tuiFor(am);
-  tui.mode = 'routing';
+  press(tui, 'm');
   for (let i = 0; i < 3; i++) tui.active.set('r' + i, { started: Date.now(), t: '12:00', method: 'POST', path: '/v1/messages', account: 'acct1' });
-  const rows = process.stdout.rows, cols = process.stdout.columns;
-  process.stdout.rows = 24; process.stdout.columns = 100;
-  let lines;
-  try { lines = captureRender(tui).split(/\r?\n/); } finally { process.stdout.rows = rows; process.stdout.columns = cols; }
+  const lines = screen(tui, { W: 100, H: 24 }).split('\n');
   assert.equal(lines.length, 24);
-  assert.match(lines[23], /^ f Routing:/, `last row must be the controls line: ${lines[23]}`);
+  assert.match(lines[23], /Enter change.*Esc Back/, `last row must be the controls line: ${lines[23]}`);
   assert.ok(lines.some(l => /Pinned to acct0/.test(l)), 'the pin line is on screen');
 });
 
 test('pressing a with nothing pinned does not offer to "unpin"', () => {
   const am = new AccountManager([oauth('a1'), oauth('a2')], 0.90);
   const tui = tuiFor(am);
-  tui.mode = 'routing';
-  tui._keyRouting('a');
+  press(tui, 'm', 'a');
   assert.notEqual(tui.mode, 'confirm', 'no confirm dialog when there is nothing to unpin');
+  assert.match(screen(tui), /No account is pinned/);
   am.setRoutingMode('preferred', 'a2');
-  tui._keyRouting('a');
+  press(tui, 'a');
   assert.equal(tui.mode, 'confirm', 'with a pin, a asks to unpin');
 });
 

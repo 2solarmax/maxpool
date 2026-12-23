@@ -122,6 +122,7 @@ test('editTable: a second edit changes one cell of the saved table and keeps the
   const s = legacyScheduler();
   s.routingMode = 'prefer-kimi';
   s.moveTable = editTable(s, 'kimi', 'zai', A);
+  s.routingMode = 'balance';   // the mode moved on under the saved table: the origin must not follow it
   const again = editTable(s, 'claude', 'codex', N);
   assert.equal(again.from, 'prefer-kimi');
   assert.equal(again.cells.kimi.zai, A, 'the first edit survives');

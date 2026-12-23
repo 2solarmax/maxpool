@@ -40,8 +40,8 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
-import { readMoveTable, cellOf, cellsFor, sameCells } from './move-table.js';
-import { sessionThresholdOf, readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
+import { readMoveTable, cellOf, cellsFor, sameCells, sessionThresholdOf } from './move-table.js';
+import { readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
   latencyHold, trialDueAt, exportLimit, importLimit, limitGated, limitRecovering,
@@ -3270,7 +3270,6 @@ export class AccountManager {
     return this.capLiftActive(account, now, { peek: true }) && account.capLift?.mode !== 'giveback';
   }
 
-  /** True while the account's usage cap is suspended by a held full-refill reset. */
   /** True while the account's usage cap is suspended by a held full-refill reset. On the
    *  routing path (the default): a lift that has run out is ENDED here, as before, and
    *  logged with the reason. With `peek` (the screen and the status export): the same
@@ -4475,7 +4474,6 @@ export class AccountManager {
     if (this.pinExpiresAt == null || now < this.pinExpiresAt) return false;
     // Which pin ended, so a caller clears its saved copy only if it is still that pin.
     this.lastPinEnded = { at: now, account: this.preferredAccountName, expiresAt: this.pinExpiresAt };
-    this.lastPinEndedAt = now;
     this.setRoutingMode('automatic');
     return true;
   }
@@ -5290,7 +5288,7 @@ export class AccountManager {
     return true;
   }
 
-  // Legacy shim — the TUI routing screen still cycles this. Maps to the new mode.
+  // Legacy shim: nothing in src calls it any more. Maps to the new mode.
   setCrossProviderFallbackPolicy(policy) {
     if (!['never', 'when-exhausted', 'always'].includes(policy)) return false;
     this.scheduler.crossProviderFallbackPolicy = policy;
@@ -5320,16 +5318,6 @@ export class AccountManager {
     const per = this.scheduler.providers?.[providerKey]?.claudeFallback;
     const valid = new Set(['never', 'when-exhausted', 'always']);
     return valid.has(per) ? per : this._crossProviderFallbackPolicy();
-  }
-
-  setClaudeFallbackForProvider(providerKey, policy) {
-    const valid = new Set(['never', 'when-exhausted', 'always']);
-    if (!providerKey || !valid.has(policy)) return false;
-    const providers = { ...(this.scheduler.providers || {}) };
-    providers[providerKey] = { ...(providers[providerKey] || {}), claudeFallback: policy };
-    this.scheduler.providers = providers;
-    this._peakCache = null;   // provider settings changed → peak memo is stale (MINOR 10)
-    return true;
   }
 
   /** Peak settings setter (TUI + config writes). Validates, spread-preserves sibling
@@ -5575,13 +5563,12 @@ export class AccountManager {
     return true;
   }
 
-  // A mirror is not a local account. Only the serving pool's policy can open its
-  // cells. Keep the legacy path for two unedited installations and older links.
-  /** A mirror row follows the serving pool's table when that pool's table is edited; with
-   *  none it follows this pool's own. Validated on read; cached per status object. */
+  /** The edited table that decides moves to this row, or null when none does and the mode
+   *  and the keys g, k, o decide. A local row follows this pool's table. A cloud row follows
+   *  the serving pool's table when that pool reports an edited one; otherwise it follows this
+   *  pool's MODE AND KEYS, never this pool's table. Validated on read; cached per status object. */
   _movePolicy(account) {
-    const local = this._moveTable();
-    if (!account.remote) return local;
+    if (!account.remote) return this._moveTable();
     // A mirror follows the serving pool's table only when that pool's own router would apply
     // one: it reports `mode: custom` exactly then (routing-settings.js: whenever a saved table
     // is edited). A pool with no edited table leaves its rows to this pool's rules, as before
@@ -5620,13 +5607,12 @@ export class AccountManager {
     const scan = this._moveScan?.ri === ri ? this._moveScan : null;
     const origin = scan?.origin ?? this._chatProvider(ri);
     if (origin === family || !table.edited.has(`${origin}>${family}`)) return 'legacy';
-    return this._moveAllowed(table, family, ri) ? 'allow' : 'deny';
+    return this._moveAllowed(table, family, ri, scan, origin) ? 'allow' : 'deny';
   }
 
-  _moveAllowed(table, family, ri) {
-    const scan = this._moveScan?.ri === ri ? this._moveScan : null;
-    const origin = scan?.origin ?? this._chatProvider(ri);
-    if (origin === family) return true;
+  /** The cell's answer for a chat of `origin`, a different provider; `scan` is the selection
+   *  this question belongs to, or null outside one. Asked by _moveDecision only. */
+  _moveAllowed(table, family, ri, scan, origin) {
     const cell = cellOf(table.cells, origin, family);
     if (cell !== 'when-out') return cell === 'anytime';
     if (!scan || scan.checking) return true; // shape-only queries outside selection

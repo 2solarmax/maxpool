@@ -38,10 +38,11 @@ test('W2 the canonical am.accounts order is NOT mutated (routing/index actions u
 
 test('W2 _selectableIndexes is in DISPLAY order with the selectability filter intact', () => {
   const am = mixedManager();
-  const tui = new TUI({ accountManager: am });
-  // 'prefer' excludes providers → only the two OAuth accounts, in display order.
-  assert.deepEqual(tui._selectableIndexes('prefer'), [0, 2],
-    'prefer nav visits OAuth accounts in display order and never a provider');
+  // Only what the config holds can be deleted: here the two OAuth accounts and Kimi, not GLM.
+  const tui = new TUI({ accountManager: am, config: { accounts: [{ name: 'oauthB', type: 'oauth' }, { name: 'oauthA', type: 'oauth' }], providers: [{ name: 'kimi', provider: 'kimi' }] } });
+  assert.deepEqual(tui._selectableIndexes('toggle'), [0, 2, 3, 1], 'every row, in display order');
+  assert.deepEqual(tui._selectableIndexes('delete'), [0, 2, 3], 'the filter drops a row and keeps the order');
+  assert.deepEqual(tui._pinnable().map(a => a.name), ['oauthA', 'oauthB'], 'the pin list never offers a provider');
 });
 
 // ── W3: the "Provider" column shows the real vendor ──────────────────────────────

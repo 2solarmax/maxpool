@@ -44,7 +44,6 @@ export function remaining(ms) {
 const S = (code, s) => `\x1b[${code}m${s}\x1b[0m`;
 const bold = (s) => S(1, s);
 const dim = (s) => S(2, s);
-const red = (s) => S(31, s);
 const green = (s) => S(32, s);
 const yellow = (s) => S(33, s);
 const cyan = (s) => S(36, s);
@@ -71,7 +70,6 @@ export function listWindow(items, pick, max, row) {
   return out;
 }
 const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
-const title = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
 
 /** A fresh editor. `view` is what the screen shows; the table cursor starts on
  *  Claude → GLM, the cell that mattered on 2026-12-14. */
@@ -136,7 +134,7 @@ export const SWITCHES = [
 /** Said under the table and under the pause point: which accounts a setting governs. */
 export const APPLIES_TO = 'For this Mac\'s accounts. Cloud accounts follow the cloud\'s edited table, else this Mac\'s earlier Claude → GLM/Kimi keys (one-account mode; not on screen).';
 
-export const PEAK_FAMILIES = ['claude', 'zai', 'kimi', 'codex'];
+export const PEAK_FAMILIES = MOVE_ROWS;
 
 /** The pin banner, on every screen: `Pinned to <account> · ends 15:40 · 39m left`. A pin
  *  saved before pins had an end has none; it shows `no end set` and a restart keeps it. */
@@ -149,7 +147,6 @@ export function pinBanner({ account, endAt }, now = Date.now(), where = 'routing
 
 /** The move-over table, the cursor cell in brackets. */
 export function tableLines(cells, sel) {
-  if (!cells) return [` ${dim('Where a chat may move: the router has not reported its cells')}`];
   const col = 11;
   const out = [` Where a chat may move ${dim('· row: where it started · column: where it may go')}`];
   out.push(`   ${pad('', 9)}${MOVE_ROWS.map(to => dim(pad(PROVIDER_LABEL[to], col))).join('')}`);
@@ -166,6 +163,8 @@ export function tableLines(cells, sel) {
   }
   return out;
 }
+
+export const NO_PEAK_NOTE = dim('   No peak hours set for it: d and c do nothing until a window is.');
 
 /** The control rows under the table. Each shows the value in force and its key. */
 export function controlLines(ctx) {
@@ -184,7 +183,7 @@ export function controlLines(ctx) {
   // Every word fits 80 columns: no "peak hours set" note on the row (the provider has none
   // when d and c read as shipped and no window is in force; the help under the row says it).
   out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${capPart}${tag('peak')}`);
-  if (!pk.windows) out.push(dim('   No peak hours set for it: d and c do nothing until a window is.'));
+  if (!pk.windows) out.push(NO_PEAK_NOTE);
   const on = SWITCHES.filter(sw => ctx.switches?.[sw.id]).length;
   out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}${tag('switches')}`);
   out.push(` ${bold('p')} Pin  ${ctx.pin ? `${cyan(ctx.pin.account)} ${dim('· a unpin')}` : dim('no account pinned · choose one, then how long')}`);
@@ -260,5 +259,3 @@ export function switchesLines(switches, pick, tags = {}) {
   out.push(` ${dim('up/down choose · Enter flip · Esc back')}`);
   return out;
 }
-
-export { title, red };

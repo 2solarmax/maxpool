@@ -9,6 +9,8 @@ import { TUI } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
 import { adoptCommittedSwitch, applyTerminalSave } from '../src/per-person-routing.js';
 import { applySettingsChange } from '../src/config.js';
+import { editTable } from '../src/move-table.js';
+import { chooseMode, press, screen, setCell, settle } from './helpers/routing-screen.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -260,26 +262,32 @@ test('a mode change that cannot be saved is reported, and nothing changes in the
   const tui = new TUI({ accountManager: am, config, saveConfig: async () => { throw new Error('disk full'); } });
   const logs = [];
   tui._addLog = line => logs.push(line);   // the constructor takes no logger
-  await tui._cycleRoutingMode();
+  press(tui, 'm');
+  chooseMode(tui, 'balance');
+  await settle();
   assert.equal(am.scheduler.routingMode, 'sticky', 'the running pool never leaves the mode that is on disk');
   assert.deepEqual(config.scheduler, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' }, 'memory is untouched too');
   assert.equal(logs.length, 1);
   assert.match(logs[0], /Could not save: disk full/, 'the operator is told');
+  assert.match(screen(tui), /Could not save: disk full/, 'on the routing screen too');
 });
 
-test('a mode change reaches the running pool only once it is saved, and a second press during the save is ignored', { timeout: 20_000 }, async () => {
+test('a mode change reaches the running pool only once it is saved, and a second press during the save is refused', { timeout: 20_000 }, async () => {
   const am = new AccountManager(accounts(), 0.9, { routingMode: 'sticky' });
   const config = { scheduler: { routingMode: 'sticky' } };
   const saves = [];
   let release;
   const tui = new TUI({ accountManager: am, config, saveConfig: (_c, _a, settings) => { saves.push(settings); return new Promise(resolve => { release = resolve; }); } });
   tui._addLog = () => {};
-  const first = tui._cycleRoutingMode();
-  await tui._cycleRoutingMode();
-  assert.deepEqual(saves, [{ scheduler: { routingMode: 'balance' } }], 'one save for two presses');
+  press(tui, 'm');
+  chooseMode(tui, 'balance');
+  press(tui, 'f', 'up', 'enter');   // a second choice while the first is being saved
+  await settle();
+  assert.deepEqual(saves, [{ scheduler: { routingMode: 'balance' }, clearMoveTable: true }], 'one save for two presses');
+  assert.match(screen(tui), /A save is still running/, 'and the second is refused out loud');
   assert.equal(am.scheduler.routingMode, 'sticky', 'the pool still runs the saved mode while the save is in flight');
   release();
-  await first;
+  await settle();
   assert.equal(am.scheduler.routingMode, 'balance', 'the pool switches once the save has succeeded');
   assert.equal(config.scheduler.routingMode, 'balance');
 });
@@ -291,36 +299,43 @@ test('each settings action saves exactly what it changed', async t => {
   delete process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS;
   t.after(() => { if (override !== undefined) process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS = override; });
   const zai = { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'fixture', upstream: 'http://127.0.0.1:9' };
+  const scheduler = { routingMode: 'sticky', weeklyAwareScoring: true, stickyBusyBudgetMs: 60000,
+    providers: { zai: { peakWindows: [{ days: [1], startMin: 540, endMin: 600 }], peakCap: 1, peakDepreference: true } } };
+  // From the routing screen, by key; automatic updates by their own action.
   const cases = [
-    ['_cycleRoutingMode', { scheduler: { routingMode: 'balance' } }],
-    ['_cycleStickyBusyBudget', { scheduler: { stickyBusyBudgetMs: 120000 } }],
-    ['_toggleWeeklyAware', { scheduler: { weeklyAwareScoring: false } }],
-    ['_toggleChatGPTSessionRouting', { providers: { codex: { sessionRouting: 'same-provider' } } }],
-    ['_toggleAutoUpdate', { top: { updateCheck: true, autoUpdate: true, autoApply: true } }],
-    ['_togglePeakDepreference', { providers: { zai: { peakDepreference: false } } }],
-    ['_cyclePeakCap', { providers: { zai: { peakCap: 0.75 } } }],
+    ['a mode', tui => chooseMode(tui, 'balance'), { scheduler: { routingMode: 'balance' }, clearMoveTable: true }],
+    ['b', tui => press(tui, 'b'), { scheduler: { stickyBusyBudgetMs: 120000 } }],
+    ['w', tui => press(tui, 'w'), { scheduler: { weeklyAwareScoring: false } }],
+    ['o, Never', tui => { press(tui, 'o'); setCell(tui, 'never'); }, { scheduler: { moveTable: editTable(scheduler, 'codex', 'claude', 'never') } }],
+    ['g, When out', tui => { press(tui, 'g'); setCell(tui, 'when-out'); }, { scheduler: { moveTable: editTable(scheduler, 'claude', 'zai', 'when-out') } }],
+    ['automatic updates', tui => tui._toggleAutoUpdate(), { top: { updateCheck: true, autoUpdate: true, autoApply: true } }],
+    ['d', tui => press(tui, 'd'), { providers: { zai: { peakDepreference: false } } }],
+    ['c', tui => press(tui, 'c'), { providers: { zai: { peakCap: 0.75 } } }],
   ];
-  for (const [method, expected] of cases) {
+  for (const [name, act, expected] of cases) {
     const saves = [];
-    const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }, zai], 0.9,
-      { routingMode: 'sticky', weeklyAwareScoring: true, stickyBusyBudgetMs: 60000, providers: { zai: { peakWindows: [{ days: [1], startMin: 540, endMin: 600 }], peakCap: 1, peakDepreference: true } } });
+    const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }, zai], 0.9, structuredClone(scheduler));
     const tui = new TUI({ accountManager: am, config: { scheduler: {}, updateCheck: false, autoUpdate: false, autoApply: false },
       saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
     tui._addLog = () => {};
-    await tui[method]();
-    assert.deepEqual(saves, [expected], `${method} saves its own setting`);
+    press(tui, 'm');
+    await act(tui);
+    await settle();
+    assert.deepEqual(saves, [expected], `${name} saves its own setting`);
   }
-  // The provider fallback is asked for by key (g = GLM, k = Kimi).
+  // A cell change asks first: nothing is saved before the answer.
   const saves = [];
   const am = new AccountManager([zai], 0.9, { routingMode: 'sticky' });
   const tui = new TUI({ accountManager: am, config: { scheduler: {} }, saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
   tui._addLog = () => {};
-  let confirmed = null;
-  tui._confirm = (_title, _text, apply) => { confirmed = apply; };
-  tui._cycleProviderClaudeFallback('zai');   // off to on asks first
-  assert.equal(typeof confirmed, 'function', 'turning the fallback on asks first');
-  await confirmed();
-  assert.deepEqual(saves, [{ providers: { zai: { claudeFallback: 'when-exhausted' } } }], 'the GLM fallback saves its own setting');
+  press(tui, 'm', 'g', 'enter', 'down', 'enter');
+  await settle();
+  assert.equal(tui.mode, 'confirm', 'letting Claude chats move to GLM asks first');
+  assert.deepEqual(saves, []);
+  press(tui, 'y');
+  await settle();
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].scheduler.moveTable.cells.claude.zai, 'when-out');
 });
 
 // The pin lives in the same file as the settings. An account edit that clears or
@@ -370,12 +385,12 @@ test('failed saves never activate or announce a new setting', async () => {
   tui._addLog = line => logs.push(line);
   const state = () => JSON.stringify([config, am.scheduler, tui.hideDisabled]);
   const before = state();
-  let confirm;
-  tui._confirm = (_title, _text, apply) => { confirm = apply; };
-  tui._cycleProviderClaudeFallback('zai');
-  for (const action of [confirm, () => tui._keyNormal('h'), () => tui._togglePeakDepreference(),
-    () => tui._cyclePeakCap(), () => tui._toggleWeeklyAware(), () => tui._toggleAutoUpdate()]) {
+  press(tui, 'm');
+  for (const action of [() => { press(tui, 'g'); setCell(tui, 'when-out'); }, () => chooseMode(tui, 'balance'),
+    () => tui._keyNormal('h'), () => press(tui, 'd'), () => press(tui, 'c'), () => press(tui, 'w'), () => press(tui, 'b'),
+    () => tui._toggleAutoUpdate()]) {
     await action();
+    await settle();
     assert.deepEqual(logs.splice(0), ['Could not save: disk full']);
     assert.equal(state(), before, 'neither the router nor its configuration changed');
   }

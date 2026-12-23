@@ -124,11 +124,11 @@ test('peak: over the cap it is still tier 2 (benched from selection during peak)
     'the cap must still bite above 50% weekly');
 });
 
-// --- TUI: the 'w' key is wired (footer + toggle + persistence) ----------------
+// --- TUI: the 'w' key is wired (screen + toggle + persistence) ----------------
 
-test('tui: routing footer shows score:weekly, and the w key flips + persists it', async () => {
+test('tui: the routing screen shows that the week counts, and the w key flips + persists it', async () => {
   const { TUI } = await import('../src/tui.js');
-  const { strip } = (await import('../src/tui.js')).__tuiTest;
+  const { press, screen, settle } = await import('./helpers/routing-screen.js');
   const saved = [];
   const am2 = new AccountManager(
     [{ name: 'glm', type: 'provider', provider: 'zai', apiKey: 'zk', profiles: ['all'] }],
@@ -145,21 +145,19 @@ test('tui: routing footer shows score:weekly, and the w key flips + persists it'
     config: { proxy: { port: 3456 }, scheduler: am2.scheduler },
     saveConfig: async c => { saved.push(JSON.parse(JSON.stringify(c.scheduler))); },
   });
-  tui.mode = 'routing';
-  let f = strip(tui._renderFooter());
-  assert.match(f, /score:weekly/, 'default ON renders as weekly');
+  press(tui, 'm');
+  assert.match(screen(tui), /w Count the week on · default/, 'default ON');
 
-  tui._keyRouting('w');   // the REAL key path — a test that only calls the method
-  await new Promise(r => setTimeout(r, 0));   // _keyRouting doesn't await the async toggle
+  press(tui, 'w');   // the REAL key path — a test that only calls the method proves less
+  await settle();
   assert.equal(am2.scheduler.weeklyAwareScoring, false, 'live flag flipped');
   assert.equal(saved.at(-1).weeklyAwareScoring, false, 'persisted to config');
-  f = strip(tui._renderFooter());
-  assert.match(f, /score:5h-only/, 'footer reflects the flip');
+  assert.match(screen(tui), /w Count the week off · local/, 'the screen reflects the flip');
 
-  await tui._toggleWeeklyAware();
+  press(tui, 'w');
+  await settle();
   assert.equal(am2.scheduler.weeklyAwareScoring, true);
-  f = strip(tui._renderFooter());
-  assert.match(f, /score:weekly/, 'round-trips back to weekly');
+  assert.match(screen(tui), /w Count the week on/, 'round-trips back to on');
 });
 
 

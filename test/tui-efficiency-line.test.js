@@ -44,7 +44,7 @@ test('renders Cache then Moves directly under the Routing line, and not at all w
   assert.doesNotMatch(frame[cache], /miss|of cost/, 'the overview shows cache hit rates');
   assert.match(frame[cache], /\[15m\/24h\] .*Claude 99%\/99%/, 'the two windows stay beside the provider');
   assert.match(frame[moves], /cross 0\/100/, 'the Moves line carries the move figures');
-  tui.mode = 'routing';
+  tui._key('m');
   assert.match(frameAt(tui, 80).find(l => l.trim().startsWith('Cache misses')), /Claude 25k tok/, 'Routing includes detailed cache figures at terminal width');
 });
 
@@ -66,7 +66,7 @@ test('80-column Cache keeps every provider visible and Routing shows all three m
   assert.match(cache, /Claude 40%\/40% · GLM 90%\/90% · Codex 80%\/80%/, cache);
   assert.match(cache, /⚠/, 'the cache alert remains visible alongside all three providers');
   assert.doesNotMatch(cache, /miss|of cost/);
-  tui.mode = 'routing';
+  tui._key('m');
   const detail = frameAt(tui, 80).find(row => row.trim().startsWith('Cache misses'));
   assert.match(detail, /\[15m\]  Claude 150k tok · GLM 25k tok · Codex 50k tok/, detail);
 });

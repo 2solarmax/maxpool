@@ -12,14 +12,11 @@
 // and how often a running reply carried the account across it. Counts only: no account
 // name, no request, no person, bounded to the last 24 hours.
 
-import { sessionThresholdOf } from './move-table.js';
+import { MOVE_ROWS, sessionThresholdOf } from './move-table.js';
 import { ROUTING_SETTINGS_VERSION } from './routing-settings.js';
 
 const fraction = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 1 ? v : null);
 const openFraction = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1 ? v : null);
-
-/** The account's own 5-hour pause point from its config entry or a status row, or null. */
-export { sessionThresholdOf };
 
 /** The cloud's weekly bands, all four or none: soft ≤ reserve ≤ critical ≤ exhausted, each
  *  in (0, 1]. A partial or disordered set is not reported, so cloud and local bands never mix. */
@@ -67,7 +64,7 @@ const HOUR_MS = 3_600_000;
 const WINDOW_MOVE_MS = 60_000;
 /** "Near" the pause point: within this many points below it when the chat started. */
 export const NEAR_PAUSE = 0.05;
-const FAMILIES = new Set(['claude', 'zai', 'kimi', 'codex']);
+const FAMILIES = new Set(MOVE_ROWS);
 const AGE_BUCKETS = [['under1m', 60_000], ['under5m', 300_000], ['under30m', 1_800_000], ['older', Infinity]];
 const RISE_BUCKETS = [['none', 0], ['upTo1', 0.01], ['upTo3', 0.03], ['upTo5', 0.05], ['over5', Infinity]];
 
@@ -122,7 +119,6 @@ export class QuotaObservations {
     this._hours = new Map();   // hour index → Map(family → counts)
   }
 
-  /** The snapshot to keep on a lease at dispatch: numbers and the family only. */
   /** The snapshot to keep on a lease at dispatch: numbers and the family only. `util` is
    *  the reading ADMISSION saw; the reply's own first reading is set on it later as
    *  `base` (see setBaseline), and "during the reply" is measured from that. */

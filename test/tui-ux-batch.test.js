@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TUI, __tuiTest } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
+import { press, screen, setCell, settle } from './helpers/routing-screen.js';
 
 const { strip } = __tuiTest;
 const DIM = '\x1b[2m';
@@ -57,26 +58,22 @@ test('A1 an ENABLED account is NOT dimmed', () => {
   assert.ok(!strip(enabled).includes('✕ disabled'));
 });
 
-// ── A3: the routing footer shows the CURRENT cross-provider policy inline ─────────
+// ── A3: the routing screen shows the CURRENT cross-provider policy ────────────────
 
-test('A3 the routing footer shows GLM and Kimi SEPARATELY and updates at the keypress', () => {
+test('A3 the routing screen shows GLM and Kimi SEPARATELY and updates once an edit is confirmed', async () => {
   const am = mgr();
   am.addAccount({ name: 'glm', type: 'provider', provider: 'zai', apiKey: 'zk' });
   am.addAccount({ name: 'kimi', type: 'provider', provider: 'kimi', apiKey: 'kk' });
   const tui = tuiFor(am);
-  tui.mode = 'routing';
-
   // Unset per-provider ⇒ inherits the global policy (no shadowing).
   am.setCrossProviderFallbackPolicy('never');
-  let f = strip(tui._renderFooter());
-  assert.match(f, /GLM: never/);
-  assert.match(f, /Kimi: never/);
+  press(tui, 'm', 'g');
+  assert.match(screen(tui), /^ {3}Claude {3}— {10}\[Never\] {4}Never /m);
 
   // Steering ONE provider must not move the other — the whole point of the split.
-  am.setClaudeFallbackForProvider('zai', 'when-exhausted');
-  f = strip(tui._renderFooter());
-  assert.match(f, /GLM: when-exhausted/, 'GLM updated');
-  assert.match(f, /Kimi: never/, 'Kimi is independent');
+  setCell(tui, 'when-out');
+  await settle();
+  assert.match(screen(tui), /^ {3}Claude {3}— {10}\[When out\] Never /m, 'GLM updated, Kimi is independent');
 });
 
 test('A3 per-provider gate: GLM eligible for a Claude session while Kimi stays barred', () => {
@@ -91,7 +88,7 @@ test('A3 per-provider gate: GLM eligible for a Claude session while Kimi stays b
   assert.equal(am._isRequestCompatible(glm, 'all', req), false, 'both off by default');
   assert.equal(am._isRequestCompatible(kimi, 'all', req), false);
 
-  am.setClaudeFallbackForProvider('zai', 'when-exhausted');
+  am.scheduler.providers = { ...am.scheduler.providers, zai: { claudeFallback: 'when-exhausted' } };
   assert.equal(am._isRequestCompatible(glm, 'all', req), true, 'GLM now allowed');
   assert.equal(am._isRequestCompatible(kimi, 'all', req), false, 'Kimi still barred — independent');
 });
