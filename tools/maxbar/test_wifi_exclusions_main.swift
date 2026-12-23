@@ -242,6 +242,30 @@ do {
     check(!WiFiPath(associated: true, router: "172.20.100.1", route: "en0").isPhone, "a similar address is not tethering")
     check(!WiFiPath(associated: false, router: "172.20.10.1", route: "en0").isPhone, "a stale router without a link is not the phone")
 }
+// What curl printed: the page, the status, the address the request left from.
+do {
+    let apple = WebCheck(exit: 0, output: "<BODY>Success</BODY>\n200\n192.0.2.4", expecting: "Success")
+    check(apple.passed && apple.localAddress == "192.0.2.4", "the expected page passes, with the address it came over")
+    let google = WebCheck(exit: 0, output: "204\n192.0.2.4", expecting: nil)
+    check(google.passed && google.localAddress == "192.0.2.4", "an empty 204 passes")
+    let login = WebCheck(exit: 0, output: "<html>Log in\n200\n192.0.2.4", expecting: "Success")
+    check(!login.passed && login.answered, "a login page is an answer, not a pass")
+    let redirect = WebCheck(exit: 0, output: "302\n192.0.2.4", expecting: nil)
+    check(!redirect.passed && redirect.answered, "a redirect to a login page is an answer, not a pass")
+    let timeout = WebCheck(exit: 28, output: "000", expecting: "Success")
+    check(!timeout.passed && !timeout.answered && timeout.localAddress == nil, "a timeout is no answer")
+    let silent = WebCheck(exit: 28, output: "000\n192.0.2.4", expecting: nil)
+    check(!silent.passed && !silent.answered, "a connection that never sent a page is no answer")
+    check(!WebCheck(exit: -1, output: "launch failed: x", expecting: "Success").answered, "a check that could not run is no answer")
+    check(!WebCheck(exit: 9, output: "", expecting: nil).passed, "a killed check does not pass")
+}
+// The two sites are asked together and the first good answer decides.
+do {
+    let began = Date()
+    let first = race([{ @Sendable in Thread.sleep(forTimeInterval: 5); return 1 }, { @Sendable in 2 }], until: { $0 == 2 })
+    check(first == [2] && Date().timeIntervalSince(began) < 4, "a good answer does not wait for the slow site")
+    check(race([{ @Sendable in 1 }, { @Sendable in 3 }], until: { $0 == 2 }).sorted() == [1, 3], "with no good answer every result is in")
+}
 // A connected link, a tunnel taking the route, then a teardown mid-check.
 do {
     let wifi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
@@ -252,12 +276,91 @@ do {
     check(!g.due && g.failures == 0, "tunnel failure is not Wi-Fi loss")
     g.observe(before: vpn, after: wifi, online: false)
     check(g.failures == 0, "discard check spanning tunnel teardown")
-    for _ in 0..<3 { g.observe(before: wifi, after: wifi, online: false) }
-    check(!g.due, "three failures on the new route are not enough while associated")
+    // A Wi-Fi that stays connected gets eight failed checks (each check can take up to
+    // 13 s, so 2 to 4 min): the 2026-12-21 switch to the phone came after four.
+    for _ in 0..<7 { g.observe(before: wifi, after: wifi, online: false) }
+    check(!g.due, "seven failures on the new route are not enough while associated")
     g.observe(before: wifi, after: wifi, online: false)
     check(g.due, "lasting ordinary Wi-Fi outage still reaches the phone")
     g.observe(before: wifi, after: wifi, online: true)
     check(!g.due && g.failures == 0, "recovery clears the clock")
+    for _ in 0..<23 { g.observe(before: wifi, after: wifi, online: false, slow: true) }
+    check(!g.due, "pages time out but pings are answered: the Wi-Fi is kept past eight checks")
+    g.observe(before: wifi, after: wifi, online: false, slow: true)
+    check(g.due, "a Wi-Fi that serves no page for 24 checks is left all the same")
+    g = OutageGate()
+    for _ in 0..<9 { g.observe(before: wifi, after: wifi, online: false, slow: true) }
+    g.observe(before: wifi, after: wifi, online: false)
+    check(!g.due, "one lost ping among slow checks does not end the wait")
+    for _ in 0..<6 { g.observe(before: wifi, after: wifi, online: false); g.observe(before: wifi, after: wifi, online: false, slow: true) }
+    check(!g.due, "seven unanswered checks are not enough")
+    g.observe(before: wifi, after: wifi, online: false)
+    check(g.due && g.failures == 23, "eight unanswered checks are, whatever came between")
+    var phoneGate = OutageGate()
+    var onPhone = WiFiPath(associated: true, router: "172.20.10.1", route: "en0")
+    for _ in 0..<3 { phoneGate.observe(before: onPhone, after: onPhone, online: false) }
+    check(!phoneGate.due, "four failed checks still decide on the phone")
+    var slowPhone = OutageGate()
+    for _ in 0..<4 { slowPhone.observe(before: onPhone, after: onPhone, online: false, slow: true) }
+    check(slowPhone.due, "a slow phone still gets its Wi-Fi search after four")
+    phoneGate.observe(before: onPhone, after: onPhone, online: false)
+    check(phoneGate.due, "the phone keeps its old four-check rule")
+    // A phone with no internet: a saved Wi-Fi paused only for having no internet is tried again.
+    var ownPhone = onPhone
+    applyLinkNames(&ownPhone, associatedName: phone)
+    var strangerPhone = onPhone
+    applyLinkNames(&strangerPhone, associatedName: car)
+    var atHome = WiFiPath(associated: true, router: "192.0.2.1", route: "en0")
+    applyLinkNames(&atHome, associatedName: home)
+    check(deadPhoneRetry(path: ownPhone, hotspot: phone), "the configured phone, with no internet, gets its Wi-Fi tried again")
+    check(!deadPhoneRetry(path: nil, hotspot: phone), "an unreadable link: ordinary rules")
+    var namedLikePhone = atHome
+    namedLikePhone.phoneName = phone
+    check(!deadPhoneRetry(path: namedLikePhone, hotspot: phone), "a link off the phone subnet is not the phone, whatever name it carries")
+    check(!deadPhoneRetry(path: strangerPhone, hotspot: phone), "another phone is someone's choice: ordinary rules")
+    check(!deadPhoneRetry(path: onPhone, hotspot: phone), "a phone whose name cannot be read is not proven to be the configured one")
+    check(!deadPhoneRetry(path: atHome, hotspot: phone) && !deadPhoneRetry(path: WiFiPath(associated: false, router: nil, route: nil), hotspot: phone),
+          "off the phone: ordinary rules")
+    check(!deadPhoneRetry(path: ownPhone, hotspot: ""), "no hotspot name: ordinary rules")
+    check(!deadPhoneRetry(path: ownPhone, hotspot: phone, handJoined: true) && !deadPhoneRetry(path: ownPhone, hotspot: phone, autoJoin: false)
+          && !deadPhoneRetry(path: ownPhone, hotspot: phone, manualJoining: true),
+          "a hand-chosen phone, Auto-join off or a manual join in progress: ordinary rules")
+    do {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var b = WiFiBenches()
+        b.bench(home, kind: .failed, now: start, noInternet: true)
+        check(b.retryableFromDeadPhone(home, now: start.addingTimeInterval(1)), "a Wi-Fi paused for having no internet is tried again from a dead phone")
+        check(!b.retryableFromDeadPhone(home, now: start.addingTimeInterval(600)), "not once its pause has run out: nothing to lift")
+        check(!b.retryableFromDeadPhone(car, now: start), "a Wi-Fi with no pause is nothing special")
+        b.bench(home, kind: .refused, now: start.addingTimeInterval(60))
+        check(!b.retryableFromDeadPhone(home, now: start.addingTimeInterval(60 + 44)), "a Wi-Fi macOS just refused waits its short pause")
+        b.bench(home, kind: .failed, now: start.addingTimeInterval(60), noInternet: true)
+        check(!b.retryableFromDeadPhone(home, now: start.addingTimeInterval(60 + 44)),
+              "a no-internet failure behind a running refusal does not lift that refusal")
+        check(b.benched(home, now: start.addingTimeInterval(1259)) != nil && b.benched(home, now: start.addingTimeInterval(1260)) == nil,
+              "and that second no-internet failure still backs off for 20 min")
+        b.bench(car, kind: .failed, now: start)
+        check(!b.retryableFromDeadPhone(car, now: start.addingTimeInterval(1)), "a Wi-Fi whose join failed for another reason waits its pause")
+    }
+    // The hold: back on a Wi-Fi from a dead phone, the phone is not dialed from it for 10 minutes.
+    let returned = Date(timeIntervalSince1970: 1_800_000_000), soon = returned.addingTimeInterval(30)
+    let hold = PhoneHold(wifi: home, since: returned)
+    var elsewhere = atHome
+    applyLinkNames(&elsewhere, associatedName: car)
+    check(hold.until == returned.addingTimeInterval(600), "the hold lasts 10 minutes from the return")
+    check(phoneHeldOff(hold, online: false, path: atHome, now: soon),
+          "back on the Wi-Fi it went to, a dead link does not send the Mac to the phone again")
+    check(!phoneHeldOff(hold, online: false, path: atHome, now: hold.until), "the hold ends at its 10 minutes")
+    check(!phoneHeldOff(hold, online: true, path: atHome, now: soon), "internet over the Wi-Fi itself ends the hold")
+    check(!phoneHeldOff(hold, online: false, path: elsewhere, now: soon), "on another network the ordinary outage rules apply")
+    check(!phoneHeldOff(hold, online: false, path: ownPhone, now: soon), "on the phone the hold does not apply")
+    check(!phoneHeldOff(nil, online: false, path: atHome, now: soon), "no hold recorded: ordinary rules")
+    var followed = hold
+    followed.follow(to: car)
+    check(phoneHeldOff(followed, online: false, path: elsewhere, now: soon) && phoneHeldOff(followed, online: false, path: atHome, now: soon),
+          "a hold that followed a join covers both the new Wi-Fi and the one it left")
+    check(followed.until == hold.until, "following a join does not extend the hold")
+    check(!phoneHeldOff(hold, online: false, path: nil, now: soon), "an unreadable link holds nothing")
     g.observe(before: lost, after: lost, online: false)
     check(!g.due, "one disconnected poll is insufficient")
     g.observe(before: lost, after: lost, online: false)
@@ -442,6 +545,44 @@ do {
     check(benchSeconds(failures: 1, transientJoin: false) == 600, "no internet still sits out 10 min")
     check(benchSeconds(failures: 2, transientJoin: false) == 1200, "no internet still doubles")
     check(benchSeconds(failures: 0, transientJoin: false) == 600, "a zero count is treated as the first failure")
+    do {
+        // A no-internet failure never shortens a pause still running. A refusal starts its own
+        // short pause in place of a longer one, so a Wi-Fi that stays refused backs off alone.
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var b = WiFiBenches()
+        b.bench(home, kind: .failed, now: start)
+        b.bench(home, kind: .failed, now: start.addingTimeInterval(60))
+        check(b.benched(home, now: start.addingTimeInterval(1259)) != nil && b.benched(home, now: start.addingTimeInterval(1260)) == nil,
+              "a repeat no-internet failure while paused does not shorten the pause")
+        check(b.repeats(home, kind: .failed) == 2 && b.repeats(home, kind: .refused) == 0, "both counts are kept")
+        // The case that tells "never shorten" apart: a no-internet failure while a refusal's 45 s
+        // pause is running is worth its own 10 min, not the seconds left on that refusal.
+        b.bench(car, kind: .refused, now: start)            // 45 s
+        b.bench(car, kind: .failed, now: start.addingTimeInterval(30))   // 10 min, past the refusal
+        check(b.benched(car, now: start.addingTimeInterval(629)) != nil && b.benched(car, now: start.addingTimeInterval(630)) == nil,
+              "a no-internet failure during a refusal pause keeps its own 10 min")
+        // Here the refusal's pause is the longer one: a second refusal is worth 3 min.
+        b.clear(car)
+        b.bench(car, kind: .refused, now: start)
+        b.bench(car, kind: .refused, now: start.addingTimeInterval(60))   // 3 min, to 240
+        b.bench(car, kind: .failed, now: start.addingTimeInterval(90))    // 10 min, to 690
+        check(b.benched(car, now: start.addingTimeInterval(689)) != nil && b.benched(car, now: start.addingTimeInterval(690)) == nil,
+              "a repeat no-internet failure while paused does not shorten the pause")
+        b.bench(phone, kind: .failed, now: start)           // 10 min
+        b.bench(phone, kind: .failed, now: start.addingTimeInterval(60))   // 20 min
+        b.bench(phone, kind: .failed, now: start.addingTimeInterval(700))  // 40 min, to 3100
+        check(b.benched(phone, now: start.addingTimeInterval(3099)) != nil && b.benched(phone, now: start.addingTimeInterval(3100)) == nil,
+              "a longer new pause replaces the shorter one still running")
+        b.bench(home, kind: .refused, now: start.addingTimeInterval(120))
+        check(b.benched(home, now: start.addingTimeInterval(164)) != nil && b.benched(home, now: start.addingTimeInterval(165)) == nil,
+              "a refusal starts its short pause in place of a longer one")
+        check(b.repeats(home, kind: .refused) == 1 && b.repeats(home, kind: .failed) == 2, "a refusal does not touch the no-internet count")
+        b.bench("SyntheticCafe-Net", kind: .refused, now: start)
+        check(b.benched("SyntheticCafe-Net", now: start.addingTimeInterval(44)) != nil && b.benched("SyntheticCafe-Net", now: start.addingTimeInterval(45)) == nil,
+              "a first refusal still sits out its short pause")
+        b.clear("SyntheticCafe-Net")
+        check(b.benched("SyntheticCafe-Net", now: start) == nil && b.repeats("SyntheticCafe-Net", kind: .refused) == 0, "a cleared Wi-Fi has no pause and no count")
+    }
     check(benchDurationText(45) == "45 s" && benchDurationText(90) == "90 s", "a short pause is logged in seconds, never as 0 min")
     check(benchDurationText(600) == "10 min" && benchDurationText(7200) == "120 min", "a long pause is logged in minutes")
 
