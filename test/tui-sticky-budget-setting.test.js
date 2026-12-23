@@ -4,17 +4,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
-import { TUI, __tuiTest } from '../src/tui.js';
+import { TUI } from '../src/tui.js';
+import { press, screen, settle } from './helpers/routing-screen.js';
 import { remotePool, bootLink, bigBody, pinRefusal, postTurn } from './link-fixture.js';
 
-const { strip } = __tuiTest;
 delete process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS;
 
 test('the routing screen shows the setting at its 60s default', () => {
   const am = new AccountManager([], 0.9);
   const tui = new TUI({ accountManager: am, config: { proxy: { port: 3456 } } });
-  const detail = tui._renderRoutingDetail().map(strip);
-  assert.ok(detail.some(l => l.includes('Wait for busy account  60s')), detail.join('\n'));
+  press(tui, 'm');
+  assert.match(screen(tui), /b Wait for busy account 60s · default/);
 });
 
 test('an edit is saved to config and the next request uses it', async () => {
@@ -29,10 +29,12 @@ test('an edit is saved to config and the next request uses it', async () => {
   const saved = [];
   const tui = new TUI({ accountManager: am, config, saveConfig: async c => { saved.push(JSON.parse(JSON.stringify(c.scheduler))); } });
   try {
-    await tui._cycleStickyBusyBudget();   // 60s → 120s
-    await tui._cycleStickyBusyBudget();   // 120s → off
+    press(tui, 'm', 'b');   // 60s → 120s
+    await settle();
+    press(tui, 'b');        // 120s → off
+    await settle();
     assert.equal(saved.at(-1).stickyBusyBudgetMs, 0, 'saved to config');
-    assert.ok(tui._renderRoutingDetail().map(strip).some(l => l.includes('Wait for busy account  off')));
+    assert.match(screen(tui), /b Wait for busy account off/);
     assert.equal(new AccountManager([], 0.9, saved.at(-1)).scheduler.stickyBusyBudgetMs, 0, 'a restart reads it back');
     // Live: a warm conversation's busy refusal now moves at once instead of waiting.
     const body = bigBody(260_000, true);
@@ -51,9 +53,10 @@ test('an env override shows as "(env)" and b does not save a setting the server 
     const am = new AccountManager([], 0.9);
     const saved = [];
     const tui = new TUI({ accountManager: am, config: { proxy: { port: 3456 }, scheduler: {} }, saveConfig: async c => { saved.push(c); } });
-    const detail = tui._renderRoutingDetail().map(strip);
-    assert.ok(detail.some(l => l.includes('Wait for busy account  off (env)')), `shows the value in force: ${detail.join('\n')}`);
-    await tui._cycleStickyBusyBudget();
+    press(tui, 'm');
+    assert.match(screen(tui), /b Wait for busy account off \(env\)/, 'shows the value in force');
+    press(tui, 'b');
+    await settle();
     assert.equal(saved.length, 0, 'nothing saved while the env pins it');
     assert.equal(am.scheduler.stickyBusyBudgetMs ?? 60_000, 60_000, 'the in-memory setting is untouched');
   } finally { delete process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS; }

@@ -3,8 +3,8 @@
 // that would bar Claude. These tests send such a transcript through the real proxy to a
 // Claude-only pool, so a 200 from the Claude stub is the proof that Claude served it.
 //
-// This is why the confirmation shown when `g` or `k` is turned on no longer says "If GLM runs
-// a web search, that session stays on GLM until you start a new one."
+// This is why the question asked when Claude chats are allowed onto GLM or Kimi does not say
+// "If GLM runs a web search, that session stays on GLM until you start a new one."
 //
 // One case is left as it is: a search block whose id is also a client tool call's id is not
 // converted (converting it would orphan that tool call). It is sent to Claude unchanged, and
@@ -16,6 +16,8 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { TUI } from '../src/tui.js';
+import { press, screen } from './helpers/routing-screen.js';
 
 const listen = (server) => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 const close = (server) => new Promise(resolve => server.close(resolve));
@@ -99,8 +101,16 @@ test('a search block whose id is also a client tool call is sent to Claude uncon
   assert.match(seen[0], /server_tool_use/, 'the block is not converted: converting it would orphan the client tool call');
 });
 
-test('the confirmation for g and k no longer says a web search keeps the session on GLM', () => {
-  const tui = readFileSync(new URL('../src/tui.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(tui, /runs a web search, that session stays on/);
-  assert.match(tui, /A session that starts on Claude can finish on \$\{label\}\./);
+test('the question asked when Claude chats are allowed onto GLM or Kimi does not say a web search keeps the session there', () => {
+  assert.doesNotMatch(readFileSync(new URL('../src/tui.js', import.meta.url), 'utf8'), /runs a web search, that session stays on/);
+  for (const [label, moves] of [['GLM', []], ['Kimi', ['right']]]) {
+    const am = new AccountManager([{ name: 'a1', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }],
+      0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+    const tui = new TUI({ accountManager: am, config: { proxy: { port: 3456 } }, saveConfig: async () => {} });
+    press(tui, 'm', ...moves, 'enter', 'down', 'enter');
+    const asked = screen(tui);
+    assert.match(asked, new RegExp(`Set Claude → ${label} to When out\\?`));
+    assert.match(asked, /A chat moves only when no account of its own provider can take it/);
+    assert.doesNotMatch(asked, /web search|stays on/);
+  }
 });

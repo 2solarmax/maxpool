@@ -137,7 +137,7 @@ function legacyKeys(scheduler) {
  *    - a saved table (a cell was edited): its cells;
  *    - otherwise the mode and keys g, k, o projected through presetMoveTable, after the
  *      legacy inheritance the router applies.
- *  Returns null only for a scheduler this build cannot read. */
+ *  Never null: an unknown mode reads as sticky, an unreadable saved table as none. */
 export function cellsFor(scheduler) {
   const saved = readMoveTable(scheduler);
   if (saved) return saved.cells;
@@ -152,7 +152,6 @@ export function cellsFor(scheduler) {
 export function editTable(scheduler, from, to, value) {
   const saved = readMoveTable(scheduler);
   const cells = saved ? saved.cells : cellsFor(scheduler);
-  if (!cells) throw new RangeError('no table to edit');
   return { version: MOVE_TABLE_VERSION, from: saved?.from ?? resolvedMode(scheduler), cells: withCell(cells, from, to, value) };
 }
 

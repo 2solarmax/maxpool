@@ -112,13 +112,8 @@ test('routing menu persists a preferred account with its end time and the failov
   });
 
   // A pin needs an end (design 6): choose the account, then how long, then Enter.
-  // The pin selection is opened from the routing screen's `p` (the selection list is the
-  // same one the Accounts screen uses for its row actions).
-  tui.mode = 'routing';
-  tui._keyRouting('p');
-  tui.selIdx = 1;
-  tui._keySelect('enter');
-  assert.equal(tui.mode, 'routingPanel', 'the choice moves to the routing screen');
+  for (const k of ['m', 'p', 'down', 'enter']) tui._key(k);
+  assert.equal(tui.mode, 'routingPanel', 'the choice stays on the routing screen');
   assert.equal(tui._panel.view, 'pinDuration');
   assert.equal(saved, false, 'nothing is saved until a duration is chosen');
   assert.equal(tui._panel.pinAccount, 'work');
@@ -134,7 +129,7 @@ test('routing menu persists a preferred account with its end time and the failov
   assert.ok(config.routing.pinExpiresAt > Date.now());
   assert.equal(saved, true);
   // What the pin does is said where it is shown now: beside the pin, in plain words.
-  const shown = __tuiTest.strip(tui._renderPanelBody(80)[0].join('\n'));
+  const shown = __tuiTest.strip(tui._renderPanelBody(80).join('\n'));
   assert.match(shown, /p Pin {2}work/, 'the pinned account is named');
 });
 
@@ -305,7 +300,7 @@ test('failed API key persistence does not leave a routable phantom account', asy
   assert.equal(am.accounts.length, 0);
 });
 
-test('runtime providers are excluded from prefer/delete, but INCLUDED for enable/disable (W-D)', () => {
+test('runtime providers are excluded from pin/delete, but INCLUDED for enable/disable (W-D)', () => {
   const accounts = [
     { name: 'runtime-provider', type: 'provider', runtime: true, enabled: true },
     { name: 'claude', type: 'oauth', enabled: true },
@@ -315,8 +310,8 @@ test('runtime providers are excluded from prefer/delete, but INCLUDED for enable
     config: { accounts: [{ name: 'claude', type: 'oauth' }] },
   });
 
-  // prefer + delete stay config-account-only (provider at idx 0 excluded).
-  assert.deepEqual(tui._selectableIndexes('prefer'), [1]);
+  // The pin list offers no provider; delete stays config-account-only (provider at idx 0 excluded).
+  assert.deepEqual(tui._pinnable().map(a => a.name), ['claude']);
   assert.deepEqual(tui._selectableIndexes('delete'), [1]);
   // toggle now includes the runtime provider so GLM/Kimi can be enabled/disabled
   // (display order lists the non-provider account first).

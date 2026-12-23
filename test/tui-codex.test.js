@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { TUI, __tuiTest } from '../src/tui.js';
+import { cellsFor } from '../src/move-table.js';
+import { press, screen, setCell, settle } from './helpers/routing-screen.js';
 
 const { acctHeader, barLayout, codexLoginArgs, fitLine, strip } = __tuiTest;
 const codex = (name, extra = {}) => ({
@@ -160,27 +162,34 @@ test('Cache and Moves keep separate Codex health and include its hold reasons', 
   const cache = strip(tui._cacheLine(80));
   assert.match(cache, /\[15m\/24h\].*Claude 90%\/90% · GLM 95%\/95% · Codex 80%\/80%/);
   assert.doesNotMatch(cache, /miss|cost|same/);
-  const detail = tui._renderRoutingDetail(80).map(strip).find(line => line.includes('Cache misses'));
+  press(tui, 'm');
+  const detail = screen(tui).split('\n').find(line => line.includes('Cache misses'));
   assert.match(detail, /Codex 50k tok/);
   assert.match(strip(tui._movesLine(80)), /cross 0\/100 · same 2 \(hold-ceiling 2\) · busy 2/);
   assert.equal(tui.am.efficiency24h().codex.served, 25);
   assert.equal(tui.am.efficiency24h().glm.served, 25);
 });
 
-test('Codex routing toggle persists the live config before applying it', async () => {
+test('keeping ChatGPT chats on ChatGPT is saved before it is applied, and a failed save changes nothing', async () => {
   const saved = [];
   const config = { proxy: { port: 3456 }, scheduler: { providers: { zai: { claudeFallback: 'always' } } } };
+  const toClaude = () => cellsFor(tui.am.scheduler).codex.claude;
   const tui = makeTui({
     config,
-    async saveConfig() { saved.push(config.scheduler.providers.codex.sessionRouting); },
+    async saveConfig(proposed) { saved.push([proposed.scheduler.moveTable.cells.codex.claude, toClaude()]); },
   });
-  assert.equal(tui.am._sessionRoutingFor('codex'), 'cross-provider');
-  await tui._toggleChatGPTSessionRouting();
-  assert.deepEqual(saved, ['same-provider']);
-  assert.equal(tui.am._sessionRoutingFor('codex'), 'same-provider');
+  assert.equal(toClaude(), 'anytime');
+  press(tui, 'm', 'o');
+  setCell(tui, 'never');
+  await settle();
+  assert.deepEqual(saved, [['never', 'anytime']], 'the save carries the new value while the pool still runs the old one');
+  assert.equal(toClaude(), 'never');
+  assert.equal(config.scheduler.moveTable.cells.codex.claude, 'never');
   assert.equal(config.scheduler.providers.zai.claudeFallback, 'always');
   tui.saveConfig = async () => { throw new Error('disk unavailable'); };
-  await assert.rejects(tui._toggleChatGPTSessionRouting(), /disk unavailable/);
-  assert.equal(config.scheduler.providers.codex.sessionRouting, 'same-provider');
-  assert.equal(tui.am._sessionRoutingFor('codex'), 'same-provider');
+  setCell(tui, 'anytime');
+  await settle();
+  assert.match(screen(tui), /Could not save: disk unavailable/);
+  assert.equal(config.scheduler.moveTable.cells.codex.claude, 'never');
+  assert.equal(toClaude(), 'never');
 });

@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { TUI, __tuiTest, PANEL_LEGEND, PANEL_HINT } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
+import { APPLIES_TO } from '../src/routing-panel.js';
 import { cellsFor, isCustomTable, isDefaultTable, presetMoveTable, sessionThresholdOf, newInstallMoveTable } from '../src/move-table.js';
 
 const { strip } = __tuiTest;
@@ -99,6 +100,100 @@ test('the screen fits 80x24 whole: 24 rows, nothing cut, the controls last', () 
   // Only the panel's own lines: the dashboard header above the Mode line is not this screen's.
   const own = lines.slice(lines.findIndex(l => /^ Mode /.test(l)));
   assert.ok(own.every(l => !l.endsWith('…')), `no panel line ends in a cut:\n${own.filter(l => l.endsWith('…')).join('\n')}`);
+});
+
+// ── cache misses, the last line of the main view ──────────────────────────────────────
+
+/** 25 answered turns, so the 15-minute figures count as real traffic. */
+const serve = (am, name, usage) => {
+  const account = am.accounts.find(a => a.name === name);
+  for (let i = 0; i < 25; i++) {
+    account.inFlight++;
+    am.releaseAccount({ account, weight: 1, startedAt: Date.now() - 100, requestInfo: {} }, { success: true, status: 200, usage });
+  }
+};
+
+test('cache misses: the last line of the main view, naming only the providers with data; absent without any', () => {
+  const t = terminal();
+  const at = (H) => t.frame({ H }).split('\n');
+  assert.ok(!at(40).some(l => /Cache misses/.test(l)), 'no traffic, no line');
+  serve(t.am, 'a1', { in: 1000, cr: 90_000, cc: 0, out: 10 });
+  serve(t.am, 'c1', { in: 2000, cr: 8000, cc: 0, out: 1 });
+  const lines = at(40);
+  const last = lines.slice(0, 38).findLastIndex(l => l.trim() !== '');
+  assert.equal(lines[last], ' Cache misses [15m]  Claude 25k tok · Codex 50k tok');
+  assert.equal(lines[last - 1].trim(), PANEL_HINT, 'after the hints');
+  serve(t.am, 'g1', { in: 1000, cr: 9000, cc: 0, out: 1 });
+  assert.ok(at(40).includes(' Cache misses [15m]  Claude 25k tok · GLM 25k tok · Codex 50k tok'));
+  t.key('t');
+  assert.ok(!at(40).some(l => /Cache misses/.test(l)), 'the main view only');
+});
+
+test('cache misses: the first line a short terminal drops', () => {
+  const t = terminal();
+  serve(t.am, 'a1', { in: 1000, cr: 90_000, cc: 0, out: 10 });
+  const seen = [];
+  for (let H = 40; H >= 22; H--) {
+    const screen = t.frame({ H });
+    seen.push({ H, misses: screen.includes('Cache misses'), hint: screen.includes(PANEL_HINT) });
+  }
+  assert.ok(seen.some(s => s.misses) && seen.some(s => !s.misses), 'both sides of the edge are covered');
+  const dropped = seen.find(s => !s.misses);
+  assert.equal(dropped.hint, true, `at ${dropped.H} rows the cache line is gone and the hints are still there`);
+  assert.ok(seen.every(s => !s.misses || s.hint), 'never shown in place of a hint');
+});
+
+test('at 80x24 with cache data, a pin, a link and a notice, every control and the footer are still there', () => {
+  const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: { zai: PEAK } }, accounts: [oauth('a1'), glm('g1')],
+    routing: { mode: 'preferred', preferredAccount: 'a1' } });
+  const shown = () => t.frame().split('\n').filter(l => l.trim() !== '');
+  const plain = shown();
+  serve(t.am, 'a1', { in: 1000, cr: 90_000, cc: 0, out: 10 });
+  assert.deepEqual(shown().filter(l => !/Cache misses/.test(l)), plain, 'the cache line takes a free row and moves nothing out');
+  t.am.setRoutingMode('preferred', 'a1');
+  t.am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status: new AccountManager([oauth('c1')], 0.9).getStatus(), lastOkAt: Date.now(), lastError: null }];
+  Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+  t.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+  const screen = t.frame();
+  const lines = screen.split('\n');
+  assert.equal(lines.length, 24);
+  assert.match(lines[23], /Enter change.*Esc Back/, lines[23]);
+  for (const part of [/^ Pinned to a1 /m, /Unused Claude → GLM Never/, /^ Mode /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m,
+    /^ s Order of choice/m, /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m]) assert.match(screen, part, screen);
+  assert.doesNotMatch(screen, /Cache misses/);
+});
+
+test('at 80x24 no mix of header lines, notices and extra lines cuts a control off', () => {
+  const CONTROLS = [/^ Mode /m, /^ {3}Claude /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m, /^ s Order of choice/m,
+    /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m, /Enter change.*Esc Back/];
+  for (let mix = 0; mix < 64; mix++) {
+    const [pin, parked, peak, link, caps, misses] = [1, 2, 4, 8, 16, 32].map(bit => Boolean(mix & bit));
+    const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: peak ? { zai: PEAK } : {} },
+      accounts: [oauth('a1', caps ? { capUtilization: 0.75 } : {}), glm('g1')], routing: pin ? { mode: 'preferred', preferredAccount: 'a1' } : {} });
+    if (pin) t.am.setRoutingMode('preferred', 'a1');
+    if (link) t.am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status: new AccountManager([oauth('c1')], 0.95).getStatus(), lastOkAt: Date.now(), lastError: null }];
+    if (misses) serve(t.am, 'a1', { in: 1000, cr: 90_000, cc: 0, out: 10 });
+    Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
+    if (parked) t.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
+    const screen = t.frame();
+    const name = JSON.stringify({ pin, parked, peak, link, caps, misses });
+    assert.equal(screen.split('\n').length, 24, name);
+    for (const c of CONTROLS) assert.match(screen, c, `${name}\n${screen}`);
+    if (pin) assert.match(screen, /^ Pinned to a1 /m, name);
+    if (parked) assert.match(screen, /Unused Claude → GLM Never/, `${name}\n${screen}`);
+    // The scope sentence is whole or absent, never a part of it.
+    const flat = screen.replace(/\s+/g, ' ');
+    assert.equal(flat.includes(APPLIES_TO.slice(0, 30)), flat.includes(APPLIES_TO), `${name}\n${screen}`);
+  }
+});
+
+test('each linked cloud names its own pause point beside its mode', () => {
+  const t = terminal();
+  t.am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', status: new AccountManager([oauth('c9')], 0.95).getStatus(), lastOkAt: Date.now(), lastError: null },
+    { name: 'old', url: 'http://127.0.0.1:8', status: { accounts: [] }, lastOkAt: Date.now(), lastError: null }];
+  const screen = t.frame({ H: 40 });
+  assert.match(screen, /^ {3}cloud team: .* · pause point 95%$/m, screen);
+  assert.match(screen, /^ {3}cloud old: settings not reported$/m, 'a pool that reports none claims none');
 });
 
 test('larger terminals get the same screen plus the hint lines', () => {
@@ -565,14 +660,6 @@ test('a capacity notice is on the routing screen while it is true', () => {
   assert.match(frame(), /Unused Claude → GLM Never: 1 GLM idle, 1 waiting · g to change/);
 });
 
-test('the old routing detail (behind the panel) still carries its stage-1 lines', () => {
-  const { tui } = terminal();
-  const lines = tui._renderRoutingDetail(80).map(strip);
-  assert.ok(lines.some(l => /^ m Mode {2}Balance all · local$/.test(l)), lines.join('\n'));
-  assert.ok(lines.some(l => /Where a chat may move/.test(l)));
-  assert.ok(lines.some(l => /Wait for busy account {2}60s/.test(l)));
-});
-
 test('the pin banner is also on the analytics page', () => {
   const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a2' } });
   t.am.setRoutingMode('preferred', 'a2', Date.now() + 2 * HOUR);
@@ -625,13 +712,11 @@ test('new install: its default table is not an edit; r and a preset restore it, 
 test('a pin that ended does not clear a newer pin in the file', async () => {
   const t = terminal({ routing: { mode: 'preferred', preferredAccount: 'a1', pinExpiresAt: 5_000 } });
   t.am.lastPinEnded = { at: 9_000, account: 'a2', expiresAt: 8_000 };
-  t.am.lastPinEndedAt = 9_000;
   t.tui._expirePinIfDue();
   await settle();
   assert.deepEqual(t.saved, [], 'the file holds a different pin: untouched');
   assert.equal(t.config.routing.preferredAccount, 'a1');
   t.am.lastPinEnded = { at: 9_500, account: 'a1', expiresAt: 5_000 };
-  t.am.lastPinEndedAt = 9_500;
   t.tui._expirePinIfDue();
   await settle();
   assert.equal(t.saved.length, 1);
@@ -809,11 +894,8 @@ test('(7) each pin duration shows its end time', () => {
 
 test('(8) the pin selection asks how long first, on the routing screen', async () => {
   const t = terminal({ accounts: [oauth('a1'), oauth('a2')] });
-  t.key('esc');
-  // The selection list opens with `p` on the older routing screen; the Accounts screen has no pin key.
-  t.tui.mode = 'routing';
   t.key('p');
-  assert.equal(t.tui.mode, 'select');
+  assert.equal(t.tui._panel.view, 'pinAccount');
   t.key('enter');                              // on a1
   assert.equal(t.tui.mode, 'routingPanel', 'no confirmation: the duration choice');
   assert.equal(t.tui._panel.view, 'pinDuration');

@@ -15,22 +15,21 @@ import { appendEventLog, setConsoleStdoutSuppressed } from './event-log.js';
 import { sendLoginToPool } from './cloud-login.js';
 import { sendProviderToPool } from './cloud-login.js';
 import { describeLinkError } from './pool-link.js';
-import { AccountManager, normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
-import { crossProviderTable, readReportedSettings, PROVIDERS, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
+import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
+import { readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
-import { DEFAULT_PEAK_CAP, DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
+import { DEFAULT_PEAK_CAP } from './peak-window.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
 import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
-  tableLines, controlLines, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
+  tableLines, controlLines, NO_PEAK_NOTE, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
   pinAccountLines, pinDurationLines, switchesLines, wrap} from './routing-panel.js';
-// Namespace import: cellsFor / editTable / sessionThresholdOf are called, never linked by
-// name, so an older move-table.js fails at the call with a clear error, not at load.
+// Namespace import: its functions are called, never linked by name, so an older
+// move-table.js fails at the call with a clear error, not at load.
 import * as moveTable from './move-table.js';
-import { isCustomTable, isDefaultTable, isNewInstall } from './move-table.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -1279,6 +1278,9 @@ const MAX_COALESCED_KEYS = 4;
 // Whole at 80 columns: a cut legend explains nothing (a test pins both strings).
 export const PANEL_LEGEND = 'Never waits · When out: only once its own provider is out · Anytime: any turn';
 export const PANEL_HINT = 'Arrows move · Enter changes · g/k/o jump to a row';
+/** The line groups a short terminal gives up on the routing screen, first to last. The mode,
+ *  the table, the pin banner, an error and the controls are in no group: they stay. */
+const PANEL_GIVES_WAY = ['misses', 'hint', 'legend', 'caps', 'scope', 'peakNote', 'cloud', 'unused'];
 
 export class TUI {
   constructor({ accountManager, config, saveConfig, syncAccounts, onQuotaRecheck, onQuit, onRestart, spawnDetached,
@@ -1305,14 +1307,14 @@ export class TUI {
 
     this.log = [];           // completed activity entries
     this.active = new Map(); // in-flight requests
-    this.mode = 'normal';    // normal | accounts | routing | capacity | select | input | confirm | providers | addtype
+    this.mode = 'normal';    // normal | accounts | routingPanel | capacity | select | input | confirm | providers | addtype
     this.analyticsMetrics = new WeakMap();
     this.capacityWindow = 'wk'; // default weekly — the true tank (owner 2026-10-31); 'w' toggles to 5h
     // Hide disabled accounts from the table. With 8 dead/disabled accounts the live
     // ones scroll off the top; `h` collapses them to a one-line summary.
     // Restored from config so an auto-update/reload does not un-hide what the user hid.
     this.hideDisabled = this.config?.ui?.hideDisabled === true;
-    this.selAction = null;   // prefer | toggle | delete
+    this.selAction = null;   // toggle | rename | delete | cap | check quota | codexLogin | codexResets
     this.selIdx = 0;
     this.inputPrompt = '';
     this.inputBuf = '';
@@ -1638,7 +1640,6 @@ export class TUI {
     switch (this.mode) {
       case 'normal': this._keyNormal(k); break;
       case 'accounts': this._keyAccounts(k); break;
-      case 'routing': this._keyRouting(k); break;
       case 'routingPanel': this._keyRoutingPanel(k); break;
       case 'updates': this._keyUpdates(k); break;
       case 'capacity': this._keyCapacity(k); break;
@@ -2069,15 +2070,13 @@ export class TUI {
   }
 
   // ── the editable routing screen (design stages 2b to 5) ─────────────────────────────
-  // A separate mode from the older 'routing' detail, which stays for its own tests. Every
-  // sub-view lives in this._panel.view, so no step drops back to the normal screen.
+  // Every sub-view lives in this._panel.view, so no step drops back to the normal screen.
 
   _openRoutingPanel() {
     this._panel = createPanelState();
     this.mode = 'routingPanel';
   }
 
-  /** The twelve cells in force: the router's contract, else the stage-2 projection. */
   /** The twelve cells in force, through the router's own derivation: the same one the
    *  router routes by, so the screen can never draw a table nothing enforces. */
   _panelCells() {
@@ -2109,8 +2108,6 @@ export class TUI {
       this.forceRender();
     }
   }
-
-  _peakTargets() { return PEAK_FAMILIES; }
 
   _thresholdTargets() {
     const dflt = this.am.switchThreshold ?? 0.9;
@@ -2170,20 +2167,18 @@ export class TUI {
 
   /** The table is edited: move-table.js's one predicate (nothing here decides it). */
   _tableEdited() {
-    return isCustomTable(this.am.scheduler || {});
+    return moveTable.isCustomTable(this.am.scheduler || {});
   }
 
-  /** What restore means here: on a new install, back to its default table; elsewhere,
-   *  back to the mode and keys. */
   /** This install started life with the default table of design 10.1. */
   _newInstall() {
-    return isNewInstall(this.am.scheduler);
+    return moveTable.isNewInstall(this.am.scheduler);
   }
 
   /** The default table is in force: a new install AND a saved table equal to the default.
    *  The marker alone is not enough: a preset deletes the table, an edit changes it. */
   _defaultTable() {
-    return isDefaultTable(this.am.scheduler);
+    return moveTable.isDefaultTable(this.am.scheduler);
   }
 
   /** What is in force, named for the Mode line. Only a saved table equal to the default
@@ -2193,6 +2188,8 @@ export class TUI {
     return this._defaultTable() ? `${label} · default table` : label;
   }
 
+  /** What restore means here: on a new install, back to its default table; elsewhere,
+   *  back to the mode and keys. */
   async _restoreTable() {
     return this._panelWrite(async () => {
       if (this._newInstall()) {
@@ -2260,13 +2257,13 @@ export class TUI {
     // records, not this call's return value: each end is handled once.
     this.am.expirePin?.(now);
     const info = this.am.lastPinEnded;
-    const at = info?.at ?? this.am.lastPinEndedAt;
+    const at = info?.at;
     if (!at || at === this._seenPinEnd) return;
     this._seenPinEnd = at;
     this._pinEndedFor = at;
     // Rewrite the file only for the pin that ended: a newer pin set since is not ours to clear.
     const gone = this.config.routing || {};
-    const same = info && gone.preferredAccount === info.account && (gone.pinExpiresAt ?? null) === (info.expiresAt ?? null);
+    const same = gone.preferredAccount === info.account && (gone.pinExpiresAt ?? null) === (info.expiresAt ?? null);
     if (same) {
       this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
       delete this.config.routing.pinExpiresAt;
@@ -2498,14 +2495,9 @@ export class TUI {
     };
   }
 
-  /** The peak row's tag. The settings description covers GLM and Kimi only; another
-   *  family (Claude, ChatGPT) is read from its own settings against the shipped cap. */
+  /** The peak row's tag: the provider's cap against the shipped one, the same for all four. */
   _peakTag(fam) {
-    const s = this.am.routingSettings?.() || {};
-    const described = s.peak?.[fam.family];
-    if (described) return sourceTag(described.cap.source);
-    const shipped = (DEFAULT_PEAK_PROVIDERS[fam.family] || {}).peakCap ?? DEFAULT_PEAK_CAP;
-    return sourceTag(fam.cap === shipped ? 'default' : 'local');
+    return sourceTag(fam.cap === DEFAULT_PEAK_CAP ? 'default' : 'local');
   }
 
   _switchesTag() {
@@ -2521,18 +2513,22 @@ export class TUI {
       const what = !r?.mode ? dim(link.lastOkAt == null ? 'connecting' : 'settings not reported')
         : r.mode.value === 'custom' ? 'custom table'
           : `${this._routingModeDef(r.mode.value).label}${r.defaultTable ? dim(' · default table') : ''}`;
-      out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}`);
+      // Its accounts pause at its own point, not at the one in the row above.
+      const pause = r?.pausePoint?.value ? ` ${dim('· pause point')} ${Math.round(r.pausePoint.value * 100)}%` : '';
+      out.push(`   ${cyan('cloud')} ${name}${dim(':')} ${what}${pause}`);
     }
     return out;
   }
 
-  /** The screen's body as [essential lines, hint lines]. The renderer drops the hints
-   *  first when the terminal is short, so the controls stay on screen at 80x24. */
-  _renderPanelBody(W, H = 24) {
+  /** The screen's body, at most `room` lines. The controls are the point of this screen: on a
+   *  short terminal the main view gives up whole groups of other lines first, in PANEL_GIVES_WAY
+   *  order, so no control is cut off without a sign (owner 2026-12-20: always whole). */
+  _renderPanelBody(W, H = 24, room = Infinity) {
     const listMax = Math.max(3, H - 16);
     const st = this._panel || (this._panel = createPanelState());
     const out = [];
-    const hint = [];
+    const group = new Map();   // line index → the group it gives way with; a line in none stays
+    const add = (name, ...lines) => { for (const l of lines) { group.set(out.length, name); out.push(l); } };
     const pin = this._panelPins();
     if (this._pinEndedFor) out.push(` ${yellow('Pin ended')} ${dim('· routing is automatic again')}`);
     if (pin) out.push(pinBanner(pin));
@@ -2546,8 +2542,9 @@ export class TUI {
     const modeTag = this._defaultTable() ? '' : ` ${sourceTag(s?.mode?.source)}`;
     out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))}${modeTag} ${dim('· m presets · r restore')}`);
     const finish = () => {
-      const fit = (l) => truncLine(l, W);
-      return [out.map(fit), hint.map(fit)];
+      let kept = out.map((line, i) => ({ line, name: group.get(i) }));
+      for (const name of PANEL_GIVES_WAY) if (kept.length > room) kept = kept.filter(l => l.name !== name);
+      return kept.slice(0, room).map(l => truncLine(l.line, W));
     };
     switch (st.view) {
       case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
@@ -2563,23 +2560,35 @@ export class TUI {
       case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
       default: {
         out.push(...tableLines(cells, st.cell));
-        try { for (const n of this._unusedCapacityNotices()) out.push(` ${yellow('Unused')} ${n}`); } catch { /* display only */ }
-        hint.push(` ${dim(PANEL_LEGEND)}`);
-        hint.push(` ${dim(PANEL_HINT)}`);
-        out.push(...wrap(APPLIES_TO));
+        try { add('unused', ...this._unusedCapacityNotices().map(n => ` ${yellow('Unused')} ${n}`)); } catch { /* display only */ }
+        add('scope', ...wrap(APPLIES_TO));
         const fam = this.am._peakSettingsFor?.(st.peakFamily);
-        out.push(...controlLines({
+        for (const l of controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
           weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin, tags: this._controlTags(fam),
           switches: this._panelSwitches(),
           peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
-        }));
-        out.push(...this._cloudLines());
+        })) { if (l === NO_PEAK_NOTE) add('peakNote', l); else out.push(l); }
+        add('cloud', ...this._cloudLines());
         const caps = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
-        if (caps.length) out.push(` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
+        if (caps.length) add('caps', ` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
+        add('legend', ` ${dim(PANEL_LEGEND)}`);
+        add('hint', ` ${dim(PANEL_HINT)}`);
+        const misses = this._cacheMissLine();
+        if (misses) add('misses', misses);
       }
     }
     return finish();
+  }
+
+  /** Uncached prompt tokens in the last 15 minutes, per provider, or null when no provider
+   *  has data. The header's Cache line shows hit rates only. */
+  _cacheMissLine(now = Date.now()) {
+    const recent = this.am.efficiencyOverall?.('last15m', now);
+    const misses = [['claude', 'Claude'], ['glm', 'GLM'], ['codex', 'Codex']]
+      .filter(([key]) => recent?.[key]?.hit != null)
+      .map(([key, label]) => `${label} ${this._missTxt(recent[key].missTokens)}`);
+    return misses.length ? ` Cache misses ${dim('[15m]')}  ${misses.join(' · ')}` : null;
   }
 
   async _saveViewChoice(next) {
@@ -2880,101 +2889,8 @@ export class TUI {
     }
   }
 
-
-
-  _keyRouting(k) {
-    if (k === 'a' && this.am.routingMode !== 'preferred') {
-      this._addLog('No account is pinned — routing is already automatic');
-    } else if (k === 'a') {
-      this._confirm(
-        'Unpin and use automatic routing?',
-        'Removes the pinned account. New requests are spread across all healthy accounts again.',
-        () => this._setAutomaticRouting(),
-      );
-    } else if (k === 'p' && this.am.accounts.some(account => account.type !== 'provider')) {
-      this._startSelection('prefer');
-    } else if (k === 'f' || k === 'F' || k === 'm' || k === 'M') {
-      // Cycle the named routing mode — reversible + non-destructive, so no confirm
-      // dialog (unlike restart/delete). `f` is kept for muscle memory from the old
-      // cross-provider knob this replaced; `m` is the mnemonic (mode).
-      this._cycleRoutingMode();
-    } else if (k === 'd' || k === 'D') {
-      // Toggle peak de-preference. THE knob that matters: with it ON, the peak window
-      // OVERRIDES your routing mode for 4h every weekday (balance stops being balance).
-      // OFF keeps the weekly cap but lets your chosen mode run all day.
-      this._togglePeakDepreference();
-    } else if (k === 'c' || k === 'C') {
-      // Cycle the peak weekly cap: off → 25% → 50% → 75% → never-during-peak.
-      this._cyclePeakCap();
-    } else if (k === 'o' && this.am.accounts.some(a => a.provider === 'codex')) {
-      this._toggleChatGPTSessionRouting().catch(error => this._addLog(`Could not save: ${error.message}`));
-    } else if (k === 'g' || k === 'k') {
-      // Per-provider Claude→provider fallback. Only affects routing under `sticky`
-      // mode — under balance/prefer-* the mode itself controls eligibility. Still
-      // safe to set (it'll apply if you switch back to sticky).
-      this._cycleProviderClaudeFallback(k === 'g' ? 'zai' : 'kimi');
-    } else if (k === 'b' || k === 'B') {
-      // STICKY BUSY WAIT (2026-11-15): how long a conversation waits for its own busy
-      // account before moving (a move re-writes its whole prompt cache).
-      this._cycleStickyBusyBudget();
-    } else if (k === 'e' || k === 'E') {
-      // PER-PERSON ROUTING switch (owner 2026-12-10): on = each teammate's chats run on
-      // their own accounts while there is room; off = today's routing exactly.
-      this._togglePerPerson();
-    } else if (k === 'w' || k === 'W') {
-      // WEEKLY-AWARE SCORING (2026-09-16): fold weekly utilization into the routing
-      // score, not just the 5h session. Without it, an account at 89% weekly with a
-      // fresh session window scores as cheap and keeps winning all day.
-      this._toggleWeeklyAware();
-    } else if (k === 'esc' || k === 'q') {
-      this.mode = 'normal';
-    }
-  }
-
-  async _toggleChatGPTSessionRouting() {
-    const next = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'cross-provider' : 'same-provider';
-    const previous = this.config.scheduler;
-    const scheduler = { ...previous };
-    scheduler.providers = { ...scheduler.providers, codex: { ...scheduler.providers?.codex, sessionRouting: next } };
-    this.config.scheduler = scheduler;
-    try {
-      await this.saveConfig(this.config, null, { providers: { codex: { sessionRouting: next } } });
-    } catch (error) {
-      if (this.config.scheduler === scheduler) this.config.scheduler = previous;
-      throw error;
-    }
-    this.am.scheduler.providers = { ...this.am.scheduler.providers, codex: scheduler.providers.codex };
-    this._addLog(next === 'same-provider' ? 'ChatGPT sessions stay on ChatGPT' : 'ChatGPT sessions can switch providers');
-  }
-
-  /** Cycle ONE provider's Claude→provider setting. Turning it ON is the risky direction
-   *  (a Claude session can finish on that provider), so it asks first; turning it back off
-   *  is always safe and never prompts. */
-  _cycleProviderClaudeFallback(providerKey) {
-    const order = ['never', 'when-exhausted', 'always'];
-    const label = providerKey === 'zai' ? 'GLM' : 'Kimi';
-    const cur = this.am._claudeFallbackFor?.(providerKey) || 'never';
-    const next = order[(order.indexOf(cur) + 1) % order.length];
-    const apply = async () => {
-      if (!await this._saveSettings({ providers: { [providerKey]: { claudeFallback: next } } })) return;
-      this.am.setClaudeFallbackForProvider?.(providerKey, next);
-      this._addLog(`${label} takes over when Claude is out: ${next}`);
-    };
-    if (cur === 'never') {
-      this._confirm(
-        `Let ${label} take over when Claude is out?`,
-        // A provider web search no longer keeps a session off Claude: the search is turned
-        // into text before an account is chosen (test/glm-web-search-returns-to-claude.test.js).
-        `A session that starts on Claude can finish on ${label}. It usually goes back to Claude when a Claude account is free.`,
-        apply,
-      );
-      return;
-    }
-    return apply();
-  }
-
-  /** The five named routing modes, in cycle order. Each carries the plain-English
-   *  line the header shows, so the name the operator picks and the behaviour they
+  /** The five named routing modes, in the preset menu's order. Each carries the plain-English
+   *  line the preset menu shows, so the name the operator picks and the behaviour they
    *  get are described by ONE string — the old `never/when-exhausted/always` knob
    *  read as "load balance across everything" and did nothing of the sort. */
   static ROUTING_MODES = [
@@ -2992,39 +2908,6 @@ export class TUI {
 
   _routingModeDef(id) {
     return TUI.ROUTING_MODES.find(m => m.id === id) || TUI.ROUTING_MODES[0];
-  }
-
-  /** Toggle peak de-preference for every provider that HAS a peak window. This is the
-   *  setting that silently overrides the routing mode during the window, so it gets a
-   *  first-class key rather than living only in the config file. */
-  async _togglePeakDepreference() {
-    const fams = [...new Set(this.am.accounts.filter(a => a.type === 'provider').map(a => a.provider))]
-      .filter(p => (this.am._peakSettingsFor?.(p)?.windows || []).length > 0);
-    if (!fams.length) { this._addLog('No provider has a peak window configured'); return; }
-    const next = !(this.am._peakSettingsFor(fams[0]).depreference);
-    const providers = Object.fromEntries(fams.map(p => [p, { peakDepreference: next }]));
-    if (!await this._saveSettings({ providers })) return;
-    for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakDepreference: next });
-    this._addLog(next
-      ? 'Peak hours: GLM ranks last during the window (overrides the routing mode)'
-      : 'Peak hours: routing runs normally during the window (the cap still applies)');
-  }
-
-  /** Cycle the peak weekly cap across the values that mean something. */
-  async _cyclePeakCap() {
-    const order = [1, 0.75, 0.5, 0.25, 0];
-    const fams = [...new Set(this.am.accounts.filter(a => a.type === 'provider').map(a => a.provider))]
-      .filter(p => (this.am._peakSettingsFor?.(p)?.windows || []).length > 0);
-    if (!fams.length) { this._addLog('No provider has a peak window configured'); return; }
-    const cur = this.am._peakSettingsFor(fams[0]).cap;
-    const idx = order.findIndex(v => Math.abs(v - cur) < 1e-9);
-    const next = order[(idx === -1 ? 0 : idx + 1) % order.length];
-    const providers = Object.fromEntries(fams.map(p => [p, { peakCap: next }]));
-    if (!await this._saveSettings({ providers })) return;
-    for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakCap: next });
-    this._addLog(next === 1 ? 'Peak cap: off (no weekly limit during peak)'
-      : next === 0 ? 'Peak cap: never use GLM during peak hours'
-        : `Peak cap: bench a GLM account once it passes ${Math.round(next * 100)}% of its weekly quota`);
   }
 
   /** Toggle weekly-aware routing for the whole fleet. One scheduler flag — when OFF the
@@ -3062,83 +2945,6 @@ export class TUI {
       ? ` on this pool. ${team.map(t => `Team pool ${t.name}: ${t.enabled == null ? 'not reported' : (t.enabled ? 'on' : 'off')}`).join(', ')} (set on its host)`
       : '';
     this._addLog(`${next ? 'Per-person routing on' : 'Per-person routing off'}${teamNote}`);
-  }
-
-  /** Each linked team pool's own per-person switch, as it last reported it (null: an older
-   *  pool that does not report one). */
-  /** The routing settings that decide where a chat may go, each with where its value comes
-   *  from, the linked team pools' values as they report them, and the move-over table of
-   *  the mode in force (stages 1 and 2 of the routing-settings design). Display only.
-   *  `optional` = false returns only the settings lines, for a short terminal. */
-  _routingSettingsLines(W = 80, { optional = true } = {}) {
-    const s = this.am.routingSettings?.();
-    if (!s) return [];
-    const out = [];
-    const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
-    const sticky = s.mode.value === 'sticky';
-    const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(savedTable ? `custom (started from ${this._routingModeDef(savedTable.from).label})` : this._modeInForce())}${this._defaultTable() ? '' : ` ${sourceTag(s.mode.source)}`}`, W));
-    if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
-      out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
-        + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
-    }
-    out.push(truncLine(` Pause point  Claude and ChatGPT ${cyan(`${Math.round(s.pausePoint.value * 100)}%`)} ${sourceTag(s.pausePoint.source)}`
-      + `   ${dim('GLM and Kimi 100%')}`, W));
-    for (const link of this.am.poolLinks || []) {
-      const r = readReportedSettings(link.status);
-      // The leading "Cloud" is the source label for every value on the line.
-      const name = clipText(cleanLabel(link.name), 20);
-      if (!r) {
-        const why = link.lastOkAt == null ? 'connecting' : 'settings not reported (different version)';
-        out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(`: ${why}`)}`, W));
-        continue;
-      }
-      const parts = [];
-      if (r.mode) parts.push(this._routingModeDef(r.mode.value).label);
-      if (r.mode?.value === 'sticky') {
-        if (r.claudeToGlm) parts.push(`g ${FB[r.claudeToGlm.value]}`);
-        if (r.claudeToKimi) parts.push(`k ${FB[r.claudeToKimi.value]}`);
-      }
-      if (r.pausePoint) parts.push(`pause ${Math.round(r.pausePoint.value * 100)}%`);
-      out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(':')} ${parts.join(dim(' · '))}`, W));
-    }
-    if (!optional) return out;
-    out.push(...this._moveTableLines(W));
-    out.push(...this._refusalLines(W));
-    return out;
-  }
-
-  /** Requests refused or held in the last hour, by cause, per pool (this one and each team
-   *  pool that reports it). The counters are the analytics screen's; the routing screen
-   *  shows them next to the settings that cause them. A refusal with mixed causes counts
-   *  as "other". */
-  _refusalLines(W = 80, now = Date.now()) {
-    const out = [];
-    let sources = [];
-    try { sources = routingSources(this.am, now); } catch { return out; }
-    for (const src of sources) {
-      const h = src.report?.service?.['1h'];
-      if (!h || !(h.requests > 0)) continue;
-      const n = (v) => (Number.isFinite(v) ? v : 0);
-      const who = src.name === 'This worker' ? 'Here' : `${cyan('Cloud')} ${clipText(cleanLabel(src.name), 16)}`;
-      const causes = [['busy', h.concurrencyDenied], ['5h', h.sessionDenied], ['weekly', h.weeklyDenied], ['other', h.unclassifiedDenied]]
-        .map(([label, v]) => `${label} ${n(v)}`).join(dim(' · '));
-      out.push(truncLine(` ${dim('Last hour')}  ${who}: refused ${causes} ${dim(`· ${n(h.queuedRequests)} of ${n(h.requests)} waited`)}`, W));
-    }
-    return out;
-  }
-
-  /** crossProviderTable for this pool's settings, recomputed only when a setting it reads changes. */
-  _currentMoveTable() {
-    const sch = this.am.scheduler || {};
-    const providers = Object.fromEntries(Object.entries(sch.providers || {})
-      .map(([p, v]) => [p, [v?.claudeFallback, v?.sessionRouting]]));
-    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers, sch.moveTable]);
-    if (this._moveTableKey !== key) {
-      this._moveTableKey = key;
-      try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
-    }
-    return this._moveTable;
   }
 
   /** Accounts of a provider that could take a chat right now and are doing nothing: the
@@ -3214,33 +3020,8 @@ export class TUI {
     return out;
   }
 
-  /** The move-over table, read from the router itself (crossProviderTable runs the real
-   *  router on a scratch pool). Cached until a setting it reads changes. */
-  _moveTableLines(W = 80) {
-    const table = this._currentMoveTable();
-    if (!table) return [];
-    const present = new Set(this.am.accounts.map(a => (a.provider === 'zai' || a.provider === 'kimi' || a.provider === 'codex') ? a.provider : 'claude'));
-    const fams = PROVIDERS.filter(p => present.has(p));
-    if (fams.length < 2) return [];
-    const col = 11;
-    const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
-    const out = [truncLine(` Where a chat may move ${dim('· row: where it started · column: where it may go')}`, W)];
-    out.push(truncLine(`   ${pad('', 9)}${fams.map(p => dim(pad(PROVIDER_LABEL[p], col))).join('')}`, W));
-    for (const from of fams) {
-      const cells = fams.map(to => {
-        if (to === from) return dim(pad('—', col));
-        const v = table[from]?.[to];
-        const txt = v ? CELL_LABEL[v] : 'n/a';
-        return (v === 'never' ? yellow : v === 'anytime' ? cyan : (x) => x)(pad(txt, col));
-      });
-      out.push(truncLine(`   ${pad(PROVIDER_LABEL[from], 9)}${cells.join('')}`, W));
-    }
-    out.push(truncLine(` ${dim('Never: waits for its own provider · When out: moves only when its own is out')}`, W));
-    const na = fams.some(from => fams.some(to => to !== from && table[from]?.[to] == null));
-    out.push(truncLine(` ${dim(`For chats on any provider (cc all) · no peak hours${na ? ' · n/a: none start there' : ''}`)}`, W));
-    return out;
-  }
-
+  /** Each linked team pool's own per-person switch, as it last reported it (null: an older
+   *  pool that does not report one). */
   _teamPerPerson() {
     return (this.am.poolLinks || []).map(l => ({
       name: cleanLabel(l.name),
@@ -3275,21 +3056,6 @@ export class TUI {
       : 'Wait for busy account: off — a busy account moves the conversation at once');
   }
 
-  async _cycleRoutingMode() {
-    if (this._routingModeBusy) return;   // a second press while the first save is running is ignored
-    this._routingModeBusy = true;
-    try {
-      const modes = TUI.ROUTING_MODES;
-      const cur = this.am.scheduler?.routingMode || 'sticky';
-      const next = modes[(modes.findIndex(m => m.id === cur) + 1) % modes.length];
-      if (!await this._saveSettings({ scheduler: { routingMode: next.id } })) return;
-      this.am.setProviderRoutingMode?.(next.id);
-      this._addLog(`Routing: ${next.label} — ${next.help}`);
-    } finally {
-      this._routingModeBusy = false;
-    }
-  }
-
   _keySelect(k) {
     const selectable = this._selectableIndexes(this.selAction);
     const position = Math.max(0, selectable.indexOf(this.selIdx));
@@ -3304,20 +3070,6 @@ export class TUI {
       if (this.selAction === 'check quota') {
         this.mode = 'accounts';
         this._addLog(this.onQuotaRecheck(account));
-      } else if (this.selAction === 'prefer') {
-        if (account.type === 'provider') {
-          this._addLog('Manual preference is available only for Claude accounts');
-          return;
-        }
-        if (!account.enabled) {
-          this._addLog(`Enable "${account.name}" before selecting it as the manual preference`);
-          return;
-        }
-        // The pin needs an end: choose how long on the routing screen, the one place that saves it.
-        this._openRoutingPanel();
-        this._panel.pinAccount = account.name;
-        this._panel.view = 'pinDuration';
-        this._panel.pick = 0;
       } else if (this.selAction === 'toggle') {
         const enable = !account.enabled;
         this._confirm(
@@ -3382,8 +3134,7 @@ export class TUI {
     if (!selectable.length) {
       const unavailable = action === 'check quota' ? 'No local Claude subscription to check'
         : 'No configurable account is available for this action';
-      this._addLog(action === 'prefer'
-        ? 'No enabled Claude account is available for manual preference' : unavailable);
+      this._addLog(unavailable);
       return;
     }
     this.mode = 'select';
@@ -3424,14 +3175,13 @@ export class TUI {
   _selectableIndexes(action) {
     // Map over _displayOrder() BEFORE filtering so the nav array is in DISPLAY order
     // with the existing selectability filter intact — _keySelect steps this array, so
-    // visual order == nav order automatically and it can never land on a provider
-    // (prefer) or a non-configurable runtime account.
+    // visual order == nav order automatically and it can never land on a
+    // non-configurable runtime account.
     return this._displayOrder()
       .map(index => ({ account: this.am.accounts[index], index }))
       .filter(({ account }) => {
         if (action === 'check quota') return account.type === 'oauth' && account.provider !== 'codex' && account.credential
           && !account.remote && !account.poolBenchedBy && !account.refreshDead;
-        if (action === 'prefer') return account.type !== 'provider' && account.enabled;
         if (action === 'codexLogin') return account.provider === 'codex';
         if (action === 'codexResets') return account.provider === 'codex' && !account.remote;
         // Enable/disable works on EVERY row — including a session-created provider,
@@ -4294,9 +4044,8 @@ export class TUI {
       const how = this._autoUpdateOn() ? 'applying automatically · or press u now' : 'press u to update now';
       lines.push('  ' + yellow(`↑ Update available: v${v.current} → v${v.latest}`) + dim(`  ·  ${how}`));
     }
-    // Routing header: name the mode + show the one-line description the operator
-    // picked when cycling. Under `preferred`, show the manual-preference line (still
-    // available via the 'p' key on the routing screen).
+    // Routing header: name the mode. Under `preferred`, show the manual-preference line
+    // (the 'p' key on the routing screen).
     // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off. It sits right
     // after the mode label so it still shows whole at 80 columns, where the line is cut.
     // Linked to a team pool, the label names whose switch is off (TUI-01): this pool's
@@ -4418,12 +4167,8 @@ export class TUI {
     // ── Routing screen: dedicated and editable. No account list: the Accounts screen has it.
     if (panelOpen) {
       const confirming = this.mode === 'confirm';
-      // The controls are the point of this screen. The body comes as [essential lines,
-      // hint lines]: on a short terminal the hints are dropped first, from the bottom.
       const room = Math.max(0, H - lines.length - (confirming ? 3 : 2));
-      const [essential, hints = []] = this._renderPanelBody(W, H);
-      lines.push(...essential.slice(0, room));
-      lines.push(...hints.slice(0, Math.max(0, room - essential.length)));
+      lines.push(...this._renderPanelBody(W, H, room));
       while (lines.length < H - (confirming ? 3 : 2)) lines.push('');
       lines.push(' ' + dim('─'.repeat(W - 2)));
       if (confirming) lines.push(` ${this.confirmDetail}`);
@@ -4561,10 +4306,8 @@ export class TUI {
     // Completed log
     // 2 = separator + footer; confirm adds its detail line; updates adds its detail block.
     const codexAccountActions = this.mode === 'accounts' && this.am.accounts.some(a => a.provider === 'codex');
-    const routingDetail = this.mode === 'routing' ? this._renderRoutingDetail(W, efficiencyNow, H) : null;
     const footerH = this.mode === 'confirm' || codexAccountActions ? 3
       : this.mode === 'updates' ? 2 + this._renderUpdatesDetail().length
-      : routingDetail ? 2 + routingDetail.length
       : 2;
     const space = Math.max(0, H - lines.length - footerH);
     for (let i = 0; i < space && i < this.log.length; i++) {
@@ -4594,7 +4337,6 @@ export class TUI {
     // very bottom of a busy screen, which reads as "nothing happened" (reported twice).
     // Every other mode draws something visible; this one must too.
     if (this.mode === 'updates') lines.push(...this._renderUpdatesDetail());
-    if (routingDetail) lines.push(...routingDetail);
     lines.push(this._renderFooter());
 
     this._writeScreen(lines, W, H);
@@ -5681,62 +5423,6 @@ export class TUI {
     return out;
   }
 
-  /**
-   * Routing DETAIL — what each key on this screen controls and how to undo it.
-   * (2026-10-13: "the cap setting only changes GLM", "I pinned an account and have no
-   * idea how to switch it back", "where is the cap for individual accounts?")
-   */
-  _renderRoutingDetail(W = 80, now = Date.now(), H = Infinity) {
-    // Every line fits 80 columns: a truncated explanation is no explanation.
-    const out = [];
-    const recent = this.am.efficiencyOverall?.('last15m', now);
-    const misses = [['claude', 'Claude'], ['glm', 'GLM'], ['codex', 'Codex']]
-      .filter(([key]) => recent?.[key]?.hit != null)
-      .map(([key, label]) => `${label} ${this._missTxt(recent[key].missTokens)}`);
-    if (misses.length) {
-      out.push(truncLine(` Cache misses ${dim('[15m]')}  ${misses.join(' · ')}`, W));
-    }
-    const pinned = this.am.routingMode === 'preferred' && this.am.preferredAccountName;
-    // The manual pin: state, what it does, and the way out — always visible.
-    if (pinned) {
-      out.push(` ${yellow(`Pinned to ${this.am.preferredAccountName}`)}  ${bold('a')} Unpin  ${bold('p')} Change`);
-      out.push(` ${dim('It gets every request it can take; the others only cover for it.')}`);
-    } else {
-      out.push(` ${bold('p')} Pin one Claude account ${dim('(undo:')} ${bold('a')}${dim(')')}`);
-      out.push(` ${dim('Sends everything to it first; the others only cover for it.')}`);
-    }
-    const hasPeak = this.am.accounts.some(a => a.type === 'provider'
-      && (this.am._peakSettingsFor?.(a.provider)?.windows || []).length > 0);
-    if (hasPeak) {
-      out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
-    }
-    // On a short terminal the table and the refusal counts go first, so the account list
-    // and the key footer stay on screen (at least 6 body rows; 2 = separator + footer).
-    const full = this._routingSettingsLines(W);
-    const tail = 12;   // the lines this function adds after the settings, at most
-    const fits = H - 6 - 2 - (out.length + full.length + tail) >= 0;
-    out.push(...(fits ? full : this._routingSettingsLines(W, { optional: false })));
-    const busySource = this.am.routingSettings?.().busyWaitMs?.source;
-    out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}${busySource && busySource !== 'env' ? ` ${sourceTag(busySource)}` : ''}`);
-    const teamPP = this._teamPerPerson();
-    out.push(` ${bold('e')} Per-person routing  ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')} ${dim(teamPP.length ? '— this pool' : '— each person\'s chats stay on their own accounts')}`);
-    for (const t of teamPP) {
-      const st = t.enabled == null ? dim('not reported') : (t.enabled ? cyan('on') : yellow('off'));
-      out.push(`   ${dim(`Team pool ${t.name}:`)} ${st} ${dim('— set on its host: maxpool per-person on|off')}`);
-    }
-    if (this.am.accounts.some(a => a.provider === 'codex')) {
-      const label = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'Stay on ChatGPT' : 'Allow provider switches';
-      out.push(` ${bold('o')} ChatGPT sessions  ${cyan(label)}`);
-    }
-    // Where the per-account cap actually is.
-    out.push(` ${dim('Usage cap for ONE account:')} ${bold('Esc')} ${dim('then')} ${bold('a')} ${dim('→')} ${bold('u')} ${dim('(Claude or GLM)')}`);
-    const capped = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
-    if (capped.length) {
-      out.push(` ${dim('Caps set:')} ${capped.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
-    }
-    return out;
-  }
-
   _renderFooter() {
     switch (this.mode) {
       case 'normal':
@@ -5771,54 +5457,16 @@ export class TUI {
             : `${dim('↑↓')} choose  ${bold('Enter')} next  `;
         return ` ${keys}${bold('Esc')} ${v === 'main' ? 'Back' : 'Cancel'}`;
       }
-      case 'routing': {
-        const mode = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky');
-        const hasProviders = this.am.accounts.some(a => a.type === 'provider');
-        // g/k controls only affect routing under sticky — hide them under other modes
-        // so the operator never cycles a knob that does nothing.
-        const provPart = (hasProviders && mode.id === 'sticky')
-          ? `  ${bold('g')} GLM: ${cyan(this.am._claudeFallbackFor?.('zai') || 'never')}  ${bold('k')} Kimi: ${cyan(this.am._claudeFallbackFor?.('kimi') || 'never')}`
-          : '';
-        // PEAK controls — always visible when a provider has a window, in-window or not.
-        // They were config-file-only at first ship, which meant the feature was
-        // undiscoverable from the UI (reported 2026-08-19). The state is shown next to
-        // the key so you can read the current setting without opening the config.
-        let peakPart = '';
-        const peakFam = this.am.accounts.find(a => a.type === 'provider'
-          && (this.am._peakSettingsFor?.(a.provider)?.windows || []).length > 0);
-        if (peakFam) {
-          const ps = this.am._peakSettingsFor(peakFam.provider);
-          const st = this.am._peakStateFor?.(peakFam.provider);
-          const now = st?.inPeak ? red(' NOW') : '';
-          const dep = ps.depreference ? yellow('GLM last') : cyan('normal');
-          const cap = ps.cap >= 1 ? 'off' : ps.cap === 0 ? 'never' : `${Math.round(ps.cap * 100)}%`;
-          const wk = this.am.scheduler.weeklyAwareScoring === false ? yellow('5h-only') : cyan('weekly');
-          // "cap" alone read as THE usage cap for every account (2026-10-13). It is not:
-          // it only limits GLM accounts, only during GLM's peak hours. Say so.
-          peakPart = `  ${dim('│')} ${bold(' d ')}Peak${now}: ${dep} ${bold(' c ')}GLM peak cap ${cyan(cap)} ${bold(' w ')}score:${wk}`;
-        }
-        // The pin and the account-cap pointer live in the DETAIL block above this line
-        // (_renderRoutingDetail) — one footer line cannot carry them without truncating.
-        // The routing detail above carries the full `e` line; the footer repeats it only when the
-        // controls that were here before still show whole next to it (tests-F9), so the switch
-        // never pushes `w` score or `Esc Back` off the edge.
-        const perPersonPart = `  ${bold('e')} Per-person: ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')}`;
-        const footer = withPart => ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${withPart}${peakPart}  ${bold('Esc')} Back`;
-        const room = (process.stdout.columns || 80) - 1;
-        return vw(footer(perPersonPart)) <= room ? footer(perPersonPart) : footer('');
-      }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {
           const action = this.selAction === 'codexLogin' ? 'Reconnect' : 'View resets';
           return ` ${dim('↑↓')} Select Codex account  ${bold('Enter')} ${action}  ${bold('Esc')} Cancel`;
         }
-        const act = this.selAction === 'prefer'
-          ? 'prefer'
-          : this.selAction === 'toggle'
-            ? 'enable/disable'
-            : this.selAction === 'rename'
-              ? 'rename'
-              : this.selAction === 'check quota' ? 'check quota' : 'delete';
+        const act = this.selAction === 'toggle'
+          ? 'enable/disable'
+          : this.selAction === 'rename'
+            ? 'rename'
+            : this.selAction === 'check quota' ? 'check quota' : 'delete';
         return ` ${dim('↑↓')} select  ${bold('Enter')} ${act}  ${bold('Esc')} cancel`;
       }
       case 'input': {

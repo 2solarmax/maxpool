@@ -97,10 +97,9 @@ test('selection walks the visible order and acts on the ORIGINAL index', () => {
   const target = am.accounts.findIndex(a => a.name === 'Kimi team');
   assert.equal(providerLabel(am.accounts[target]), 'Moonshot');
   assert.ok(order.includes(target), 'the Kimi row is still addressed by its canonical index');
-  // "prefer" never offers a provider and stays in display order.
-  assert.deepEqual(tui._selectableIndexes('prefer').map(i => shownName(am, i)),
-    ['alpha claude', 'mid claude', 'zeta api', 'cloud Anthropic', 'Cloud claude']);
-  assert.ok(tui._selectableIndexes('prefer').every(i => am.accounts[i].type !== 'provider' && am.accounts[i].enabled));
+  // The pin list never offers a provider or a disabled account.
+  am.accounts.find(a => a.name === 'mid claude').enabled = false;
+  assert.deepEqual(tui._pinnable().map(a => a.name).sort(), ['alpha claude', 'zeta api']);
 });
 
 test('the rendered terminal table lists rows in that order', () => {
