@@ -1,7 +1,7 @@
 # Maxbar
 
 Menu-bar app for the team: one-click toggle of macOS `sleepoff`/`sleepon`, auto-join of
-your iPhone hotspot when Wi-Fi drops, lid-close screen lock while sleep is off, and a
+your iPhone hotspot when Wi-Fi drops, lid-close screen lock while sleep is off, a night mute, and
 Pool/Direct routing switches for Claude and Codex.
 
 Ported from Max's personal SleepMenu; the hotspot name is now per-user configuration
@@ -21,6 +21,7 @@ Ported from Max's personal SleepMenu; the hotspot name is now per-user configura
 | Radio refresh | After ~2 min of failed dials, Wi-Fi is switched off/on for a fresh scan |
 | Battery: lid closed in sleep-on | If the Mac rides the phone hotspot with sleep ON and the lid closes, Wi-Fi is switched off (maintenance wakes would keep re-waking the phone's hotspot all night); switched back on when the lid opens |
 | Lock when lid closes | With sleep OFF, macOS no longer locks on lid close (its lock is tied to sleep). The app watches the lid every 2s and locks with the same call as Apple menu → Lock Screen. Skipped when an external monitor is connected. Checkbox, on by default |
+| Mute sound at night | Off by default. Between two times of day (10:00 PM to 8:00 AM until you choose **Set night hours…**) Maxbar mutes every sound output, speakers and headphones, including one connected during the night, and turns the sound back on afterwards. Checked every 15 seconds and on wake, in the Mac's own time zone. Unmute by hand and the sound stays on until you lock the screen. Sound you muted yourself before the night stays muted. If Maxbar is not running when the night ends, the sound comes back when it next starts. An output with no mute switch in macOS, such as some monitors, cannot be muted |
 | Claude routing | Pool writes the local proxy, mkcert CA, and an opt-in for the gate's `all` profile to `~/.claude/settings.json`, and sets the gate's route switch `~/.config/rc-gate-route` to `pool`. Direct removes those settings and sets the switch to `direct`, which sends every Claude request going through the gate straight to Anthropic, terminal `cc` sessions included (they sign in with your own Claude login, so they keep working). Maxbar shows Direct whenever the switch says `direct`, even if it was set with `maxpool route`. `maxpool route pool\|direct` sets the same switch. The gate re-reads it on every request, so chats already going through the gate change on their next request in both directions. A Claude app started without the proxy needs one restart after Pool. Explicit client profiles and `RC_GATE_PROFILE` take precedence over the profile default |
 | Codex routing | Pool selects MaxPool's authenticated loopback Codex listener. Direct restores the previous provider setting. New chats use the selected route at once, and the running Codex app needs no restart. A chat already open keeps the route it started on |
 | Launch at Login | Toggle in the menu (SMAppService) |
