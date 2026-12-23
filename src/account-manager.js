@@ -593,6 +593,8 @@ const COLD_HOLD_MIN_BYTES = 150_000;
  *  family — z.ai's cache is shared across that provider's accounts, so a zai→zai hop
  *  re-writes ~nothing while a Claude↔provider hop re-writes the whole prompt. */
 const accountFamily = (a) => (isClaudeAccount(a) ? 'claude' : String(a?.provider || 'provider'));
+// Paths only Anthropic serves. /v1/messages/batches is one too, but stays with messages.
+const CLAUDE_ONLY_PATH = /^\/v1\/(?!(?:messages|models)(?:[/?]|$))/;
 // Only actual Messages and native Responses requests can use an extra slot. Search,
 // compaction, metadata and token counts are not evidence of model capacity.
 const isInference = info => info?.modelRequest === true && info._service && !info.isCountTokens;
@@ -1683,7 +1685,8 @@ export class AccountManager {
     const ctx = this.perPerson.context(requestInfo);
     const family = perPersonFamily(account);
     if (ctx && !account.remote && this.perPerson.familyEnabled(ctx.cfg, family)
-      && !requestInfo.nativeCodexOwner && !requestInfo.nativeCodexClient) {
+      && !requestInfo.nativeCodexOwner && !requestInfo.nativeCodexClient
+      && !CLAUDE_ONLY_PATH.test(requestInfo.path || '')) {
       const now = requestInfo.now ?? Date.now();
       this.perPerson.maintain(now, ctx.cfg);
       const hops = Number.parseInt(requestInfo.pinHop ?? '0', 10) || 0;
@@ -5640,6 +5643,22 @@ export class AccountManager {
     if (!['codex', 'zai', 'kimi'].includes(provider) || typeof id !== 'string' || id.length > 300
       || typeof model !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,100}$/i.test(model)) return;
     lruSet(this.recentMessageRoutes, id, { provider, model });
+  }
+
+  /** A request only a Claude account can answer, such as Claude Code's connector list
+   *  (GET /v1/mcp_servers): GLM and Kimi return 404 for it. It goes to a Claude account
+   *  whenever one can take it now; with none, it routes as before.
+   *  It is not a chat turn: it claims no account for its person, never binds a chat, nor
+   *  touches the binding of one whose home or current account is another provider's (a chat
+   *  waiting out GLM's peak on Claude). A pin, a named provider and the terminal's profile
+   *  still win. */
+  preferClaudeEndpoint(requestInfo) {
+    if (!CLAUDE_ONLY_PATH.test(requestInfo.path || '') || requestInfo.pinAccount != null || requestInfo.onlyProvider) return;
+    const bound = this._sessionBinding(requestInfo.sessionKey);
+    const onClaude = (name) => this.accounts.some(a => a.name === name && accountFamily(a) === 'claude');
+    const sessionKey = bound && onClaude(bound.homeName) && onClaude(bound.currentName) ? requestInfo.sessionKey : null;
+    if (!this.hasAvailableRoute({ ...requestInfo, sessionKey, onlyProvider: 'claude' })) return;
+    Object.assign(requestInfo, { sessionKey, onlyProvider: 'claude', claudeEndpoint: true });
   }
 
   _noteRequestPolicy(requestInfo = {}) {
