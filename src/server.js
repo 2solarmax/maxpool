@@ -1190,6 +1190,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           res.end(JSON.stringify({ input_tokens: Math.max(1, Math.ceil(body.length / 4)) }));
           return;
         }
+        accountManager.preferClaudeEndpoint?.(requestInfo);
         // Read per request (not captured at boot) so a config flip + seamless reload
         // takes effect on the next request with no restart.
         requestInfo.providerThinkingScrub = Boolean(config.providerThinkingScrub);
@@ -5382,6 +5383,10 @@ async function queueAndRetryInner(
   // nextRetryForRequest reports no finite recovery (all accounts genuinely gone), so
   // a real outage doesn't spin. Non-streaming requests get a shorter hold (no keepalive).
   if (cause === 'proxy') return false;
+  // A Claude-only call (the connector list) waits out a brief drop, but not after a silent
+  // account has already kept it longer than that wait. A linked pool's 503 is 'network' too.
+  if (cause === 'network' && requestInfo.claudeEndpoint
+    && Date.now() - (requestInfo.startedAt ?? 0) >= (queueConfig.countTokensMaxWaitMs ?? 8000)) return false;
   // A PINNED request (a linked pool chose one specific account here) never holds:
   // the caller owns failover across its whole pool, so answer fast and let it pick
   // the next-best account instead of parking the request on one busy account.
@@ -5491,7 +5496,7 @@ async function queueAndRetryInner(
     nonStreamMaxWaitMs,
     streamHoldMaxMs,
     streamClientToleranceMs,
-    isCountTokens: Boolean(requestInfo.isCountTokens),
+    isCountTokens: Boolean(requestInfo.isCountTokens || requestInfo.claudeEndpoint),
     countTokensMaxWaitMs,
   });
 
