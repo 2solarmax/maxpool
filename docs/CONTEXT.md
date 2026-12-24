@@ -34,6 +34,12 @@ one keeps rotating its own rows. The busy wait is judged by the body's size, so 
 continued turn of a large chat leaves a busy row at once. Reply ids live in memory, so the
 first continued turn after a restart is judged by its text, as before.
 
+## 2026-12-20 — selectable account sharing
+
+The account sharing policy controls how automatic rows are allocated between callers.
+A terminal assignment is independent of the selected policy. Keep the existing routing
+behavior until a policy or assignment is explicitly selected. See README for the controls.
+
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
 Stamp usage with the login's own identity, not the workspace inferred for

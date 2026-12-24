@@ -20,7 +20,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { RoutingServiceAnalytics } from './routing-service-analytics.js';
 import { RoutingCapacityAnalytics } from './routing-capacity-analytics.js';
-import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
+import { applySettingsChange, loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
 import { setEventLogPath, installConsoleMirror, setConsoleStdoutSuppressed, setConsoleNonBlocking, reassertConsoleNonBlocking, appendEventLog, printFatal } from './event-log.js';
 import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } from './cloud-login.js';
 import { fetchRemoteStatus } from './pool-link.js';
@@ -29,6 +29,7 @@ import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.
 import { AccountManager, combineEfficiency, expectedCapacityProviders } from './account-manager.js';
 import { routingSettingsStatusLines } from './routing-settings.js';
 import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
+import { SHARING_POLICIES, SHARING_LABELS, SHARING_HINTS, sharingPolicyOf } from './account-sharing.js';
 import { sessionThresholdOf } from './move-table.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
@@ -1594,7 +1595,9 @@ async function serverWorkerCommand() {
         let committed = null;
         const saved = atomicConfigUpdate(diskConfig => {
           const applied = applyTerminalSave(diskConfig, config, switchState, { accountChange, settings });
-          committed = applied.committed;
+          // A sharing-policy save can turn the switch on with it: the committed block then
+          // moves the applied switch exactly as a toggle's own save does.
+          committed = applied.committed ?? (settings?.perPerson ? diskConfig.routing?.perPerson ?? null : null);
           return applied.changed;
         });
         // A committed toggle is not done until memory, disk and the router agree. Memory
@@ -2618,27 +2621,31 @@ async function fetchLocalStatus(config) {
  *  and running state, and each linked team pool's as it reports it. */
 async function perPersonCommand() {
   const arg = String(args[1] || 'status').toLowerCase();
-  if (!['on', 'off', 'status'].includes(arg)) {
-    console.error('Usage: maxpool per-person [on|off]');
+  const policy = SHARING_POLICIES.includes(arg) ? arg : null;
+  const setsPolicy = policy != null || arg === 'none';   // none: back to the rules without a policy
+  if (!['on', 'off', 'status'].includes(arg) && !setsPolicy) {
+    console.error(`Usage: maxpool per-person [on|off] or maxpool per-person <${SHARING_POLICIES.join('|')}|none>`);
     process.exitCode = 1;
     return;
   }
   if (arg !== 'status') {
-    const enabled = arg === 'on';
-    await atomicConfigUpdate(disk => {
-      const routing = disk.routing && typeof disk.routing === 'object' && !Array.isArray(disk.routing) ? disk.routing : {};
-      const block = routing.perPerson && typeof routing.perPerson === 'object' && !Array.isArray(routing.perPerson) ? routing.perPerson : {};
-      disk.routing = { ...routing, perPerson: { ...block, enabled } };
-    });
+    // A policy also turns per-person routing on (Balance is the "no preference" policy).
+    const fields = policy ? { policy, enabled: true } : setsPolicy ? { policy: null } : { enabled: arg === 'on' };
+    await atomicConfigUpdate(disk => applySettingsChange(disk, { perPerson: fields }));
   }
   const config = await loadOrCreateConfig();
   const saved = perPersonSwitchOf(config.routing?.perPerson);
   console.log(`Saved:         Per-person routing ${saved ? 'on' : 'off'}`);
+  const savedPolicy = sharingPolicyOf(config.routing?.perPerson);
+  if (setsPolicy && !policy) console.log('Sharing:       No policy');
+  if (savedPolicy) console.log(`Sharing:       ${SHARING_LABELS[savedPolicy]} — ${SHARING_HINTS[savedPolicy]}`);
   // The running pool reads the config at its next sync; wait one interval and a margin.
   const waitMs = arg === 'status' ? 0 : (config.sync?.accountsIntervalMs ?? 15_000) + 5_000;
   const deadline = Date.now() + waitMs;
   let live = await fetchLocalStatus(config);
-  while (live.ok && live.data?.perPerson?.enabled !== saved && typeof live.data?.perPerson?.enabled === 'boolean' && Date.now() < deadline) {
+  const runningPolicy = d => d?.perPerson?.settings?.policy ?? null;
+  while (live.ok && (live.data?.perPerson?.enabled !== saved || (setsPolicy && runningPolicy(live.data) !== policy))
+    && typeof live.data?.perPerson?.enabled === 'boolean' && Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 250));
     live = await fetchLocalStatus(config);
   }
@@ -2652,6 +2659,10 @@ async function perPersonCommand() {
   } else {
     console.log(`Running pool:  Per-person routing ${running ? 'on' : 'off'}${running === saved ? '' : ' (not applied yet)'}`);
     if (running !== saved && arg !== 'status') process.exitCode = 1;
+    if (setsPolicy && runningPolicy(live.data) !== policy) {
+      console.log('Running pool:  sharing policy not applied yet');
+      process.exitCode = 1;
+    }
   }
   for (const p of live.data?.pools || []) {
     const st = typeof p.perPerson?.enabled === 'boolean' ? `Per-person routing ${p.perPerson.enabled ? 'on' : 'off'}` : 'not reported';
@@ -2667,6 +2678,7 @@ function perPersonSummaryLines(data) {
   const out = [];
   if (pp && typeof pp === 'object' && typeof pp.enabled === 'boolean') {
     out.push(`Per-person routing ${pp.enabled ? 'on' : 'off'}`);
+    if (SHARING_POLICIES.includes(pp.policy)) out.push(`  Sharing:      ${SHARING_LABELS[pp.policy]} — ${SHARING_HINTS[pp.policy]}`);
     const w = pp.last7d;
     if (w && typeof w === 'object') {
       const n = (k) => Number(w[k]) || 0;
@@ -2939,7 +2951,9 @@ Commands:
   session-cap         Arm, inspect, or disarm a local terminal request limit (session-cap for usage)
   run [-- args...]    Run Claude Code through the proxy
   status              Show proxy & account status (live)
-  per-person [on|off] Show or set per-person routing for this machine's pool (on a team pool's host: for the whole team)
+  per-person [on|off|fixed|exclusive|last-resort|balance|none]
+                      Show or set per-person routing and how accounts are shared, for this machine's pool
+                      (on a team pool's host: for the whole team)
   accounts            List configured accounts
   remove <name>       Remove an account
   rename <name|#> <new>  Rename an account (by name or list number)
@@ -3015,7 +3029,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
     // including their removal, whatever else this entry carries.
     if (memIdx >= 0) {
       const mem = memConfig.accounts[memIdx];
-      for (const key of ['assignedTo', 'exclusive']) {
+      for (const key of ['assignedTo', 'exclusive', 'locked']) {
         if (diskAcct[key] === undefined) delete mem[key]; else mem[key] = diskAcct[key];
       }
     }

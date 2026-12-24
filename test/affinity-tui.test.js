@@ -665,7 +665,7 @@ test('the key is on the routing screen, whole at 80 columns', () => {
   const { tui } = wired({ enabled: true });
   tui._key('m');
   const line = frameAt(tui, 80).find(l => l.includes('Per-person routing')).trimEnd();
-  assert.match(line, /^ e Per-person routing on · default · this pool$/);
+  assert.match(line, /^ e Per-person routing on · default · this pool   x Sharing no policy$/);
 });
 
 // TUI-01: on a Mac linked to a team pool, `e` is THIS pool's switch; the team pool has its
@@ -682,7 +682,7 @@ test('TUI-01: linked to a team pool, the header and the routing screen tell this
   assert.match(headerLine(frameAt(tui, 140)), /Per-person routing off \(team pool\)/, 'the team pool\'s switch, as it reports it');
   tui._key('m');
   const lines = frameAt(tui, 100).map(l => l.trimEnd());
-  assert.ok(lines.some(l => /^ e Per-person routing on · default · this pool$/.test(l)), lines.join('\n'));
+  assert.ok(lines.some(l => /^ e Per-person routing on · default · this pool   x Sharing no policy$/.test(l)), lines.join('\n'));
   assert.match(headerLine(lines), /Per-person routing off \(team pool\)/, 'the team pool\'s state is named above it');
 
   const local = wired({ enabled: false });
@@ -802,6 +802,6 @@ test('tests-F9: with provider and peak controls on the screen, `w`, `e` and `Esc
   tui._key('m');
   const lines = frameAt(tui, 80).map(l => l.replace(/\u001b\[\?25[lh]/g, '').trimEnd());
   assert.ok(lines.some(l => /^ b Wait for busy account .* w Count the week on · default$/.test(l)), lines.join('\n'));
-  assert.ok(lines.some(l => /^ e Per-person routing on · default · this pool$/.test(l)), lines.join('\n'));
+  assert.ok(lines.some(l => /^ e Per-person routing on · default · this pool   x Sharing no policy$/.test(l)), lines.join('\n'));
   assert.match(lines.at(-1), /Esc Back$/);
 });

@@ -25,9 +25,10 @@ import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
+import { SHARING_CHOICES, SHARING_SHORT } from './account-sharing.js';
 import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
   tableLines, controlLines, NO_PEAK_NOTE, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
-  pinAccountLines, pinDurationLines, switchesLines, wrap} from './routing-panel.js';
+  pinAccountLines, pinDurationLines, switchesLines, sharingChoiceLines, wrap} from './routing-panel.js';
 // Namespace import: its functions are called, never linked by name, so an older
 // move-table.js fails at the call with a clear error, not at load.
 import * as moveTable from './move-table.js';
@@ -623,7 +624,9 @@ const clipText = (text, w) => (cellWidth(text) <= w ? text : sliceCells(text, Ma
 function personStatusFor(am, account, now) {
   if (!account) return null;
   if (account.remote) return account.remoteAssignment || null;
-  if (!perPersonFamily(account) || typeof am?.perPerson?.accountStatus !== 'function') return null;
+  if (typeof am?.perPerson?.accountStatus !== 'function') return null;
+  // A Kimi account has no learned owner, but it can be assigned by hand.
+  if (!perPersonFamily(account) && !am.perPerson.assignmentOf(account.name)?.manual) return null;
   return am.perPerson.accountStatus(account, now);
 }
 
@@ -2357,6 +2360,18 @@ export class TUI {
         else if (k === 'enter') { const sw = SWITCHES[st.pick]; this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
         return;
       }
+      case 'sharing': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(SHARING_CHOICES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const choice = SHARING_CHOICES[st.pick];
+          st.view = 'main';
+          if (choice.id === this._sharingPolicy()) { st.notice = 'No change'; return; }
+          return this._saveSharingPolicy(choice);
+        }
+        return;
+      }
     }
   }
 
@@ -2423,6 +2438,10 @@ export class TUI {
         if (this._saveError) { this._panel.notice = `Could not save: ${this._saveError}`; return null; }
         return true;
       });
+    }
+    else if ((k === 'x' || k === 'X') && this.am.perPerson?.config) {
+      st.view = 'sharing';
+      st.pick = Math.max(0, SHARING_CHOICES.findIndex(c => c.id === this._sharingPolicy()));
     }
     else if (k === 'e' || k === 'E') this._panelWrite(async () => { this._saveError = null; await this._togglePerPerson(); return this._saveError ? false : true; });
   }
@@ -2563,6 +2582,7 @@ export class TUI {
       case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
       case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
       case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
+      case 'sharing': out.push(...sharingChoiceLines(SHARING_CHOICES, this._sharingPolicy(), st.pick, this._teamPerPerson().map(t => clipText(cleanLabel(t.name), 20)))); break;
       case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
       default: {
         out.push(...tableLines(cells, st.cell));
@@ -2576,6 +2596,7 @@ export class TUI {
         for (const l of controlLines({
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
           weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin, tags: this._controlTags(fam),
+          sharing: this.am.perPerson?.config ? SHARING_SHORT[this._sharingPolicy()] ?? 'no policy' : null,
           switches: this._panelSwitches(),
           peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
         })) { if (l === NO_PEAK_NOTE) add('peakNote', l); else out.push(l); }
@@ -2664,6 +2685,15 @@ export class TUI {
       this._startSelection('cap');
     } else if (k === 'd' && this.am.accounts.length > 0) {
       this._startSelection('delete');
+    } else if (k === 'o' && this.am.accounts.length > 0) {
+      // ASSIGN (owner 2026-12-20): one account to one person for good, or back to automatic.
+      if (!this._roster().length) {
+        this._addLog('No people to assign to: add them to proxy.clients first');
+      } else if (!this.am.accounts.some(a => !a.remote && this._isConfigBacked(a))) {
+        this._addLog('Assign cloud accounts on the team pool\'s host');
+      } else {
+        this._startSelection('assign');
+      }
     } else if (k === 'esc' || k === 'q') {
       this.mode = 'normal';
     }
@@ -2933,6 +2963,64 @@ export class TUI {
       : 'Weekly-aware routing: OFF — score sees only the 5h session window again');
   }
 
+  /** The sharing policy in force on this pool, or null when none is chosen. */
+  _sharingPolicy() {
+    const pp = this.am.perPerson;
+    return pp?.policy?.(pp.config()) ?? null;
+  }
+
+  /** Save the sharing policy (Routing → x). Choosing one also turns per-person routing on:
+   *  a policy is a per-person choice, and Balance covers "no per-person preference". Null
+   *  goes back to the per-person rules and leaves the switch as it is. */
+  async _saveSharingPolicy(choice) {
+    return this._panelWrite(async () => {
+      const off = this.am.perPerson?.config?.().enabled === false;
+      if (!await this._saveSettings({ perPerson: { policy: choice.id, ...(choice.id && off ? { enabled: true } : {}) } })) return false;
+      const team = this._teamPerPerson?.() ?? [];
+      this._addLog(`Account sharing: ${choice.label} — ${choice.hint}${team.length ? ' (this pool; a team pool is set on its host)' : ''}`);
+      return true;
+    });
+  }
+
+  /** The people a hand assignment can name: this pool's client names. */
+  _roster() {
+    const clients = Array.isArray(this.config.proxy?.clients) ? this.config.proxy.clients : [];
+    return [...new Set(clients.map(c => c?.name).filter(n => typeof n === 'string' && n))];
+  }
+
+  /** Assign an account to one person for good (Accounts → o), or back to automatic. An
+   *  assigned account serves only that person in every sharing policy and is never moved
+   *  to anyone else. A reassignment applies at once: a request of the previous owner already
+   *  running on it completes, and their next request waits for another account. */
+  async _doAssign(idx, value) {
+    const account = this.am.accounts[idx];
+    if (!account) { this._addLog('Account no longer exists'); return; }
+    const person = String(value || '').trim();
+    const roster = this._roster();
+    if (person && !roster.includes(person)) {
+      this._addLog(`No person named "${cleanLabel(person)}". People: ${roster.map(cleanLabel).join(', ') || 'none'}`);
+      return;
+    }
+    const loc = this._configLocation(account);
+    if (!loc) { this._addLog(`Cannot assign "${account.name}" — it is not in this pool's config`); return; }
+    const before = this.config[loc.array][loc.index];
+    const entry = { ...before };
+    if (person) { entry.assignedTo = person; entry.exclusive = true; entry.locked = true; } else { delete entry.assignedTo; delete entry.exclusive; delete entry.locked; }
+    this.config[loc.array][loc.index] = entry;
+    try {
+      await this.saveConfig(this.config, { collection: loc.array, before, after: entry, fields: ['assignedTo', 'exclusive', 'locked'] });
+    } catch (error) {
+      this.config[loc.array][loc.index] = before;
+      throw error;
+    }
+    if (!person) {
+      this._addLog(`"${account.name}" is automatic again`);
+    } else {
+      const running = (account.inFlight || 0) > 0 ? ' Requests already running on it complete.' : '';
+      this._addLog(`"${account.name}" is assigned to ${cleanLabel(person)}: only they use it, it is never moved.${running}`);
+    }
+  }
+
   /** Per-person routing on/off (routing.perPerson.enabled). Read live by the router, so
    *  the next request follows it; saved with the pin so a restart keeps it. */
   async _togglePerPerson() {
@@ -3108,6 +3196,16 @@ export class TUI {
         this.inputBuf = '';
         this.inputSensitive = false;
         this.inputCb = value => this._doRename(targetIdx, String(value || '').trim());
+      } else if (this.selAction === 'assign') {
+        const targetIdx = this.selIdx;
+        const current = this.am.perPerson?.assignmentOf?.(account.name);
+        const gone = current?.manual && !this._roster().includes(current.person) ? ' (no longer on the team: nobody can use it until you reassign it)' : '';
+        this._addLog(`People: ${this._roster().map(cleanLabel).join(', ')}${current?.manual ? ` · now: ${cleanLabel(current.person)}${gone}` : ' · now: automatic'}`);
+        this.mode = 'input';
+        this.inputPrompt = 'Assign to (blank = automatic)';
+        this.inputBuf = '';
+        this.inputSensitive = false;
+        this.inputCb = value => this._doAssign(targetIdx, value).catch(error => this._addLog(`Could not save: ${error.message}`));
       } else if (this.selAction === 'codexLogin') {
         this._confirm('Reconnect ChatGPT?', `Open browser for "${account.remote?.remoteName || account.name}".`,
           () => this._doChatGPTLogin(account), 'accounts');
@@ -3198,6 +3296,8 @@ export class TUI {
         // where it is the DURABLE action (exportRuntimeProviders persists `enabled`,
         // and the header path never re-enables a row the user benched).
         if (action === 'toggle') return true;
+        // A cloud row is assigned on its own pool's host, never from here.
+        if (action === 'assign') return !account.remote && this._isConfigBacked(account);
         // Rename/delete need a config entry to act on. That now includes config
         // PROVIDERS (via _isConfigBacked), which the old accounts-only lookup excluded.
         // A SESSION row is still barred: renaming it forks a duplicate (upsertRuntime
@@ -5458,7 +5558,7 @@ export class TUI {
         return ` ${bold('c')} Check & apply now  ${bold('t')} Automatic updates: ${state} ↻  ${bold('Esc')} Back`;
       }
       case 'accounts':
-        return ` ${bold('a')} Add account  ${bold('l')} Re-auth (browser)  ${bold('n')} Rename  ${bold('t')} Enable/disable  ${bold('u')} Usage cap  ${bold('v')} Check quota  ${bold('d')} Delete  ${bold('Esc')} Back`;
+        return ` ${bold('a')} Add account  ${bold('l')} Re-auth (browser)  ${bold('n')} Rename  ${bold('t')} Enable/disable  ${bold('o')} Assign  ${bold('u')} Usage cap  ${bold('v')} Check quota  ${bold('d')} Delete  ${bold('Esc')} Back`;
       case 'codexResets': {
         const auto = this.onSetCodexAutoRedeem ? `  ${bold('a')} Auto: ${this.codexResets.account.autoRedeemReset !== false ? 'on' : 'off'}` : '';
         const state = this.codexResets;
@@ -5486,7 +5586,8 @@ export class TUI {
           ? 'enable/disable'
           : this.selAction === 'rename'
             ? 'rename'
-            : this.selAction === 'check quota' ? 'check quota' : 'delete';
+            : this.selAction === 'assign' ? 'assign'
+                : this.selAction === 'check quota' ? 'check quota' : 'delete';
         return ` ${dim('↑↓')} select  ${bold('Enter')} ${act}  ${bold('Esc')} cancel`;
       }
       case 'input': {

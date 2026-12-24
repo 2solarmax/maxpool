@@ -16,7 +16,7 @@ export const PEOPLE = ['p', 'q', 'r', 's', 't'];
 
 /** A manager wired like createProxyServer wires it. `cfg.routing.perPerson` and
  *  `cfg.accounts[].assignedTo/exclusive` are read live. The daily re-size is held off
- *  (it ran "just now") unless `resize: true`, so tests set holds by hand. */
+ *  (it ran "just now", for the policy given) unless `resize: true`, so tests set holds by hand. */
 export function pool(accounts, { perPerson = {}, settings = {}, people = PEOPLE, mode = 'balance', resize = false } = {}) {
   const cfg = { routing: { perPerson: { enabled: true, ...perPerson } }, settings, people: new Set(people) };
   const m = new AccountManager(accounts, 0.9, { routingMode: mode, crossProviderFallbackPolicy: 'always' });
@@ -25,7 +25,7 @@ export function pool(accounts, { perPerson = {}, settings = {}, people = PEOPLE,
     getClientNames: () => cfg.people,
     getAccountSettings: (name) => cfg.settings[name] || null,
   });
-  if (!resize) m.perPerson.lastResizeAt = Date.now();
+  if (!resize) { m.perPerson.lastResizeAt = Date.now(); m.perPerson.sizedFor = perPerson.policy ?? null; }
   return { m, cfg };
 }
 

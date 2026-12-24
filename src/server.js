@@ -30,6 +30,9 @@ const gunzipAsync = promisify(gunzip);
 // so a header relayed from a pool further down the chain never counts. A gzip upload that
 // is refused by a pool that no longer says so (a rollback) is sent again uncompressed.
 export const LINK_GZIP_HEADER = 'x-maxpool-accept-encoding';
+// Account sharing across pools: a linked pool that has a route needing no overlap asks this
+// pool not to overlap (`no-overlap-first`); the answer is then a refusal with cause `overlap`.
+export const SHARING_HEADER = 'x-maxpool-sharing';
 // Decompressed request bodies above this are refused (a small gzip can expand without
 // bound). Anthropic's request limit is 32 MB; real requests are a few MB.
 const MAX_DECODED_BODY_BYTES = 64 * 1024 * 1024;
@@ -182,7 +185,7 @@ import { resolveStickyBusyBudget } from './account-manager.js';
 // the hop sends the chat to. Only a pool sets it; a client's own value is dropped.
 const CHAT_PROVIDER_HEADER = 'x-maxpool-chat-provider';
 const CHAT_PROVIDERS = new Set(['claude', 'zai', 'kimi', 'codex']);
-import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
+import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES, perPersonFamily } from './per-person-routing.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -536,7 +539,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (!Array.isArray(list)) continue;
         const entry = list.find(e => e && e.name === name);
         if (entry) return typeof entry.assignedTo === 'string' && entry.assignedTo
-          ? { assignedTo: entry.assignedTo, exclusive: entry.exclusive === true } : null;
+          ? { assignedTo: entry.assignedTo, exclusive: entry.exclusive === true, locked: entry.locked === true } : null;
       }
       return null;
     },
@@ -1149,6 +1152,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             requestInfo.pinEligible = eligible;
             requestInfo.pinWarm = String(headerValue(req.headers, PIN_WARM_HEADER) || '') === '1';
           }
+          // SHARE AS LAST RESORT across pools: the linked pool has another route that needs
+          // no overlap, so this pool answers "overlap" instead of running beside someone.
+          requestInfo.sharingNoOverlapFirst = String(headerValue(req.headers, SHARING_HEADER) || '') === 'no-overlap-first';
         }
       else if (pin) {
         // A pin from a legacy-key link is silently dropped — the local pool has
@@ -1737,6 +1743,7 @@ async function forwardRequest(
       // locally went live remotely). The remote pool owns its own accounts.
       if (/^x-maxpool-(zai|kimi)-/.test(lk)) continue;
       if (lk === 'x-maxpool-pin-account') continue;   // M4: only this pool sets a pin
+      if (lk === SHARING_HEADER) continue;             // hop-specific: only this pool sets it, below
       if (lk === CHAT_PROVIDER_HEADER) continue;      // only this pool says which provider a chat belongs to
       if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER
         || lk === 'x-teamclaude-pin-eligible' || lk === 'x-teamclaude-pin-warm') continue; // only this pool offers rows
@@ -1763,10 +1770,12 @@ async function forwardRequest(
     // account it served. The plain pin stays in the request, so a cloud rolled back to an
     // older version serves it exactly as before.
     // A replay is a single pin. Offering a set would let the cloud try a third account.
+    let linkOffered = [];   // the rows this hop's answer speaks for, beside the pick
     if (account.remote && !requestInfo.codexReplayUsed && linkPerPersonCapable.get(linkBase)) {
       const names = accountManager.linkEligibleNames?.(account, requestInfo, excludedIndexes);
       if (names && names.length) {
         linkHeaders[PIN_ELIGIBLE_HEADER] = encodeEligibleNames(names);
+        linkOffered = names;
         if (accountManager.linkPickIsWarm?.(account, requestInfo)) linkHeaders[PIN_WARM_HEADER] = '1';
       }
     }
@@ -1778,6 +1787,21 @@ async function forwardRequest(
     // the spent budget even if the eligible alternate belongs to another family.
     if (requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = 'spent';
     else if (linkedCodex) linkHeaders[CODEX_REPLAY_HEADER] = '1';
+    // SHARE AS LAST RESORT (the edge's half): before the serving pool may run this request
+    // beside someone else's work, every other allowed route is tried without overlap. A
+    // cloud row offered alone reports "busy" when someone else is on it, and this pool then
+    // moves on to another row or provider instead of overlapping.
+    // Asked once per row for this request: a row that already answered "overlap" is not asked
+    // again, so when the other routes refuse too it serves beside that work, never a loop.
+    if (account.remote && accountManager.perPerson?.policy?.() === 'last-resort' && !requestInfo._overlapAsked?.has(account.name)) {
+      // Every other route the serving pool would not already weigh for this request: this
+      // pool's own accounts, another pool, or the same pool's other provider family.
+      const sameOffer = new Set([...excludedIndexes]);
+      for (const a of accountManager.accounts) {
+        if (a.remote?.linkName === account.remote.linkName && perPersonFamily(a) === perPersonFamily(account)) sameOffer.add(a.index);
+      }
+      if (accountManager.hasNonOverlappingRoute?.(requestInfo, sameOffer)) linkHeaders[SHARING_HEADER] = 'no-overlap-first';
+    }
     // A worker that does not honor spent must refuse the private operation, not
     // dispatch the body on its ordinary Messages route.
     const linkedReplay = requestInfo.codexReplayUsed && req.method === 'POST';
@@ -1984,6 +2008,20 @@ async function forwardRequest(
             }
           }
           (requestInfo._busyExcluded ||= new Set()).add(account.name);
+          requestInfo._moveCause = 'busy';
+        } else if (refusal.cause === 'overlap') {
+          // The linked pool would only run this beside someone else's work, and this pool has
+          // another route that needs no overlap: move on now, no wait and no cooldown.
+          finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_overlap', refusal: 'overlap' });
+          // The answer covers every row offered beside the pick.
+          const asked = (requestInfo._overlapAsked ||= new Set()).add(account.name);
+          const offered = new Set(linkOffered);
+          for (const a of accountManager.accounts) {
+            if (a.remote?.linkName !== account.remote.linkName || !offered.has(a.remote.remoteName)
+              || perPersonFamily(a) !== perPersonFamily(account)) continue;
+            asked.add(a.name);
+            excludedIndexes.add(a.index);
+          }
           requestInfo._moveCause = 'busy';
         } else if (refusal.cause === 'ineligible') {
           // The linked pool keeps THIS link's person off the row (another person's exclusive
@@ -4041,7 +4079,7 @@ async function readPinRefusal(upRes) {
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
-  const cause = ['busy', 'unavailable', 'throttled', 'ineligible', 'table'].includes(header) ? header
+  const cause = ['busy', 'unavailable', 'throttled', 'ineligible', 'table', 'overlap'].includes(header) ? header
     : bodyType === 'pinned_account_busy' ? 'busy'
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'

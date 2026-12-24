@@ -75,7 +75,7 @@ const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
  *  Claude → GLM, the cell that mattered on 2026-12-14. */
 export function createPanelState() {
   return {
-    view: 'main',   // main | cell | preset | threshold | cap | pinAccount | pinDuration | switches
+    view: 'main',   // main | cell | preset | threshold | cap | pinAccount | pinDuration | switches | sharing
     cell: { from: 'claude', to: 'zai' },
     pick: 0,        // the highlighted choice in whichever list view is open
     buf: '',        // digits typed in the threshold and cap editors
@@ -188,7 +188,7 @@ export function controlLines(ctx) {
   out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}${tag('switches')}`);
   out.push(` ${bold('p')} Pin  ${ctx.pin ? `${cyan(ctx.pin.account)} ${dim('· a unpin')}` : dim('no account pinned · choose one, then how long')}`);
   out.push(` ${bold('b')} Wait for busy account ${cyan(ctx.busyWait)}${tag('busy')}   ${bold('w')} Count the week ${onOff(ctx.weeklyAware)}${tag('weekly')}`);
-  out.push(` ${bold('e')} Per-person routing ${onOff(ctx.perPerson)}${tag('perPerson')} ${dim('· this pool')}`);
+  out.push(` ${bold('e')} Per-person routing ${onOff(ctx.perPerson)}${tag('perPerson')} ${dim('· this pool')}${ctx.sharing ? `   ${bold('x')} Sharing ${cyan(ctx.sharing)}` : ''}`);
   return out;
 }
 
@@ -197,6 +197,15 @@ export function cellChoiceLines(pair, current, pick) {
   const out = [` ${bold(`${PROVIDER_LABEL[pair.from]} → ${PROVIDER_LABEL[pair.to]}`)}  ${dim('up/down choose · Enter next · Esc cancel')}`];
   CELL_VALUES.forEach((v, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${CELL_LABEL[v]}${v === current ? dim('  (in force)') : ''}`));
   out.push(...wrap('Never: waits for its own provider. When out: moves only when its own provider is out. Anytime: may move on any turn.'));
+  return out;
+}
+
+/** How this pool shares its accounts between people: the choices, the one in force marked. */
+export function sharingChoiceLines(choices, current, pick, team = []) {
+  const out = [` ${bold('Account sharing')}  ${dim('up/down choose · Enter set · Esc back')}`];
+  choices.forEach((c, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${c.label}${c.id === current ? dim('  (in force)') : ''}`));
+  if (choices[pick]) out.push(...wrap(`${choices[pick].hint}.`));
+  if (team.length) out.push(...wrap(`This pool only. ${team.join(', ')}: set on its host with maxpool per-person <policy>.`));
   return out;
 }
 

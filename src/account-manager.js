@@ -12,6 +12,7 @@ import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity
 import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
+import { isDynamicPolicy } from './account-sharing.js';
 import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, refillFields, tankStatsFromCycles } from './capacity-ledger.js';
 // A1: the ONE shared grant-scope answer (display, routing, claim and lift all read it).
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
@@ -1131,7 +1132,57 @@ export class AccountManager {
    */
   getActiveAccount(requestInfo = {}, excludedIndexes = new Set(), placement = null) {
     this.refreshExpiredQuotas();
+    // SHARE AS LAST RESORT (owner 2026-12-20): first every allowed account of every allowed
+    // provider WITHOUT running beside another person's work; only when that finds nothing,
+    // the same selection again with overlap allowed. Nothing waits in between.
+    if (this.perPerson.needsNoOverlapPass(requestInfo)) {
+      return this._selectSharing(requestInfo, excludedIndexes, placement);
+    }
     return this._selectNext(requestInfo, excludedIndexes, requestInfo.now, placement);
+  }
+
+  /** SHARE AS LAST RESORT: the same selection twice, first with no account that someone
+   *  else is working on, then, only when that finds nothing, with overlap allowed. The two
+   *  passes run on separate request views, so a per-request memo filled by the first (the
+   *  pressure count of free routes) does not leak into the second. Nothing waits between
+   *  them. Returns the account, or null. */
+  _selectSharing(requestInfo, excludedIndexes, placement) {
+    // A ChatGPT chat stays on the account that owns its thread, whoever else is on it.
+    const lastName = this._perPersonLast(requestInfo, this.perPerson.personOf(requestInfo.caller));
+    if (lastName && this.accounts.some(a => !a.remote && a.name === lastName && perPersonFamily(a) === 'codex')) {
+      return this._selectNext(requestInfo, excludedIndexes, requestInfo.now, placement);
+    }
+    // A flat copy: the move-over table copies the request with { ...ri }, which would lose
+    // every inherited field of a prototype view.
+    const view = { ...requestInfo, _ppNoOverlap: true, pinRefusal: null, pinRefusedBusy: false };
+    const now = requestInfo.now;
+    const account = this._selectNext(view, excludedIndexes, now, placement);
+    if (account) {
+      // Keep every selection side effect (including limit trial booking), not the
+      // pass marker or refusal evidence from candidates that lost.
+      const { _ppNoOverlap, ...selected } = view;
+      Object.assign(requestInfo, selected, { pinRefusal: null, pinRefusedBusy: false });
+      return account;
+    }
+    if (requestInfo.sharingNoOverlapFirst && view.pinRefusal) {
+      // A linked pool has another route with no overlap: refuse here (cause `overlap`)
+      // instead of running beside someone else's work.
+      requestInfo.pinRefusal = view.pinRefusal;
+      requestInfo.pinRefusedBusy = view.pinRefusedBusy;
+      return null;
+    }
+    // The no-overlap pass's refusal evidence (a pinned row refused as in use by someone
+    // else) is not the second pass's answer.
+    return this._selectNext(requestInfo, excludedIndexes, now, placement);
+  }
+
+  /** Is there an account this request could take WITHOUT running beside someone else's work?
+   *  (A linked pool asks this before it lets the serving pool overlap: an idle account on
+   *  another provider or pool comes first.) */
+  hasNonOverlappingRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+    const policy = this.perPerson.policy();
+    if (policy !== 'last-resort') return this.hasAvailableRoute(requestInfo, excludedIndexes, now);
+    return this.hasAvailableRoute({ ...requestInfo, _ppNoOverlap: true }, excludedIndexes, now);
   }
 
   nextRetryForRequest(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
@@ -1317,6 +1368,7 @@ export class AccountManager {
   }
 
   hasAvailableRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+    this.perPerson.settle(now);
     return this._withMoves(requestInfo, excludedIndexes, now, () => this._hasAvailableRouteWithPolicy(requestInfo, excludedIndexes, now));
   }
 
@@ -1617,6 +1669,12 @@ export class AccountManager {
   /** Does this borrowed conversation want its one move home now, among `members`? (Opens a
    *  warm link pin to the eligible set; the selection step makes the actual pick.) */
   _perPersonReturnWanted(ctx, requestInfo = {}, members = null, excludedIndexes = new Set(), now = Date.now()) {
+    if (ctx && isDynamicPolicy(this.perPerson.policy(ctx.cfg))) {
+      // A warm pin stays a plain pin unless someone else is now working on that account.
+      const last = this._perPersonLast(requestInfo, ctx.person);
+      const lastRow = last ? this.accounts.find(a => !a.remote && a.name === last) : null;
+      return Boolean(lastRow && this.perPerson.activeOthers(lastRow, ctx.person) > 0);
+    }
     if (!ctx?.cfg.returnHome) return false;
     const last = this._perPersonLast(requestInfo, ctx.person);
     const lastRow = last ? this.accounts.find(a => !a.remote && a.name === last) : null;
@@ -1633,6 +1691,12 @@ export class AccountManager {
    *  get here (no per-person context); a home with no room keeps the binding. */
   _perPersonLeavesBound(ctx, requestInfo, bound, excludedIndexes, now) {
     if (!ctx || !bound || bound.remote) return false;
+    if (isDynamicPolicy(this.perPerson.policy(ctx.cfg))) {
+      // The session's account stays while nobody else is on it; with someone else on it the
+      // per-person step looks for an account without overlap.
+      if (this.perPerson.activeOthers(bound, ctx.person) === 0) return false;
+      return Boolean(this._perPersonMovesOff(ctx, requestInfo, bound, { excludedIndexes, now }));
+    }
     const owner = this.perPerson.routingOwnerOf(bound.name);
     if (owner == null || owner === ctx.person) return false;
     const pick = this._perPersonMovesOff(ctx, requestInfo, bound, { excludedIndexes, now });
@@ -1682,8 +1746,8 @@ export class AccountManager {
     requestInfo._perPerson = null;
     const prev = requestInfo._ppPending;
     if (prev && !prev.done) { prev.done = true; this.perPerson.discard(prev.prov); }
-    requestInfo._ppPending = null;
-    if (requestInfo.caller == null) return;
+    // The lease retains this attempt even if a retry reuses requestInfo. Booking ends
+    // at the first byte; occupancy lasts until release, even for an unnamed caller.
     let prov = null;
     const ctx = this.perPerson.context(requestInfo);
     const family = perPersonFamily(account);
@@ -1701,7 +1765,8 @@ export class AccountManager {
         category, snapshot: ch?.snapshot ?? null, countTokens: Boolean(requestInfo.isCountTokens),
       });
     }
-    requestInfo._ppPending = { caller: requestInfo.caller, account, prov, done: false };
+    const active = account.remote ? null : this.perPerson.enterActive(account, requestInfo.caller);
+    requestInfo._ppPending = { caller: requestInfo.caller, account, prov, active, done: requestInfo.caller == null };
   }
 
   /** The answer's FIRST deliverable byte (never a heartbeat, never response headers alone)
@@ -1728,6 +1793,7 @@ export class AccountManager {
    *  (and only its own share of it). */
   _perPersonReleased(lease) {
     const pending = lease?.ppPending;
+    this.perPerson.leaveActive(pending?.active);
     if (!pending || pending.done) return;
     pending.done = true;
     this.perPerson.discard(pending.prov);
@@ -1824,7 +1890,7 @@ export class AccountManager {
     for (const s of status?.accounts || []) {
       if (!s?.perPerson || typeof s.perPerson !== 'object') continue;
       const row = this.accounts.find(a => !a.remote && a.name === s.name);
-      if (row) s.perPerson = { ...s.perPerson, linkUsable: !this.perPerson.excludes(row, { caller }) };
+      if (row) s.perPerson = { ...s.perPerson, linkUsable: !this.perPerson.excludes(row, { caller }, { static: true }) };
     }
     return status;
   }
@@ -2023,6 +2089,7 @@ export class AccountManager {
 
     const depthBefore = account.activeWeight;
     account.inFlight = Math.max(0, account.inFlight - 1);
+    this.perPerson.settle();
     account.activeWeight = Math.max(0, account.activeWeight - lease.weight);
 
     // Owner's throttling constraint: make any throttle on a return-home turn countable,
@@ -5018,8 +5085,20 @@ export class AccountManager {
     // even when that leaves the request to queue or fail. Off with the switch. A linked
     // pool's pin to such a row is refused as 'ineligible': the row is fine, this caller
     // may not use it, so the linked pool must not cool it for everyone.
-    if (this.perPerson.excludes(account, requestInfo)) {
+    // A hand lock holds on every row, Kimi rows included (they have no per-person family).
+    if (this.perPerson.lockExcludes?.(account, requestInfo)) {
       if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) requestInfo.pinRefusal ??= 'ineligible';
+      return false;
+    }
+    if (this.perPerson.excludes(account, requestInfo)) {
+      if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) {
+        // Someone else is working on it right now: busy, a passing state (the linked pool
+        // waits or moves on and does not bench the row). A hand lock or a fixed owner:
+        // ineligible, a standing fact.
+        const passing = !this.perPerson.excludes(account, requestInfo, { static: true });
+        requestInfo.pinRefusal ??= passing ? (requestInfo.sharingNoOverlapFirst ? 'overlap' : 'busy') : 'ineligible';
+        if (passing) requestInfo.pinRefusedBusy = true;
+      }
       return false;
     }
     // LINK (relaying side): the linked pool reported, on its latest status poll, that this
@@ -10150,7 +10229,7 @@ export class AccountManager {
         keyFingerprint: (a.type === 'provider' && a.credential) ? credentialFp(a.credential) : null,
         // PER-PERSON ROUTING: whose account this is and who it served lately. A mirror row
         // shows what its cloud reported (null from an older cloud — shown as "–").
-        perPerson: a.remote ? (a.remoteAssignment || null) : (perPersonFamily(a) ? this.perPerson.accountStatus(a, now) : null),
+        perPerson: a.remote ? (a.remoteAssignment || null) : (perPersonFamily(a) || this.perPerson.assignmentOf(a.name)?.manual ? this.perPerson.accountStatus(a, now) : null),
         // Share bounded cycle observations for merging both workers’ history.
         // `owned` tells a linked report whether this identity earned each stamped
         // window. Owner keys stay here, and placement ignores the flag.

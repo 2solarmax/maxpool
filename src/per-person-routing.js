@@ -17,11 +17,13 @@
 import { applyTuiAccountChange } from './account-config.js';
 import { applySettingsChange } from './config.js';
 import { createHash } from 'node:crypto';
+import { sharingPolicyOf, isDynamicPolicy } from './account-sharing.js';
 
 export const PER_PERSON_FAMILIES = Object.freeze(['anthropic', 'codex', 'zai']);
 export const UNATTRIBUTED_CALLERS = new Set(['legacy-key', 'local-codex']);
 export const PER_PERSON_DEFAULTS = Object.freeze({
   enabled: true,
+  policy: null,
   retentionDays: 7,
   resizeHours: 24,
   room: Object.freeze({ inFlight: 6, reserveInFlight: 4 }),
@@ -118,6 +120,8 @@ export function sanitizePerPersonConfig(raw) {
     },
     returnHome: r.returnHome !== false,
     families,
+    // The sharing policy (src/account-sharing.js); null = none set, the earlier behaviour.
+    policy: sharingPolicyOf(r),
   };
 }
 
@@ -227,6 +231,26 @@ export function perPersonFamily(account) {
   return null;
 }
 
+/** FIXED: how many of a family's accounts each person may hold. The shares never add up to
+ *  more than the accounts there are: hand-assigned accounts count for their person, everyone
+ *  without one gets one account, most used first, and the rest go by use (highest averages).
+ *  With more people than accounts the last in that order get none (0). */
+function fixedShares(rows, assignmentOf, uses) {
+  const share = Object.fromEntries([...uses.keys()].map(p => [p, 0]));
+  let free = 0;
+  const holds = new Set();
+  for (const a of rows) {
+    const as = assignmentOf(a);
+    if (as?.manual) { if (Object.hasOwn(share, as.person)) share[as.person]++; } else { free++; if (as) holds.add(as.person); }
+  }
+  const order = Object.keys(share).sort((a, b) => uses.get(b) - uses.get(a) || holds.has(b) - holds.has(a) || (a < b ? -1 : 1));
+  for (const p of order) if (free > 0 && share[p] === 0) { share[p] = 1; free--; }
+  const users = order.filter(p => uses.get(p) > 0);
+  const claim = p => uses.get(p) / (share[p] + 1);
+  for (; free > 0 && users.length; free--) share[users.reduce((m, p) => (claim(p) > claim(m) ? p : m))]++;
+  return share;
+}
+
 /** [weekly tier, 5-hour band]: a candidate is "in a worse state" than another when either
  *  number is higher. */
 export const rankWorse = (a, b) => a[0] > b[0] || a[1] > b[1];
@@ -275,6 +299,7 @@ export class PerPersonRouter {
     this.use = new Map();             // person → { family → { 'YYYY-MM-DD': served requests } }
     this.targets = {};                // family → { person → accounts the person may hold }
     this.lastResizeAt = 0;
+    this.sizedFor = null;             // the policy last applied ('pending': an account is still to be given back)
     this.lastSweepAt = 0;
     this.served = new Map();          // account name → Map(person → { lastAt, borrowedAt })
     // (person, conversation key) → { person, last, borrowedOn, returned }. The person is
@@ -287,6 +312,7 @@ export class PerPersonRouter {
     this.reservations = new Map();
     this.counters = {};               // 'YYYY-MM-DD' → counts (see _count)
     this.lastPruneAt = 0;
+    this.active = new Map();          // account object → Map(person or caller label → in flight)
   }
 
   setSources(sources = {}) {
@@ -296,6 +322,114 @@ export class PerPersonRouter {
   }
 
   config() { return sanitizePerPersonConfig(this.getConfig()); }
+
+  /** The sharing policy in force: the configured one, or 'balance' while the switch is off;
+   *  null when no policy is set (the earlier per-person behaviour, switch on or off). */
+  policy(cfg = this.config()) {
+    if (cfg.policy == null) return null;
+    return cfg.enabled ? cfg.policy : 'balance';
+  }
+
+  // ── ACTIVE WORK (account sharing policy) ─────────────────────────────────────────
+  // Who has requests in flight on each of this pool's accounts, from acquire to release
+  // (not to the first byte: a request is someone's until it ends). A caller that is not a
+  // person counts by its own label, so it is never mistaken for one.
+  _who(caller) { return this.personOf(caller) ?? `\u0000${caller ?? ''}`; }
+
+  /** A lease started on `account` for `caller`. Keyed by the account object itself, not
+   *  its name: a renamed account keeps the work it already carries. Returns the handle
+   *  leaveActive takes. */
+  enterActive(account, caller) {
+    if (!account) return null;
+    const who = this._who(caller);
+    const per = this.active.get(account) || new Map();
+    per.set(who, (per.get(who) || 0) + 1);
+    this.active.set(account, per);
+    return { account, who, done: false };
+  }
+
+  /** That lease ended (idempotent). */
+  leaveActive(h) {
+    if (!h || h.done) return;
+    h.done = true;
+    const per = this.active.get(h.account);
+    if (!per) return;
+    const n = (per.get(h.who) || 0) - 1;
+    if (n > 0) per.set(h.who, n); else per.delete(h.who);
+    if (!per.size) this.active.delete(h.account);
+  }
+
+  /** Requests in flight on `account` for `person`. */
+  activeCount(account, person) { return this.active.get(account)?.get(person) || 0; }
+
+  /** How many others (people or unattributed callers) have requests in flight on `account`. */
+  activeOthers(account, person) {
+    const per = this.active.get(account);
+    if (!per) return 0;
+    let n = 0;
+    for (const [who, c] of per) if (who !== person && c > 0) n++;
+    return n;
+  }
+
+  needsNoOverlapPass(requestInfo = {}) {
+    const cfg = this.config();
+    return this.policy(cfg) === 'last-resort' && this.personOf(requestInfo.caller) != null;
+  }
+
+  /** A hand lock in force on `account`, else null: an assignment set in the terminal
+   *  (`locked`), or any exclusive hand assignment once a sharing policy is chosen. It holds
+   *  in every provider family, Kimi included, switch on or off. An older exclusive setting
+   *  with no policy chosen keeps its earlier meaning (only while per-person routing is on). */
+  lockOf(account) {
+    const as = this.assignmentOf(account.name);
+    if (!as?.manual) return null;
+    if (as.locked) return as;
+    return as.exclusive && this.config().policy != null ? as : null;
+  }
+
+  /** A hand lock keeps everyone but its person off the account, in every sharing policy and
+   *  with none set. It applies at once, also to a lock reassigned while work runs on the
+   *  account: a request in flight there finishes on it, a later turn of that conversation
+   *  waits for its person's next account. */
+  lockExcludes(account, requestInfo = {}, person = this.personOf(requestInfo.caller)) {
+    const lock = this.lockOf(account);
+    return Boolean(lock) && person !== lock.person;
+  }
+
+  /** HARD FILTER. Two different things keep a caller off an account:
+   *  - a hand lock (assignedTo + exclusive): only its person, in every sharing policy and
+   *    with none set, in every provider family, switch on or off;
+   *  - the sharing policy: in `fixed` an account held by someone else; in `exclusive` (and
+   *    the first, no-overlap pass of `last-resort`) an account someone else is working on.
+   *  `static` answers what holds regardless of who is working right now (a linked pool's
+   *  status poll must not hide a row because someone happens to be on it this second). */
+  excludes(account, requestInfo = {}, { static: staticOnly = false } = {}) {
+    if (!account || account.remote) return false;
+    if (this.lockExcludes(account, requestInfo)) return true;
+    const cfg = this.config();
+    const policy = this.policy(cfg);
+    if (policy == null) {
+      // No policy chosen: the earlier rule, unchanged. An exclusive hand setting keeps
+      // everyone else off while per-person routing is on for its family.
+      if (!cfg.enabled || !this.familyEnabled(cfg, perPersonFamily(account))) return false;
+      const as = this.assignmentOf(account.name);
+      if (!as || !as.exclusive) return false;
+      return !(this.personOf(requestInfo.caller) === as.person);
+    }
+    if (policy === 'balance') return false;
+    const person = this.personOf(requestInfo.caller);
+    // An account outside the per-person families (Kimi) has no shares, so `fixed` leaves it
+    // to everyone; "never two people at once" holds on it like on any other.
+    const family = perPersonFamily(account);
+    if (person == null || (family == null ? policy === 'fixed' : !this.familyEnabled(cfg, family))) return false;
+    if (policy === 'fixed') {
+      const owner = this.routingOwnerOf(account.name);
+      return owner != null && owner !== person;
+    }
+    if (staticOnly) return false;
+    if (policy === 'exclusive' || requestInfo._ppNoOverlap) return this.activeOthers(account, person) > 0;
+    return false;
+  }
 
   /** The routing person for a caller, or null (unattributed: today's routing). */
   personOf(caller) {
@@ -309,7 +443,7 @@ export class PerPersonRouter {
   /** { cfg, person } when per-person routing applies to this request, else null. */
   context(requestInfo = {}) {
     const cfg = this.config();
-    if (!cfg.enabled) return null;
+    if (!cfg.enabled || cfg.policy === 'balance') return null;
     const person = this.personOf(requestInfo.caller);
     return person ? { cfg, person } : null;
   }
@@ -325,7 +459,7 @@ export class PerPersonRouter {
       // case variant, a removed client) is UNRESOLVED. It stays the row's owner, so an
       // exclusive row stays off for everyone until the name is corrected (never shared,
       // never matched case-insensitively); the status and the log say so.
-      return { person: manual.assignedTo, exclusive: manual.exclusive === true, manual: true, unresolved: !this._isClient(manual.assignedTo) };
+      return { person: manual.assignedTo, exclusive: manual.exclusive === true, locked: manual.locked === true, manual: true, unresolved: !this._isClient(manual.assignedTo) };
     }
     const learned = this.assignments.get(name);
     return learned ? { person: learned.person, exclusive: false, manual: false, since: learned.since, lastUse: learned.lastUse } : null;
@@ -375,19 +509,6 @@ export class PerPersonRouter {
     }
     this._unresolvedLogged = now;
     return bad;
-  }
-
-  /** HARD FILTER (SC 7, owner ruling 2026-12-10): an exclusive account serves ONLY its
-   *  matching authenticated person. Every other caller is kept off it: another person, a
-   *  keyless caller, `legacy-key`, `local-codex`, a name not in proxy.clients. Applies
-   *  while the switch is on for the account's family; off, today's routing exactly. */
-  excludes(account, requestInfo = {}) {
-    if (!account || account.remote) return false;
-    const cfg = this.config();
-    if (!cfg.enabled || !this.familyEnabled(cfg, perPersonFamily(account))) return false;
-    const as = this.assignmentOf(account.name);
-    if (!as || !as.exclusive) return false;
-    return !(this.personOf(requestInfo.caller) === as.person);
   }
 
   /** This person's record of the conversation `key` (null: none, or another person's). */
@@ -445,7 +566,8 @@ export class PerPersonRouter {
   canClaim(person, family) {
     const held = this._held(person, family).length;
     const target = this.targets[family]?.[person];
-    return target == null ? held === 0 : held < target;
+    // A share of 0 exists only under `fixed`; without a policy everyone may hold one.
+    return target == null || (target === 0 && this.policy() == null) ? held === 0 : held < target;
   }
 
   /**
@@ -462,6 +584,9 @@ export class PerPersonRouter {
    */
   choose({ person, cfg, cands, best, last = null, convo = null, frozen = false }) {
     if (!best || !cands?.length) return null;
+    const policy = this.policy(cfg);
+    if (policy === 'balance') return { account: best, kind: null, snapshot: null };
+    if (isDynamicPolicy(policy)) return this._chooseDynamic({ person, cands, best, last, frozen });
     const owner = c => this.routingOwnerOf(c.account.name);
     const own = cands.filter(c => owner(c) === person);
     const free = cands.filter(c => owner(c) == null);
@@ -513,6 +638,44 @@ export class PerPersonRouter {
     return out(pickIn(others.length ? others : cands), 'borrowed');
   }
 
+  /** EXCLUSIVE / LAST RESORT: accounts move between people on demand. In order: the
+   *  conversation's own account while nobody else is on it; an account already serving only
+   *  this person, with room; an idle account (this person's last one first, then one nobody
+   *  has used, then any); this person's accounts past the soft room; and only then (last
+   *  resort; never reached in exclusive, whose hard filter removed them) an account
+   *  serving someone else, one this person already shares first, then the least loaded. */
+  _chooseDynamic({ person, cands, best, last, frozen }) {
+    const others = c => this.activeOthers(c.account, person) > 0;
+    const mine = c => this.activeCount(c.account, person) > 0;
+    const prefOf = c => this.assignments.get(c.account.name)?.person ?? null;
+    const clean = cands.filter(c => !others(c));
+    const snapshot = {
+      turn: last ? 'cont' : 'new',
+      ownRoom: clean.filter(c => c.room && mine(c)).length,
+      freeRoom: clean.filter(c => c.room && !mine(c)).length,
+    };
+    const pickIn = list => list.find(c => c.account === best) || list.reduce((m, c) => (c.score < m.score ? c : m));
+    const out = (c, kind) => ({ account: c.account, kind, snapshot });
+    if (last) {
+      const lc = (frozen ? cands : clean).find(c => c.account.name === last && (c.room || frozen));
+      if (lc) return out(lc, others(lc) ? 'shared' : 'own');
+    }
+    const tiers = [
+      [clean.filter(c => c.room && mine(c)), 'own'],
+      [clean.filter(c => c.room && !mine(c) && prefOf(c) === person), 'own'],
+      [clean.filter(c => c.room && !mine(c) && prefOf(c) == null), 'handoff'],
+      [clean.filter(c => c.room && !mine(c)), 'handoff'],
+      [clean.filter(mine), 'own'],
+      [clean, 'handoff'],
+    ];
+    for (const [list, kind] of tiers) if (list.length) return out(pickIn(list), kind);
+    const shared = cands.filter(c => c.room);
+    const already = shared.filter(mine);
+    if (already.length) return out(pickIn(already), 'shared');
+    if (shared.length) return out(pickIn(shared), 'shared');
+    return out(pickIn(cands), 'shared');
+  }
+
   /** PROVISIONAL placement, at acquire. An unassigned account the person may claim is
    *  reserved for them atomically (acquire is synchronous), so a concurrent pick by
    *  someone else sees it as theirs; nothing is committed yet: no assignment, no last
@@ -522,6 +685,13 @@ export class PerPersonRouter {
     const as = this.assignmentOf(name);
     let kind;
     let reserved = false;
+    const policy = this.policy();
+    if (isDynamicPolicy(policy)) {
+      // No claims and no daily shares: the account is this person's while they use it.
+      kind = this.activeOthers(account, person) > 0 ? 'shared'
+        : (this.activeCount(account, person) > 0 || as?.person === person ? 'own' : 'handoff');
+      return { person, family, account: name, key: key || null, choice, category, snapshot, countTokens: Boolean(countTokens), kind, reserved, done: false, dynamic: true };
+    }
     if (as) {
       kind = as.person === person ? (choice === 'return-home' ? 'return-home' : 'own') : 'borrowed';
     } else {
@@ -566,7 +736,11 @@ export class PerPersonRouter {
     if (p.reserved) this._unreserve(name);
     let as = this.assignmentOf(name);
     let kind;
-    if (!as) {
+    if (p.dynamic) {
+      kind = p.kind;
+      // The last person to use it alone is its preference (never a reservation).
+      if (kind !== 'shared' && !as?.manual) this.assignments.set(name, { person: p.person, since: as?.person === p.person ? (as.since ?? now) : now, lastUse: now });
+    } else if (!as) {
       if (p.reserved) {
         this.assignments.set(name, { person: p.person, since: now, lastUse: now });
         this.log(`[Maxpool] assigned account=${cleanLabel(name)} to person=${cleanLabel(p.person)} (${p.family})`);
@@ -584,7 +758,7 @@ export class PerPersonRouter {
       else next.borrowedOn = null;
       this._setConversation(p.person, p.key, next);
     }
-    return { person: p.person, family: p.family, kind, category: p.category, account: name, snapshot: p.snapshot };
+    return { person: p.person, family: p.family, kind, category: p.category, account: name, snapshot: p.snapshot, dynamic: Boolean(p.dynamic) };
   }
 
   _count(now, field, n = 1) {
@@ -620,7 +794,9 @@ export class PerPersonRouter {
     this.use.set(person, fams);
     // Who an account served, for the distinct-people counts and "Used by".
     const owner = this.ownerOf(account.name);
-    const borrowed = owner != null && owner !== person;
+    // Under a sharing policy that moves accounts on demand, "borrowed" means it ran beside
+    // someone else's work; a handoff of an idle account is not borrowing.
+    const borrowed = info?.dynamic && info.account === account.name ? info.kind === 'shared' : (owner != null && owner !== person);
     const per = this.served.get(account.name) || new Map();
     const prev = per.get(person) || {};
     per.set(person, { lastAt: now, borrowedAt: borrowed ? now : (prev.borrowedAt ?? null) });
@@ -657,12 +833,21 @@ export class PerPersonRouter {
 
   /** Lapse, removed accounts and the daily re-size. Cheap, at most once a minute. */
   maintain(now = Date.now(), cfg = this.config()) {
-    if (now - this.lastSweepAt < SWEEP_EVERY_MS && now >= this.lastSweepAt) return;
+    const policy = this.policy(cfg);
+    // A policy just chosen applies now. Under the on-demand policies an account only remembers
+    // its last user; `fixed` would read that as ownership, so it re-sizes at once.
+    const switched = policy != null && policy !== this.sizedFor && this.sizedFor !== 'pending';
+    if (!switched && now - this.lastSweepAt < SWEEP_EVERY_MS && now >= this.lastSweepAt) return;
     this.lastSweepAt = now;
     const rows = this.getAccounts().filter(a => !a.remote);
     const names = new Set(rows.map(a => a.name));
     const retentionMs = cfg.retentionDays * DAY_MS;
+    const busy = new Set();
+    for (const a of rows) if ((a.inFlight || 0) > 0) busy.add(a.name);
+    const withPolicy = policy != null;
     for (const [name, as] of [...this.assignments]) {
+      // Under a policy an account in use is never lapsed now; with no policy the earlier rule stands.
+      if (withPolicy && busy.has(name)) continue;
       if (!names.has(name)) {
         this.assignments.delete(name);
         this.log(`[Maxpool] assignment dropped: account=${cleanLabel(name)} is no longer in the pool`);
@@ -674,10 +859,26 @@ export class PerPersonRouter {
       }
     }
     this.prune(now, names);
-    if (now - this.lastResizeAt >= cfg.resizeHours * HOUR_MS || now < this.lastResizeAt) {
-      this.resize(now, cfg, rows);
+    // Daily shares exist only without a policy (the earlier behaviour) and in `fixed`.
+    const due = now - this.lastResizeAt >= cfg.resizeHours * HOUR_MS || now < this.lastResizeAt;
+    if ((policy == null && due) || (policy === 'fixed' && (due || this.sizedFor !== 'fixed'))) {
+      const done = this.resize(now, cfg, rows);
       this.lastResizeAt = now;
+      // An account in use could not be given back: the next sweep tries again, not tomorrow's.
+      if (policy === 'fixed' && !done) { this.sizedFor = 'pending'; this.lastSweepAt = now; return; }
     }
+    this.sizedFor = policy;
+  }
+
+  /** FIXED was chosen and its shares are not in place yet (nobody has asked for an account
+   *  since, or one is still in use): size them now. Asked when a request ends and when a
+   *  waiting request looks for a route, so a waiter never needs someone else's new request. */
+  settle(now = Date.now()) {
+    if (this.sizedFor === 'fixed') return;
+    const cfg = this.config();
+    if (this.policy(cfg) !== 'fixed') return;
+    this.lastSweepAt = 0;
+    this.maintain(now, cfg);
   }
 
   _use7d(person, family, now) {
@@ -697,6 +898,10 @@ export class PerPersonRouter {
    *  is unassigned. Hand-set assignments are never moved. A surge between two re-sizes
    *  borrows or uses an unassigned account without claiming it; the hold does not grow. */
   resize(now = Date.now(), cfg = this.config(), rows = this.getAccounts().filter(a => !a.remote)) {
+    // An account with requests running on it is not moved now, whoever asks for one.
+    const busy = new Set(rows.filter(a => (a.inFlight || 0) > 0).map(a => a.name));
+    const withPolicy = this.policy(cfg) != null;   // with no policy the earlier re-size, unchanged
+    let done = true;                               // false: an account in use is still to be given back
     for (const family of cfg.families) {
       const famRows = rows.filter(a => perPersonFamily(a) === family && a.enabled !== false);
       const n = famRows.length;
@@ -711,6 +916,15 @@ export class PerPersonRouter {
         try { seed = this.seedUse(); } catch { seed = null; }
         for (const [p, u] of seed || []) if (this.personOf(p) && Number(u) > 0) uses.set(p, Number(u));
       }
+      // Under `fixed` everyone on the roster has a share, with or without served use: a new
+      // teammate, or someone who never got an account in this family, must not be locked out.
+      // With no policy the shares come from served use alone, as before.
+      let roster = null;
+      if (this.policy(cfg) === 'fixed') {
+        try { roster = new Set([...this.getClientNames()]); } catch { /* An unreadable roster is not an empty one. */ }
+        if (!roster) continue;
+        for (const p of roster) if (this.personOf(p) && !uses.has(p)) uses.set(p, 0);
+      }
       const holders = new Map();
       for (const a of famRows) {
         const as = this.assignmentOf(a.name);
@@ -719,19 +933,29 @@ export class PerPersonRouter {
         list.push({ name: a.name, ...as, lastUse: as.lastUse ?? Infinity });
         holders.set(as.person, list);
       }
-      const persons = new Set([...uses.keys(), ...holders.keys()]);
+      const persons = roster ? new Set(uses.keys()) : new Set([...uses.keys(), ...holders.keys()]);
       const total = [...uses.values()].reduce((s, v) => s + v, 0);
       const targets = {};
-      for (const p of persons) targets[p] = Math.max(1, total > 0 && n > 0 ? Math.round(n * (uses.get(p) || 0) / total) : 1);
+      if (roster) Object.assign(targets, fixedShares(famRows, a => this.assignmentOf(a.name), uses));
+      else for (const p of persons) targets[p] = Math.max(1, total > 0 && n > 0 ? Math.round(n * (uses.get(p) || 0) / total) : 1);
       const release = (p, x) => {
         this.assignments.delete(x.name);
-        this.log(`[Maxpool] assignment released: account=${cleanLabel(x.name)} person=${cleanLabel(p)} (re-size, target ${targets[p]})`);
+        this.log(`[Maxpool] assignment released: account=${cleanLabel(x.name)} person=${cleanLabel(p)} (re-size, target ${targets[p] ?? 0})`);
       };
       for (const [p, list] of holders) {
+        const gone = roster && !roster.has(p);
         const learned = list.filter(x => !x.manual).sort((a, b) => a.lastUse - b.lastUse);
-        let surplus = list.length - (targets[p] ?? 1);
-        while (surplus > 0 && learned.length) { release(p, learned.shift()); surplus--; }
+        let surplus = gone ? list.length : list.length - (targets[p] ?? 1);
+        while (surplus > 0 && learned.length) {
+          // An account with work on it is not moved now; it gives back at the next re-size.
+          const x = learned.shift();
+          if (withPolicy && busy.has(x.name)) { done = false; continue; }
+          release(p, x); surplus--;
+        }
       }
+      // Fixed shares add up to the accounts there are, so the step above freed one for everyone
+      // who is owed one. Taking another would only move the shortage to someone else.
+      if (roster) { this.targets[family] = targets; continue; }
       // At least one each: a person with use and no account, when nothing is unassigned.
       const assignedCount = () => famRows.filter(a => this.assignmentOf(a.name)).length;
       for (const p of uses.keys()) {
@@ -740,10 +964,10 @@ export class PerPersonRouter {
         let donor = null;
         for (const q of persons) {
           if (q === p) continue;
-          const held = this._held(q, family).filter(x => !x.manual && !x.provisional);
-          const all = this._held(q, family).length;
-          if (all < 2 || !held.length) continue;
-          const surplus = all - (targets[q] ?? 1);
+          const accounts = this._held(q, family);
+          const held = accounts.filter(x => !x.manual && !x.provisional && !(withPolicy && busy.has(x.name)));
+          if (accounts.length < 2 || !held.length) continue;
+          const surplus = accounts.length - (targets[q] ?? 1);
           if (!donor || surplus > donor.surplus) donor = { q, held, surplus };
         }
         if (!donor) continue;
@@ -752,11 +976,16 @@ export class PerPersonRouter {
       }
       this.targets[family] = targets;
     }
+    return done;
   }
 
   /** Per-account status block (cloud rows): who it belongs to, who it served lately. */
   accountStatus(account, now = Date.now()) {
-    const as = this.assignmentOf(account.name);
+    const policy = this.policy();
+    const learned = this.assignmentOf(account.name);
+    // Under a policy that moves accounts on demand a learned assignment is only the last
+    // person to use it, never an owner: "Assigned to" shows hand-set assignments alone.
+    const as = policy != null && policy !== 'fixed' && !learned?.manual ? null : learned;
     const per = this.served.get(account.name);
     const people = { m10: 0, h5: 0, d7: 0 };
     const usedBy = [];
@@ -774,9 +1003,11 @@ export class PerPersonRouter {
       assignedTo: as ? cleanLabel(as.person) : null,
       ownerUnresolved: Boolean(as?.unresolved),
       exclusive: Boolean(as?.exclusive),
-      // What routing actually enforces for this row now (TUI-07): the configured flag counts only
-      // while the switch is on and the row's family is in scope. `exclusive` stays the intent.
-      exclusiveEffective: Boolean(as?.exclusive) && this.config().enabled && this.familyEnabled(this.config(), perPersonFamily(account)),
+      // What routing enforces for this row now (TUI-07). A hand assignment is a lock in every
+      // policy and with none set; an older hand-set exclusive row (pre-policy) counts only
+      // while per-person routing is on for its family.
+      exclusiveEffective: Boolean(this.lockOf(account)) || (policy == null && Boolean(as?.exclusive) && this.config().enabled && this.familyEnabled(this.config(), perPersonFamily(account))),
+      lastPerson: !as && learned ? cleanLabel(learned.person) : null,
       setByHand: Boolean(as?.manual),
       since: as?.since ? new Date(as.since).toISOString() : null,
       lastUse: as?.lastUse && Number.isFinite(as.lastUse) ? new Date(as.lastUse).toISOString() : null,
@@ -796,6 +1027,7 @@ export class PerPersonRouter {
     }
     return {
       enabled: cfg.enabled,
+      policy: this.policy(cfg),
       settings: cfg,
       lastResizeAt: this.lastResizeAt ? new Date(this.lastResizeAt).toISOString() : null,
       targets: this.targets,
@@ -812,6 +1044,7 @@ export class PerPersonRouter {
       use: Object.fromEntries(this.use),
       targets: this.targets,
       lastResizeAt: this.lastResizeAt,
+      sizedFor: this.sizedFor,
       served: Object.fromEntries([...this.served].map(([n, per]) => [n, Object.fromEntries(per)])),
       conversations: [...this.conversations].slice(-CONVERSATIONS_MAX),
       counters: this.counters,
@@ -846,9 +1079,10 @@ export class PerPersonRouter {
     this.targets = {};
     for (const [f, t] of Object.entries(saved.targets || {})) {
       if (!PER_PERSON_FAMILIES.includes(f) || !t || typeof t !== 'object') continue;
-      this.targets[f] = Object.fromEntries(Object.entries(t).filter(([, v]) => finite(v) != null && Number(v) >= 1).map(([p, v]) => [p, Math.floor(Number(v))]));
+      this.targets[f] = Object.fromEntries(Object.entries(t).filter(([, v]) => finite(v) != null && Number(v) >= 0).map(([p, v]) => [p, Math.floor(Number(v))]));
     }
     this.lastResizeAt = validTs(saved.lastResizeAt) ?? 0;
+    this.sizedFor = typeof saved.sizedFor === 'string' ? saved.sizedFor : null;
     this.served = new Map();
     for (const [n, per] of Object.entries(obj(saved.served) ? saved.served : {})) {
       if (!obj(per)) continue;
