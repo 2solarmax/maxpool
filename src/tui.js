@@ -2,7 +2,7 @@ import { applySettingsChange } from './config.js';
 import { createInterface } from 'node:readline';
 import { routingSources } from './routing-report.js';
 import { CAPACITY_BANDS } from './routing-service-analytics.js';
-import { TANK_MIN_UTIL } from './capacity-ledger.js';
+import { capacityBilling, capacityReport } from './capacity-report.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -15,15 +15,23 @@ import { appendEventLog, setConsoleStdoutSuppressed } from './event-log.js';
 import { sendLoginToPool } from './cloud-login.js';
 import { sendProviderToPool } from './cloud-login.js';
 import { describeLinkError } from './pool-link.js';
-import { AccountManager, normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
-import { crossProviderTable, readReportedSettings, PROVIDERS, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
+import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
+import { readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
+import { DEFAULT_PEAK_CAP } from './peak-window.js';
+import { readCloudLimits } from './owned-limits.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 import { cleanLabel, perPersonFamily } from './per-person-routing.js';
-import { SHARING_LABELS, SHARING_HINTS, nextSharingPolicy } from './account-sharing.js';
+import { SHARING_CHOICES, SHARING_SHORT } from './account-sharing.js';
+import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
+  tableLines, controlLines, NO_PEAK_NOTE, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
+  pinAccountLines, pinDurationLines, switchesLines, sharingChoiceLines, wrap} from './routing-panel.js';
+// Namespace import: its functions are called, never linked by name, so an older
+// move-table.js fails at the call with a clear error, not at load.
+import * as moveTable from './move-table.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -418,6 +426,44 @@ function headroomSpan(r) {
   return span < 60_000 ? '<1m' : Math.round(span / 60_000) + 'm';
 }
 
+function waitDuration(ms) {
+  return Number.isFinite(ms) && ms > 0 ? ` (≤${ms < 1000 ? ms + 'ms' : Math.ceil(ms / 1000) + 's'})` : '';
+}
+
+// Older workers and stored hours have totals but no reasons. Don't guess why they waited.
+function waitBreakdown(r, pending = false) {
+  const free = pending ? r.capacityPending : r.capacityWaited;
+  const own = pending ? r.stickyPending : r.stickyWaited;
+  const total = pending ? r.pending : r.queuedRequests;
+  if (![free, own, total].every(Number.isSafeInteger) || free < 0 || own < 0 || free + own > total) return [];
+  const parts = [];
+  const add = (n, reason, ms) => {
+    if (!n) return;
+    parts.push(`${n} ${pending ? 'waiting' : 'waited'} ${reason}${waitDuration(ms)}`);
+  };
+  add(free, (pending ? r.networkPending : r.networkWaited) ? 'in queue' : 'for a free account',
+    pending ? r.capacityOldestMs : r.capacityLongestMs);
+  add(own, 'for their own account', pending ? r.stickyOldestMs : r.stickyLongestMs);
+  return parts;
+}
+
+function finishedWaitOptions(r, time) {
+  const total = `${r.queuedRequests} of ${r.requests} waited`;
+  const reasons = waitBreakdown(r);
+  const queueReason = r.networkWaited ? 'in queue' : 'for a free account';
+  if (reasons.length === 2) {
+    return [[total, ...reasons], reasons,
+      [`${r.capacityWaited} waited ${queueReason} · ${r.stickyWaited} for their own`],
+      [`${r.queuedRequests} waited: ${r.capacityWaited} ${r.networkWaited ? 'queued' : 'free'} · ${r.stickyWaited} own`], [total]];
+  }
+  if (reasons.length && r.capacityWaited + r.stickyWaited === r.queuedRequests) {
+    const reason = r.stickyWaited ? 'for their own account' : queueReason;
+    return [[`${total} ${reason}${waitDuration(r.longestWaitMs)}`], reasons,
+      [`${total} ${reason}`], [`${r.queuedRequests} waited ${reason}`], [total]];
+  }
+  return r.queuedRequests ? [[total, `longest ≤${time(r.longestWaitMs)}`], [total]] : [[total]];
+}
+
 /** Fit a line to exactly w columns: truncate if too long, pad if too short. */
 /** Truncate only when too wide (no padding) — for header lines. */
 function truncLine(s, w) {
@@ -715,8 +761,7 @@ function quotaLabel(ratio, resetTs, width) {
   return (rst || pct).slice(0, width);
 }
 
-/** Compact token count for the capacity page. Tokens are the apples-to-apples unit
- *  across Claude / GLM / Kimi, so the column must stay narrow and scannable. */
+/** Compact provider-native token count for the capacity page. */
 function formatTokens(n) {
   if (n == null) return '--';
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
@@ -875,6 +920,9 @@ function noReadingText(a) {
   const q = a.quota || {};
   if (q.unified5h != null || (q.tokensLimit != null && q.tokensRemaining != null)
       || (q.requestsLimit != null && q.requestsRemaining != null)) return '';
+  // Anthropic itself reported no five-hour window: there is nothing to check and
+  // nothing to pause on, so the row is not "unchecked" (owner 2026-12-21).
+  if (q.fiveHourAbsent === true) return '';
   return '5h unchecked';   // truthy: the caller decides how to show it
 }
 
@@ -957,60 +1005,43 @@ function protectedNoteWidth(am, accounts) {
   return w;
 }
 
-/** The session (5h) window is what keeps traffic off this account: a pure mirror of
- *  the router's _isSessionQuotaUnavailable, without its expiry-clearing write.
- *  Which readings expire on their reset is the ROUTER's rule, copied here: it clears
- *  the Claude 5h reading and the API-key limits when their reset passes, but NEVER
- *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
- *  provider past its reset stamp is still refused and must not read "active". */
-/** $ per 1M processed tokens, monthly-normalized (audit D8, 2026-11-18): a monthly
- *  price buys 30.44/7 = 4.3486 weekly tanks per month, so the per-token price is
- *  price ÷ (weeklyTank × 4.3486) — the old code divided by ONE week's tank, making
- *  every price on the screen 4.35x too high (\$0.07 shown where the truth is \$0.0155).
- *  3 significant digits so small true prices never round to \$0.00 (D10). */
-function pricePerMTokens(monthlyPrice, weeklyTankTokens) {
-  if (!(monthlyPrice > 0) || !(weeklyTankTokens > 0)) return null;
-  const perM = monthlyPrice / (weeklyTankTokens * (30.44 / 7) / 1e6);
-  if (!(perM > 0)) return null;
-  // Significant digits (red team F5): toFixed(3) still printed $0.000 for a $30/mo
-  // plan over a 21.8B tank. Show 2 significant figures below 10 cents.
-  if (perM >= 0.1) return '$' + perM.toFixed(2);
-  // 2 significant digits below 10 cents: $0.015 (not $0.02), $0.0029 (not $0.003).
-  return '$' + Number(perM.toPrecision(2)).toString();
+/** Capacity cost in the plan currency, not a usage charge or currency conversion. */
+function pricePerMTokens({ monthly, mark, renewal, est }, { weeklyTokens, livePrice }) {
+  if (!Number.isFinite(monthly) || monthly < 0) return '--';
+  if (!(weeklyTokens > 0)) return 'no data';
+  const perM = monthly / (weeklyTokens * (30.44 / 7) / 1e6);
+  if (!Number.isFinite(perM)) return '--';
+  const amount = perM >= 0.1 ? perM.toFixed(2) : Number(perM.toPrecision(2)).toString();
+  return mark + amount + (livePrice ? ' live' : '') + (renewal ? ' renews' : '') + (est ? ' est' : '');
 }
 
-/** Why a row has no finished, admitted cycle (audit D16, 2026-11-18): a plain '--'
- *  collapsed several distinct causes. Returns a short word for the Prev cell:
- *   '1st wk MM-DD' — no finished cycle yet; the first one closes on that date
- *   'old count'    — finished cycles exist but all predate the 2026-11-06 token count
- *   'too short'    — finished cycles exist but none was long/strong enough to measure
- *  null when the row HAS admitted history (the numbers render instead). */
-function historyReason(am, a, win, nowOpen) {
-  const hist = am?.capacityHistory ? am.capacityHistory(a, win) : (am?.capacity?.closedCycles?.(a.name, win) || []);
-  if (!hist.length) {
-    const ws = nowOpen?.windowStartedAt ?? a?.remoteOpen?.[win]?.windowStartedAt ?? null;
-    const span = win === 'wk' ? 7 * 86400_000 : 5 * 3600_000;
-    if (Number.isFinite(ws)) {
-      const end = new Date(ws + span);
-      const mm = String(end.getUTCMonth() + 1).padStart(2, '0'), dd = String(end.getUTCDate()).padStart(2, '0');
-      return win === 'wk' ? `1st wk ${mm}-${dd}` : 'first 5h';
-    }
-    return 'no week yet';
-  }
-  if (hist.every(c => (c.axis ?? 'io') !== 'all')) return 'old count';
-  return 'too short';
+function historyReason({ history, open, unproven, withheld }, win) {
+  if (withheld) return unproven ? 'unproven' : 'withheld';
+  if (history.some(c => c.axis === 'all')) return 'no sample';
+  if (history.length) return 'old count';
+  if (win === 'ses') return 'first 5h';
+  const start = open?.windowStartedAt;
+  if (!Number.isFinite(start) || Math.abs(start) > 8.63e15) return 'no week yet';
+  return `1st wk ${new Date(start + 7 * 86400_000).toISOString().slice(5, 10)}`;
 }
 
 /** The 5-hour pause point in force for a row. A cloud Claude or ChatGPT row is gated twice:
  *  by this Mac (its cutoff) and by the cloud (its own, reported in routingSettings), so the
  *  lower one is what the row really pauses at. GLM and Kimi pause at 100% on both. */
 function pausePoint(am, a, now = Date.now()) {
-  const bench = am?._sessionBenchThreshold?.(a, now);
-  if (!Number.isFinite(bench) || !a?.remote || a.type === 'provider') return bench;
-  const cloud = readReportedSettings(a.remote.link?.status)?.pausePoint?.value;
-  return Number.isFinite(cloud) && cloud < bench ? cloud : bench;
+  // The router's own bench and nothing else. A cloud account's own pause point above the
+  // cloud's reported default used to be lowered to that default here, so the row read
+  // "5h paused" while the account was serving. The cloud's default is shown on the routing
+  // screen as `cloud`; it is not this account's bench.
+  return am?._sessionBenchThreshold?.(a, now);
 }
 
+/** The session (5h) window is what keeps traffic off this account: a pure mirror of
+ *  the router's _isSessionQuotaUnavailable, without its expiry-clearing write.
+ *  Which readings expire on their reset is the ROUTER's rule, copied here: it clears
+ *  the Claude 5h reading and the API-key limits when their reset passes, but NEVER
+ *  a provider's (GLM/Kimi) providerSes — that stays until the next usage probe, so a
+ *  provider past its reset stamp is still refused and must not read "active". */
 function sessionFull(am, a) {
   const q = a?.quota || {};
   const now = Date.now();
@@ -1061,7 +1092,7 @@ function capBenched(am, a) {
 
 export function weeklyPolicyText(am, account) {
   if (!am?._weeklyState || !account || account.type === 'provider') return '';
-  const state = am._weeklyState(account);
+  const state = am._weeklyState(account, Date.now(), { peek: true });   // a redraw must not end a cap lift
   // USAGE CAP: the reservation outranks every tier label — a capped account is NOT
   // exhausted, it's deliberately held, and labelling it "Wk exhausted 50%" (red team)
   // while the bar shows half-full misstates the owner's own setting.
@@ -1202,21 +1233,31 @@ function timestamp() {
 
 // ── TUI class ────────────────────────────────────────────────
 
-/** Compact plan cell: "Max Q $134/mo". '--' when no plan is configured (no guessing).
- *  D13 (audit 2026-11-18): when no plan OBJECT exists but the pool knows a live
- *  monthly price (the z.ai prober's subscription reading), show the price so the
- *  Plan cell and the row's $/1M agree — a '--' Plan next to a priced $/1M was a
- *  contradiction on all 13 GLM rows. */
-function planLabel(plan, priceAccount = null, am = null) {
-  if (!plan) {
-    const p = am?.monthlyPriceFor?.(priceAccount);
-    if (p != null) return `--  $${Math.round(p)}/mo`;
-    return '--';
+// Keep the exception on its row even at 80 columns. Drop whole columns, not digits.
+export function capacityCostLabel(bills) {
+  return bills.some(b => b.foreign) ? 'Cost/1M' : '$/1M';
+}
+
+function capacityTable(rows, W, cost) {
+  const projected = rows.some(r => r.note);
+  let cols = ['Account', 'Provider', 'Where', 'Plan', 'Current', 'Prev', 'Med-3', 'Med-all', 'N', cost];
+  const widths = new Map(cols.map(c => [c, Math.max(cellWidth(c), ...rows.map(r => vw(r[c])))]));
+  const width = () => cols.reduce((n, c) => n + widths.get(c) + 2, 0);
+  // Keep the plan and the recent median beside the price when space permits.
+  const detail = rows.some(r => strip(r.Plan) !== '--') ? ['Prev', 'Plan'] : ['Plan', 'Prev'];
+  for (const drop of ['Where', 'Med-all', 'N', ...detail, 'Med-3', cost, 'Provider']) {
+    if (width() + (projected ? 9 : 0) <= W) break;
+    cols = cols.filter(c => c !== drop);
   }
-  const cad = { monthly: 'M', quarterly: 'Q', annual: 'A', annually: 'A', yearly: 'A' }[plan.cadence] || '';
-  const tier = (plan.tier || '').replace(/^(claude|glm coding)\s+/i, '');
-  const monthly = plan.priceUsd != null && plan.billingMonths ? plan.priceUsd / plan.billingMonths : null;
-  return [tier, cad, monthly != null ? `$${Math.round(monthly)}/mo` : ''].filter(Boolean).join(' ') || '--';
+  const line = row => cols.map(c => {
+    const pad = ['Account', 'Provider', 'Where', 'Plan'].includes(c) ? rpad : lpadVis;
+    return '  ' + pad(row ? row[c] : c, widths.get(c));
+  }).join('');
+  return [dimUnderline(fitLine(line(null), W)), ...rows.map(row => {
+    // Drop the note whole if even its short form does not fit.
+    const note = W - width() >= 27 ? '  5h only · no weekly limit' : width() + 9 <= W ? '  5h only' : '';
+    return line(row) + (row.note && note ? dim(note) : '');
+  })];
 }
 
 /** Where a finished browser login goes. mirror → that team pool; a brand-new
@@ -1236,6 +1277,13 @@ export function decideLoginTarget({ mirror, links, existing, accountUuid }) {
  *  typing while the screen was busy). A longer chunk outside text input is a paste and is
  *  ignored, as before. */
 const MAX_COALESCED_KEYS = 4;
+// Whole at 80 columns: a cut legend explains nothing (a test pins both strings).
+export const PANEL_LEGEND = 'Never waits · When out: only once its own provider is out · Anytime: any turn';
+export const PANEL_HINT = 'Arrows move · Enter changes · g/k/o jump to a row';
+/** The line groups a short terminal gives up on the routing screen, first to last. The mode,
+ *  the table, the pin banner, an error, the first unused-capacity notice and the controls are
+ *  in no group: they stay. */
+const PANEL_GIVES_WAY = ['misses', 'hint', 'legend', 'caps', 'scope', 'peakNote', 'cloud', 'moreUnused'];
 
 export class TUI {
   constructor({ accountManager, config, saveConfig, syncAccounts, onQuotaRecheck, onQuit, onRestart, spawnDetached,
@@ -1262,14 +1310,14 @@ export class TUI {
 
     this.log = [];           // completed activity entries
     this.active = new Map(); // in-flight requests
-    this.mode = 'normal';    // normal | accounts | routing | capacity | select | input | confirm | providers | addtype
+    this.mode = 'normal';    // normal | accounts | routingPanel | capacity | select | input | confirm | providers | addtype
     this.analyticsMetrics = new WeakMap();
     this.capacityWindow = 'wk'; // default weekly — the true tank (owner 2026-10-31); 'w' toggles to 5h
     // Hide disabled accounts from the table. With 8 dead/disabled accounts the live
     // ones scroll off the top; `h` collapses them to a one-line summary.
     // Restored from config so an auto-update/reload does not un-hide what the user hid.
     this.hideDisabled = this.config?.ui?.hideDisabled === true;
-    this.selAction = null;   // prefer | toggle | delete
+    this.selAction = null;   // toggle | rename | delete | cap | check quota | codexLogin | codexResets
     this.selIdx = 0;
     this.inputPrompt = '';
     this.inputBuf = '';
@@ -1280,6 +1328,9 @@ export class TUI {
     this.confirmCb = null;
     this.confirmReturnMode = 'normal';
     this.codexResets = null;
+    // The editable routing screen (design stages 2b to 5). Created lazily so a TUI that
+    // never opens it carries no state, and reset per open so a cursor never leaks in.
+    this._panel = null;
     this.frame = 0;
     this.running = false;
     this.timer = null;
@@ -1351,6 +1402,7 @@ export class TUI {
     this.forceRender();
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPINNER.length;
+      this._expirePinIfDue();   // an ended pin leaves the file even when no frame is drawn
       this.requestRender();
     }, 500);
     if (rawWhenDrained && modeSwitcher) {
@@ -1527,7 +1579,10 @@ export class TUI {
 
   _onData(d) {
     if (d === '\x1b[A') return this._key('up');
-    if (d === '\x1b[B') return this._key('down');
+    if (d === '\x1b[B' || d === '\x1bOB') return this._key('down');
+    if (d === '\x1bOA') return this._key('up');
+    if (d === '\x1b[C' || d === '\x1bOC') return this._key('right');
+    if (d === '\x1b[D' || d === '\x1bOD') return this._key('left');
     if (d === '\x1b') return this._key('esc');
     if (d === '\x03') return this._key('ctrl-c');
     if (d === '\x7f' || d === '\x08') return this._key('bs');
@@ -1583,11 +1638,12 @@ export class TUI {
 
   _key(k) {
     if (k === 'ctrl-c') { this.stop(); this.onQuit?.(); return; }
+    this._pinEndedFor = null;   // "Pin ended" is shown once: until the next key
 
     switch (this.mode) {
       case 'normal': this._keyNormal(k); break;
       case 'accounts': this._keyAccounts(k); break;
-      case 'routing': this._keyRouting(k); break;
+      case 'routingPanel': this._keyRoutingPanel(k); break;
       case 'updates': this._keyUpdates(k); break;
       case 'capacity': this._keyCapacity(k); break;
       case 'people': this._keyPeople(k); break;
@@ -1638,7 +1694,7 @@ export class TUI {
     } else if (k === 'a') {
       this.mode = 'accounts';
     } else if (k === 'm') {
-      this.mode = 'routing';
+      this._openRoutingPanel();
     } else if (k === 's') {
       this._confirm(
         'Sync accounts now?',
@@ -1722,6 +1778,19 @@ export class TUI {
         + colour(this.am._claudeFallbackFor?.(a.provider) || 'never'));
       return `  ${dim('·')}  ${dim('Cross-provider:')} ${parts.join(dim(' / '))}`;
     }
+  }
+
+  /** The header's cross-provider fragment when a table is in force, read from its cells:
+   *  `Cross-provider: GLM when out · Kimi when out`. The old g/k keys no longer decide, so
+   *  saying "never" beside a table that lets a chat move contradicted the screen. */
+  _tableCrossProviderText() {
+    const row = moveTable.cellsFor(this.am.scheduler || {}).claude;
+    const has = (p) => this.am.accounts.some(a => a.type === 'provider' && a.provider === p);
+    const targets = has('zai') || has('kimi') ? [['zai', 'GLM'], ['kimi', 'Kimi']].filter(([p]) => has(p)) : [['zai', 'GLM']];
+    const word = { never: 'never', 'when-out': 'when out', anytime: 'anytime' };
+    const colour = v => (v === 'never' ? yellow(v) : v === 'anytime' ? green(v) : cyan(v));
+    const parts = targets.map(([p, label]) => `${label} ${colour(word[row?.[p]] ?? 'never')}`);
+    return `  ${dim('·')}  ${dim('Cross-provider:')} ${parts.join(dim(' · '))}`;
   }
 
   /** The peak fragment for the routing header: `GLM peak · ends in 2h05m` while any
@@ -1886,26 +1955,45 @@ export class TUI {
     const aged = age > 60_000 ? ` ${dim(Math.round(age / 60_000) + 'm old')}` : '';
     const time = n => !Number.isFinite(n) ? '—' : n < 1000 ? n + 'ms' : n < 60_000 ? (n / 1000).toFixed(n < 10_000 ? 1 : 0) + 's' : Math.round(n / 60_000) + 'm';
     const label = `${dim('[' + headroomSpan(r) + ']')}`;
+    const oldest = waitDuration(r.oldestWaitMs);
+    let pending = r.pending ? `${r.pending} waiting, oldest ${time(r.oldestWaitMs)}` : '';
+    // A hold placed for a network recovery is not a wait for an account.
+    if (r.pending && r.networkPending) pending = `${r.pending} waiting in queue${oldest}`;
+    if (r.stickyPending && r.stickyPending + r.capacityPending === r.pending) {
+      const held = waitBreakdown(r, true);
+      if (held.length === 1) pending = held[0];
+      if (held.length === 2) pending = `${r.pending} waiting: ${r.capacityPending} ${r.networkPending ? 'in queue' : 'free'}${waitDuration(r.capacityOldestMs)} · ${r.stickyPending} own`;
+    }
     if (r.state === 'quiet') {
       // Quiet still says what is held right now (a hold is direct evidence at any volume), carries
       // the span, and says how many workers reported no headline.
       const bits = [];
-      if (r.pending) bits.push(`${r.pending} waiting, oldest ${time(r.oldestWaitMs)}`);
+      if (pending) bits.push(pending);
       if (missing > 0) bits.push(`${missing} not reporting`);
       const inner = bits.length ? ' · ' + bits.join(' · ') : '';
       const on = worst === report[0] ? '' : ` ${dim('on ' + worst.name)}`;
-      return truncLine(` ${dim('Headroom')}  ${dim('— (little traffic' + inner + ')')}  ${label}${on}`, W);
+      const line = ` ${dim('Headroom')}  ${dim('— (little traffic' + inner + ')')}  ${label}${on}`;
+      // A low-volume window still names why its finished requests waited.
+      const extra = !pending && r.queuedRequests ? finishedWaitOptions(r, time).find(o => vw(line + '  ' + o.join(' · ')) <= W) : null;
+      return truncLine(extra ? line + '  ' + extra.join(' · ') : line, W);
     }
-    const parts = [(r.pending ? `${r.pending} waiting, oldest ${time(r.oldestWaitMs)}` : ''),
-      `${r.queuedRequests || 0} of ${r.requests || 0} waited`,
-      (r.queuedRequests ? `longest ≤${time(r.longestWaitMs)}` : ''),
-      (r.capacityDenied ? `${r.capacityDenied} refused` : '')].filter(Boolean);
     const text = { ok: green('Keeping up'), tight: yellow('Getting tight'), short: red('Short of accounts') }[r.state];
     const head = { ok: green('Headroom'), tight: yellow('Headroom'), short: red('Headroom') }[r.state];
-    const build = () => ` ${head}  ${text}  ${label}${aged}  ${parts.join(' · ')}${where}`;
-    // Keep the state and what is waiting; shed the least urgent figures when the terminal is narrow.
-    while (parts.length > 1 && vw(build()) > W) parts.pop();
-    return truncLine(build(), W);
+    const prefix = ` ${head}  ${text}  ${label}${aged}  `;
+    const refused = r.capacityDenied ? `${r.capacityDenied} refused` : '';
+    const build = (...more) => prefix + [pending, refused, ...more].filter(Boolean).join(' · ') + where;
+    // The state and what is waiting stay; the finished-wait figures take the widest form that fits.
+    for (const option of finishedWaitOptions(r, time)) if (vw(build(...option)) <= W) return build(...option);
+    if (!pending && !refused) return truncLine(build(`${r.queuedRequests} of ${r.requests} waited`), W);
+    if (vw(build()) <= W) return build();
+    // Reserve room for refusals and the worker's name before shortening the hold phrase.
+    const tail = (refused ? ` · ${refused}` : '') + where;
+    const budget = W - vw(prefix + tail);
+    if (!pending || budget < 1) return truncLine(prefix + refused + where, W);
+    const waiting = `${r.pending} waiting`;
+    const reason = r.stickyPending === r.pending ? ' for own' : r.networkPending ? ' in queue' : '';
+    const shorter = [`${waiting}${reason}${oldest}`, `${waiting}${oldest}`, waiting];
+    return prefix + (shorter.find(p => vw(p) <= budget) ?? truncLine(waiting, budget)) + tail;
   }
 
   /** The Claude row with the lowest cache share in the window (enough volume only). */
@@ -1975,11 +2063,561 @@ export class TUI {
     try {
       await this.saveConfig(applySettingsChange({ ...this.config }, patch), null, patch);
     } catch (e) {
+      this._saveError = e.message;   // the routing screen shows it in place
       this._addLog(`Could not save: ${e.message}`);
       return false;
     }
+    this._saveError = null;
     applySettingsChange(this.config, patch);
     return true;
+  }
+
+  // ── the editable routing screen (design stages 2b to 5) ─────────────────────────────
+  // Every sub-view lives in this._panel.view, so no step drops back to the normal screen.
+
+  _openRoutingPanel() {
+    this._panel = createPanelState();
+    this.mode = 'routingPanel';
+  }
+
+  /** The twelve cells in force, through the router's own derivation: the same one the
+   *  router routes by, so the screen can never draw a table nothing enforces. */
+  _panelCells() {
+    return moveTable.cellsFor(this.am.scheduler || {});
+  }
+
+  _panelPins() {
+    const am = this.am;
+    if (am.routingMode !== 'preferred' || !am.preferredAccountName) return null;
+    const endAt = this.config.routing?.pinExpiresAt ?? am.pinExpiresAt ?? null;
+    return { account: am.preferredAccountName, endAt: Number.isFinite(endAt) ? endAt : null };
+  }
+
+  /** Run one write at a time: a press while a save is running is refused out loud. */
+  async _panelWrite(fn) {
+    const st = this._panel;
+    if (!st) return false;
+    if (st.saveBusy) { st.notice = 'A save is still running. Try again in a moment.'; return false; }
+    st.saveBusy = true; st.notice = null;
+    try {
+      const ok = await fn();
+      if (ok === false) st.notice = `Could not save: ${this._saveError || 'unknown error'}`;
+      return ok !== false && ok !== null;
+    } catch (e) {
+      st.notice = `Could not save: ${e.message}`;
+      return false;
+    } finally {
+      st.saveBusy = false;
+      this.forceRender();
+    }
+  }
+
+  _thresholdTargets() {
+    const dflt = this.am.switchThreshold ?? 0.9;
+    const rows = [{ label: 'Claude and ChatGPT default', value: dflt, isDefault: true }];
+    for (const a of this.am.accounts) {
+      if (a.remote) continue;   // a cloud account's pause point is the cloud's to set
+      const own = a.sessionThreshold;
+      // GLM and Kimi pause at 100% unless the account says otherwise (design 2.5).
+      const fallback = a.type === 'provider' ? 1 : dflt;
+      rows.push({ label: a.name, value: own ?? fallback, own: own != null, account: a });
+    }
+    return rows;
+  }
+
+  async _saveDefaultThreshold(fraction) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ top: { switchThreshold: fraction } })) return false;
+      this.am.switchThreshold = fraction;
+      this._addLog(`5-hour pause point: ${Math.round(fraction * 100)}% for Claude and ChatGPT`);
+      return true;
+    });
+  }
+
+  async _saveAccountThreshold(account, fraction) {
+    return this._panelWrite(async () => {
+      const loc = this._configLocation(account);
+      if (fraction != null && moveTable.sessionThresholdOf({ sessionThreshold: fraction }) == null) throw new Error('pause point must be 1-100%');
+      if (loc) {
+        const before = this.config[loc.array][loc.index];
+        const entry = { ...before };
+        if (fraction == null) delete entry.sessionThreshold; else entry.sessionThreshold = fraction;
+        this.config[loc.array][loc.index] = entry;
+        try {
+          await this.saveConfig(this.config, { collection: loc.array, before, after: entry, fields: ['sessionThreshold'] });
+        } catch (error) {
+          this.config[loc.array][loc.index] = before;
+          throw error;
+        }
+      }
+      account.sessionThreshold = fraction ?? null;
+      this._addLog(fraction == null ? `"${account.name}" uses the default pause point again`
+        : `"${account.name}" pauses for new chats at ${Math.round(fraction * 100)}%`);
+      return true;
+    });
+  }
+
+  async _saveCell(from, to, value) {
+    return this._panelWrite(async () => {
+      // Computed now, from the settings in force at save time, never from an earlier look.
+      const table = moveTable.editTable(this.am.scheduler || {}, from, to, value);
+      if (!await this._saveSettings({ scheduler: { moveTable: table } })) return false;
+      this.am.scheduler.moveTable = table;
+      this._addLog(`${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]}: ${CELL_LABEL[value]}`);
+      return true;
+    });
+  }
+
+  /** The table is edited: move-table.js's one predicate (nothing here decides it). */
+  _tableEdited() {
+    return moveTable.isCustomTable(this.am.scheduler || {});
+  }
+
+  /** This install started life with the default table of design 10.1. */
+  _newInstall() {
+    return moveTable.isNewInstall(this.am.scheduler);
+  }
+
+  /** The default table is in force: a new install AND a saved table equal to the default.
+   *  The marker alone is not enough: a preset deletes the table, an edit changes it. */
+  _defaultTable() {
+    return moveTable.isDefaultTable(this.am.scheduler);
+  }
+
+  /** What is in force, named for the Mode line. Only a saved table equal to the default
+   *  reads `default table`; its cells differ from the mode's preset (design 10.1). */
+  _modeInForce() {
+    const label = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+    return this._defaultTable() ? `${label} · default table` : label;
+  }
+
+  /** What restore means here: on a new install, back to its default table; elsewhere,
+   *  back to the mode and keys. */
+  async _restoreTable() {
+    return this._panelWrite(async () => {
+      if (this._newInstall()) {
+        // The default table is its mode's table: both come back together.
+        const table = moveTable.newInstallMoveTable();
+        const mode = table.from ?? 'sticky';
+        if (!await this._saveSettings({ scheduler: { routingMode: mode, moveTable: table } })) return false;
+        this.am.setProviderRoutingMode?.(mode);
+        this.am.scheduler.moveTable = table;
+        this._addLog('Routing restored to this install\'s default table');
+        return true;
+      }
+      // An edited table remembers the mode it started from: go back to that mode's own table.
+      const from = this.am.scheduler.moveTable?.from;
+      if (from && from !== (this.am.scheduler.routingMode || 'sticky')) {
+        if (!await this._saveSettings({ scheduler: { routingMode: from }, clearMoveTable: true })) return false;
+        this.am.setProviderRoutingMode?.(from);
+        delete this.am.scheduler.moveTable;
+        this._addLog(`Routing restored to ${this._routingModeDef(from).label}`);
+        return true;
+      }
+      if (!await this._saveSettings({ clearMoveTable: true })) return false;
+      delete this.am.scheduler.moveTable;
+      this._addLog('Routing restored to the mode and keys it started from');
+      return true;
+    });
+  }
+
+  async _savePreset(id) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { routingMode: id }, clearMoveTable: true })) return false;
+      this.am.setProviderRoutingMode?.(id);
+      delete this.am.scheduler.moveTable;
+      this._addLog(`Routing: ${this._routingModeDef(id).label}`);
+      return true;
+    });
+  }
+
+  async _saveSwitch(id, next) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { [id]: next } })) return false;
+      this.am.scheduler[id] = next;
+      return true;
+    });
+  }
+
+  async _saveLocalPeak(family, patch) {
+    return this._panelWrite(async () => {
+      const providers = { [family]: patch };
+      if (!await this._saveSettings({ providers })) return false;
+      this.am.setPeakSettingsForProvider?.(family, patch);
+      return true;
+    });
+  }
+
+  async _savePin(name, id) {
+    return this._panelWrite(async () => {
+      await this._setPreferredRouting(name, pinEndTime(id));
+      return true;
+    });
+  }
+
+  _expirePinIfDue(now = Date.now()) {
+    // The router also ends a pin itself while routing, so the signal is the end time it
+    // records, not this call's return value: each end is handled once.
+    this.am.expirePin?.(now);
+    const info = this.am.lastPinEnded;
+    const at = info?.at;
+    if (!at || at === this._seenPinEnd) return;
+    this._seenPinEnd = at;
+    this._pinEndedFor = at;
+    // Rewrite the file only for the pin that ended: a newer pin set since is not ours to clear.
+    const gone = this.config.routing || {};
+    const same = gone.preferredAccount === info.account && (gone.pinExpiresAt ?? null) === (info.expiresAt ?? null);
+    if (same) {
+      this.config.routing = { ...gone, mode: 'automatic', preferredAccount: null };
+      delete this.config.routing.pinExpiresAt;
+      // The normal save; a failed one is retried on the next tick, so the file never keeps a dead pin.
+      const written = this.config.routing;
+      Promise.resolve(this.saveConfig(this.config)).catch(e => {
+        // Put the dead pin back on the config only if nothing replaced it meanwhile; the
+        // router stays automatic, and the next tick retries the save.
+        if (this.config.routing === written) this.config.routing = gone;
+        this._seenPinEnd = null;
+        this._addLog(`Could not save: ${e.message}`);
+      });
+    }
+  }
+
+  _keyRoutingPanel(k) {
+    const st = this._panel || (this._panel = createPanelState());
+    const arrow = ['up', 'down', 'left', 'right'].includes(k);
+    // One write at a time: a key pressed while a save runs is refused, out loud, never queued.
+    if (st.saveBusy && k !== 'esc') { st.notice = 'A save is still running. Try again in a moment.'; return; }
+    if (st.view !== 'threshold' && st.view !== 'cap') st.notice = null;
+    const cells = this._panelCells();
+    switch (st.view) {
+      case 'main': return this._panelMain(k, st, cells, arrow);
+      case 'cell': {
+        const cur = cells?.[st.cell.from]?.[st.cell.to];
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(moveTable.CELL_VALUES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const value = moveTable.CELL_VALUES[st.pick];
+          const { from, to } = st.cell;
+          st.view = 'main';
+          if (value === cur) { st.notice = 'No change'; return; }
+          this._confirm(`Set ${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]} to ${CELL_LABEL[value]}?`,
+            value === 'never' ? 'A chat started on this provider will wait for it, even when another provider is idle.'
+              : value === 'when-out' ? 'A chat moves only when no account of its own provider can take it.'
+                : 'A chat may move on any turn when the order of choice prefers the other provider.',
+            () => this._saveCell(from, to, value), 'routingPanel');
+        }
+        return;
+      }
+      case 'preset': {
+        const modes = TUI.ROUTING_MODES;
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(modes.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const id = modes[st.pick].id;
+          st.view = 'main';
+          const apply = () => this._savePreset(id);
+          // Replacing the default table asks too: a preset deletes it (r brings it back on a new install).
+          if (this._tableEdited() && this.am.scheduler.moveTable || this._defaultTable()) {
+            const fresh = this._newInstall();
+            this._confirm(`Replace ${this._defaultTable() ? 'this install\'s default table' : 'your edited table'} with ${this._routingModeDef(id).label}?`,
+              fresh ? 'The preset replaces the table and your edits go; r brings the default table back.'
+                : 'Your edited table and its restore point are replaced by this preset; r can no longer bring them back.',
+              apply, 'routingPanel');
+          }
+          else apply();
+        }
+        return;
+      }
+      case 'threshold': return this._panelThreshold(k, st);
+      case 'cap': return this._panelCap(k, st);
+      case 'pinAccount': {
+        const list = this._pinnable();
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(list.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter' && list[st.pick]) { st.pinAccount = list[st.pick].name; st.view = 'pinDuration'; st.pick = 0; }
+        return;
+      }
+      case 'pinDuration': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(PIN_DURATIONS.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const name = st.pinAccount; const id = PIN_DURATIONS[st.pick].id;
+          st.view = 'main';
+          this._savePin(name, id);
+        }
+        return;
+      }
+      case 'switches': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(SWITCHES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') { const sw = SWITCHES[st.pick]; this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
+        return;
+      }
+      case 'sharing': {
+        if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+        else if (k === 'down') st.pick = Math.min(SHARING_CHOICES.length - 1, st.pick + 1);
+        else if (k === 'esc' || k === 'q') st.view = 'main';
+        else if (k === 'enter') {
+          const choice = SHARING_CHOICES[st.pick];
+          st.view = 'main';
+          if (choice.id === this._sharingPolicy()) { st.notice = 'No change'; return; }
+          return this._saveSharingPolicy(choice);
+        }
+        return;
+      }
+    }
+  }
+
+  _pinnable() { return this.am.accounts.filter(a => a.type !== 'provider' && a.enabled && !a.remote); }
+
+  _panelMain(k, st, cells, arrow) {
+    if (arrow) { st.cell = moveCursor(st.cell, k); return; }
+    const goCell = (from, to) => { st.cell = { from, to }; };
+    const family = st.peakFamily;
+    if (k === 'esc' || k === 'q') { this.mode = 'normal'; this._panel = null; }
+    else if (k === 'enter') {
+      const cur = cells?.[st.cell.from]?.[st.cell.to];
+      st.view = 'cell';
+      st.pick = Math.max(0, moveTable.CELL_VALUES.indexOf(cur));
+    }
+    else if (k === 'g') goCell('claude', 'zai');
+    else if (k === 'k') goCell('claude', 'kimi');
+    else if (k === 'o') goCell('codex', 'claude');
+    else if (k === 'm' || k === 'f' || k === 'M' || k === 'F') {
+      st.view = 'preset';
+      st.pick = Math.max(0, TUI.ROUTING_MODES.findIndex(m => m.id === (this.am.scheduler?.routingMode || 'sticky')));
+    }
+    else if (k === 'r') {
+      // On a new install r is always live: the table is edited unless it IS the default.
+      if (!this._tableEdited()) st.notice = this._newInstall() ? 'Nothing edited: this is the default table' : 'Nothing edited: the table is already what this mode and its keys produce';
+      else this._confirm('Restore the original settings?', this._newInstall() ? 'This install\'s default table and its mode apply again; your edits and any preset you chose go.' : 'Removes your edited table; the mode and keys it started from apply again.', () => this._restoreTable(), 'routingPanel');
+    }
+    else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
+    else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
+    else if (k === 's') { st.view = 'switches'; st.pick = 0; }
+    else if (k === 'p') {
+      if (!this._pinnable().length) st.notice = 'No enabled local Claude account to pin';
+      else { st.view = 'pinAccount'; st.pick = 0; }
+    }
+    else if (k === 'a') {
+      if (this.am.routingMode !== 'preferred') st.notice = 'No account is pinned';
+      else this._confirm('Unpin and use automatic routing?', 'New requests are spread across all healthy accounts again.', () => this._panelWrite(async () => { await this._setAutomaticRouting(); return true; }), 'routingPanel');
+    }
+    else if (k === '[' || k === ']') {
+      const i = PEAK_FAMILIES.indexOf(family);
+      st.peakFamily = PEAK_FAMILIES[(i + (k === ']' ? 1 : PEAK_FAMILIES.length - 1)) % PEAK_FAMILIES.length];
+    }
+    else if (k === 'd' || k === 'c') {
+      const cfg = this.am._peakSettingsFor?.(family);
+      if (!cfg) return;
+      if (k === 'd') this._saveLocalPeak(family, { peakDepreference: !cfg.depreference });
+      else {
+        const order = [1, 0.75, 0.5, 0.25, 0];
+        const idx = order.findIndex(v => Math.abs(v - cfg.cap) < 1e-9);
+        const next = order[(idx + 1) % order.length];
+        if (next === 0) {
+          this._confirm(`No ${PROVIDER_LABEL[family]} requests during peak hours?`,
+            `Every ${PROVIDER_LABEL[family]} account refuses new requests for the whole peak window, even when nothing else can serve.`,
+            () => this._saveLocalPeak(family, { peakCap: 0 }), 'routingPanel');
+        } else this._saveLocalPeak(family, { peakCap: next });
+      }
+    }
+    else if (k === 'b' || k === 'B' || k === 'w' || k === 'W') {
+      // These two save through _saveSettings, which records the failure; an env-pinned
+      // wait changes nothing and only logs, which is not a failure.
+      this._panelWrite(async () => {
+        this._saveError = null;
+        if (k === 'b' || k === 'B') await this._cycleStickyBusyBudget(); else await this._toggleWeeklyAware();
+        if (this._saveError) { this._panel.notice = `Could not save: ${this._saveError}`; return null; }
+        return true;
+      });
+    }
+    else if ((k === 'x' || k === 'X') && this.am.perPerson?.config) {
+      st.view = 'sharing';
+      st.pick = Math.max(0, SHARING_CHOICES.findIndex(c => c.id === this._sharingPolicy()));
+    }
+    else if (k === 'e' || k === 'E') this._panelWrite(async () => { this._saveError = null; await this._togglePerPerson(); return this._saveError ? false : true; });
+  }
+
+  _panelThreshold(k, st) {
+    const targets = this._thresholdTargets();
+    if (!st.typing) {
+      if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+      else if (k === 'down') st.pick = Math.min(targets.length - 1, st.pick + 1);
+      else if (k === 'esc' || k === 'q') st.view = 'main';
+      else if (k === 'enter' && targets[st.pick]) { st.target = targets[st.pick]; st.typing = true; st.buf = ''; }
+      return;
+    }
+    if (k === 'esc') { st.typing = false; st.buf = ''; }
+    else if (k === 'bs') st.buf = st.buf.slice(0, -1);
+    else if (/^\d$/.test(k) && st.buf.length < 3) st.buf += k;
+    else if (k === 'enter') {
+      const t = st.target;
+      if (st.buf === '') {
+        if (t.isDefault) { st.notice = 'Type 1-100'; return; }
+        st.typing = false; st.view = 'main'; this._saveAccountThreshold(t.account, null); return;
+      }
+      const pct = Number(st.buf);
+      if (!(pct >= 1 && pct <= 100)) { st.notice = 'Pause point must be 1-100%'; return; }
+      st.typing = false; st.view = 'main';
+      if (t.isDefault) this._saveDefaultThreshold(pct / 100); else this._saveAccountThreshold(t.account, pct / 100);
+    }
+  }
+
+  _panelCap(k, st) {
+    const list = this.am.accounts.filter(a => !a.remote);
+    if (!st.typing) {
+      if (k === 'up') st.pick = Math.max(0, st.pick - 1);
+      else if (k === 'down') st.pick = Math.min(Math.max(0, list.length - 1), st.pick + 1);
+      else if (k === 'esc' || k === 'q') st.view = 'main';
+      else if (k === 'enter' && list[st.pick]) { st.target = list[st.pick]; st.typing = true; st.buf = ''; }
+      return;
+    }
+    if (k === 'esc') { st.typing = false; st.buf = ''; }
+    else if (k === 'bs') st.buf = st.buf.slice(0, -1);
+    else if (k.length === 1 && /[0-9fd]/i.test(k) && st.buf.length < 4) st.buf += k;
+    else if (k === 'enter') {
+      const idx = this.am.accounts.indexOf(st.target);
+      const raw = st.buf;
+      st.typing = false; st.view = 'main';
+      this._panelWrite(async () => { this._saveError = null; await this._doSetCap(idx, raw); return this._saveError ? false : true; });
+    }
+  }
+
+  _panelSwitches() {
+    return Object.fromEntries(SWITCHES.map(sw => [sw.id, Boolean(this.am.scheduler?.[sw.id])]));
+  }
+
+  /** Source tags (cloud / local / default / env) for the switch rows, from the settings
+   *  description: a switch is `local` once it is on, otherwise the shipped default. */
+  _switchTags() {
+    const s = this.am.routingSettings?.() || {};
+    return Object.fromEntries(SWITCHES.map(sw => [sw.id, sourceTag(s[sw.id]?.source)]));
+  }
+
+  /** Source tags for the control rows. Per-person routing is not in the settings
+   *  description: it is this pool's own switch, so off reads `local` and on `default`. */
+  _controlTags(fam) {
+    const s = this.am.routingSettings?.() || {};
+    return {
+      pause: sourceTag(s.pausePoint?.source),
+      peak: fam ? this._peakTag(fam) : '',
+      busy: sourceTag(s.busyWaitMs?.source),
+      weekly: sourceTag(s.weeklyAware?.source),
+      perPerson: sourceTag(this.am.perPerson?.config?.().enabled === false ? 'local' : 'default'),
+      switches: this._switchesTag(),
+    };
+  }
+
+  /** The peak row's tag: the provider's cap against the shipped one, the same for all four. */
+  _peakTag(fam) {
+    return sourceTag(fam.cap === DEFAULT_PEAK_CAP ? 'default' : 'local');
+  }
+
+  _switchesTag() {
+    return sourceTag(this.am.scheduler && SWITCHES.some(sw => this.am.scheduler[sw.id]) ? 'local' : 'default');
+  }
+
+  /** One line per linked cloud: the pause point its accounts are held to here (read as the
+   *  router reads it, so an older cloud's is shown too), then its mode, or `custom table` when
+   *  it holds an edited table. The figure comes first: a cut end must never shorten a number. */
+  _cloudLines(W = 80) {
+    const out = [];
+    for (const link of this.am.poolLinks || []) {
+      const r = readReportedSettings(link.status);
+      const pause = readCloudLimits(link.status).pausePoint;
+      const parts = [];
+      if (pause != null) parts.push(`${dim('pause point')} ${Math.round(pause * 100)}%`);
+      parts.push(!r?.mode ? dim(link.lastOkAt == null ? 'connecting' : pause != null ? 'mode not reported' : 'settings not reported')
+        : r.mode.value === 'custom' ? 'custom table' : this._routingModeDef(r.mode.value).label);
+      const line = `   ${cyan('cloud')} ${clipText(cleanLabel(link.name), 20)}${dim(':')} ${parts.join(dim(' · '))}`;
+      const tail = r?.mode && r.mode.value !== 'custom' && r.defaultTable ? dim(' · default table') : '';
+      out.push(vw(line + tail) <= W ? line + tail : line);
+    }
+    return out;
+  }
+
+  /** The screen's body. The controls are the point of this screen (owner 2026-12-20: always
+   *  whole): when it is longer than `room`, the main view gives up whole groups of other lines,
+   *  in PANEL_GIVES_WAY order. What is left may still be longer; _render then takes rows from
+   *  the header. */
+  _renderPanelBody(W, H = 24, room = Infinity) {
+    const listMax = Math.max(3, H - 16);
+    const st = this._panel || (this._panel = createPanelState());
+    const out = [];
+    const group = new Map();   // line index → the group it gives way with; a line in none stays
+    const add = (name, ...lines) => { for (const l of lines) { group.set(out.length, name); out.push(l); } };
+    const pin = this._panelPins();
+    if (this._pinEndedFor) out.push(` ${yellow('Pin ended')} ${dim('· routing is automatic again')}`);
+    if (pin) out.push(pinBanner(pin));
+    if (st.notice) out.push(` ${red(st.notice)}`);
+    const s = this.am.routingSettings?.();
+    const cells = this._panelCells();
+    const edited = this._tableEdited();
+    const saved = edited ? this.am.scheduler.moveTable : null;
+    const started = saved?.from ? this._routingModeDef(saved.from).label : null;
+        // A new install's default table is the shipped state: no second "default" after its name.
+    const modeTag = this._defaultTable() ? '' : ` ${sourceTag(s?.mode?.source)}`;
+    out.push(` ${bold('Mode')}  ${cyan(modeWord(edited ? { moveTable: saved } : {}, this._modeInForce(), started))}${modeTag} ${dim('· m presets · r restore')}`);
+    const finish = () => {
+      let kept = out.map((line, i) => ({ line, name: group.get(i) }));
+      for (const name of PANEL_GIVES_WAY) if (kept.length > room) kept = kept.filter(l => l.name !== name);
+      return kept.map(l => truncLine(l.line, W));
+    };
+    switch (st.view) {
+      case 'cell': out.push(...cellChoiceLines(st.cell, cells?.[st.cell.from]?.[st.cell.to], st.pick)); break;
+      case 'preset': out.push(...presetChoiceLines(TUI.ROUTING_MODES, this.am.scheduler?.routingMode || 'sticky', st.pick, this._defaultTable() ? 'this install\'s default table' : edited ? 'your edited cells' : '')); break;
+      case 'threshold':
+        out.push(...thresholdLines(this._thresholdTargets(), st, listMax));
+        out.push(...this._cloudLines(W));
+        out.push(...wrap(APPLIES_TO));
+        break;
+      case 'cap': out.push(...capLines(this.am.accounts.filter(a => !a.remote).map(a => ({ name: a.name, cap: a.capUtilization })), st, listMax)); break;
+      case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
+      case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
+      case 'sharing': out.push(...sharingChoiceLines(SHARING_CHOICES, this._sharingPolicy(), st.pick, this._teamPerPerson().map(t => clipText(cleanLabel(t.name), 20)))); break;
+      case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
+      default: {
+        out.push(...tableLines(cells, st.cell));
+        try {
+          const [first, ...more] = this._unusedCapacityNotices().map(n => ` ${yellow('Unused')} ${n}`);
+          if (first) out.push(first);
+          add('moreUnused', ...more);
+        } catch { /* display only */ }
+        add('scope', ...wrap(APPLIES_TO));
+        const fam = this.am._peakSettingsFor?.(st.peakFamily);
+        for (const l of controlLines({
+          pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
+          weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin, tags: this._controlTags(fam),
+          sharing: this.am.perPerson?.config ? SHARING_SHORT[this._sharingPolicy()] ?? 'no policy' : null,
+          switches: this._panelSwitches(),
+          peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
+        })) { if (l === NO_PEAK_NOTE) add('peakNote', l); else out.push(l); }
+        add('cloud', ...this._cloudLines(W));
+        const caps = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
+        if (caps.length) add('caps', ` ${dim('Caps set:')} ${caps.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
+        add('legend', ` ${dim(PANEL_LEGEND)}`);
+        add('hint', ` ${dim(PANEL_HINT)}`);
+        const misses = this._cacheMissLine();
+        if (misses) add('misses', misses);
+      }
+    }
+    return finish();
+  }
+
+  /** Uncached prompt tokens in the last 15 minutes, per provider, or null when no provider
+   *  has data. The header's Cache line shows hit rates only. */
+  _cacheMissLine(now = Date.now()) {
+    const recent = this.am.efficiencyOverall?.('last15m', now);
+    const misses = [['claude', 'Claude'], ['glm', 'GLM'], ['codex', 'Codex']]
+      .filter(([key]) => recent?.[key]?.hit != null)
+      .map(([key, label]) => `${label} ${this._missTxt(recent[key].missTokens)}`);
+    return misses.length ? ` Cache misses ${dim('[15m]')}  ${misses.join(' · ')}` : null;
   }
 
   async _saveViewChoice(next) {
@@ -2289,105 +2927,8 @@ export class TUI {
     }
   }
 
-
-
-  _keyRouting(k) {
-    if (k === 'a' && this.am.routingMode !== 'preferred') {
-      this._addLog('No account is pinned — routing is already automatic');
-    } else if (k === 'a') {
-      this._confirm(
-        'Unpin and use automatic routing?',
-        'Removes the pinned account. New requests are spread across all healthy accounts again.',
-        () => this._setAutomaticRouting(),
-      );
-    } else if (k === 'p' && this.am.accounts.some(account => account.type !== 'provider')) {
-      this._startSelection('prefer');
-    } else if (k === 'f' || k === 'F' || k === 'm' || k === 'M') {
-      // Cycle the named routing mode — reversible + non-destructive, so no confirm
-      // dialog (unlike restart/delete). `f` is kept for muscle memory from the old
-      // cross-provider knob this replaced; `m` is the mnemonic (mode).
-      this._cycleRoutingMode();
-    } else if (k === 'd' || k === 'D') {
-      // Toggle peak de-preference. THE knob that matters: with it ON, the peak window
-      // OVERRIDES your routing mode for 4h every weekday (balance stops being balance).
-      // OFF keeps the weekly cap but lets your chosen mode run all day.
-      this._togglePeakDepreference();
-    } else if (k === 'c' || k === 'C') {
-      // Cycle the peak weekly cap: off → 25% → 50% → 75% → never-during-peak.
-      this._cyclePeakCap();
-    } else if (k === 'o' && this.am.accounts.some(a => a.provider === 'codex')) {
-      this._toggleChatGPTSessionRouting().catch(error => this._addLog(`Could not save: ${error.message}`));
-    } else if (k === 'g' || k === 'k') {
-      // Per-provider Claude→provider fallback. Only affects routing under `sticky`
-      // mode — under balance/prefer-* the mode itself controls eligibility. Still
-      // safe to set (it'll apply if you switch back to sticky).
-      this._cycleProviderClaudeFallback(k === 'g' ? 'zai' : 'kimi');
-    } else if (k === 'b' || k === 'B') {
-      // STICKY BUSY WAIT (2026-11-15): how long a conversation waits for its own busy
-      // account before moving (a move re-writes its whole prompt cache).
-      this._cycleStickyBusyBudget();
-    } else if (k === 'e' || k === 'E') {
-      // PER-PERSON ROUTING switch (owner 2026-12-10): on = each teammate's chats run on
-      // their own accounts while there is room; off = today's routing exactly.
-      this._togglePerPerson();
-    } else if (k === 'x' || k === 'X') {
-      // ACCOUNT SHARING POLICY (owner 2026-12-20): how this pool shares its automatic
-      // accounts between people. Reversible, so no confirm (like the routing mode).
-      this._cycleSharingPolicy().catch(error => this._addLog(`Could not save: ${error.message}`));
-    } else if (k === 'w' || k === 'W') {
-      // WEEKLY-AWARE SCORING (2026-09-16): fold weekly utilization into the routing
-      // score, not just the 5h session. Without it, an account at 89% weekly with a
-      // fresh session window scores as cheap and keeps winning all day.
-      this._toggleWeeklyAware();
-    } else if (k === 'esc' || k === 'q') {
-      this.mode = 'normal';
-    }
-  }
-
-  async _toggleChatGPTSessionRouting() {
-    const next = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'cross-provider' : 'same-provider';
-    const previous = this.config.scheduler;
-    const scheduler = { ...previous };
-    scheduler.providers = { ...scheduler.providers, codex: { ...scheduler.providers?.codex, sessionRouting: next } };
-    this.config.scheduler = scheduler;
-    try {
-      await this.saveConfig(this.config, null, { providers: { codex: { sessionRouting: next } } });
-    } catch (error) {
-      if (this.config.scheduler === scheduler) this.config.scheduler = previous;
-      throw error;
-    }
-    this.am.scheduler.providers = { ...this.am.scheduler.providers, codex: scheduler.providers.codex };
-    this._addLog(next === 'same-provider' ? 'ChatGPT sessions stay on ChatGPT' : 'ChatGPT sessions can switch providers');
-  }
-
-  /** Cycle ONE provider's Claude→provider setting. Turning it ON is the risky direction
-   *  (a Claude session can finish on that provider), so it asks first; turning it back off
-   *  is always safe and never prompts. */
-  _cycleProviderClaudeFallback(providerKey) {
-    const order = ['never', 'when-exhausted', 'always'];
-    const label = providerKey === 'zai' ? 'GLM' : 'Kimi';
-    const cur = this.am._claudeFallbackFor?.(providerKey) || 'never';
-    const next = order[(order.indexOf(cur) + 1) % order.length];
-    const apply = async () => {
-      if (!await this._saveSettings({ providers: { [providerKey]: { claudeFallback: next } } })) return;
-      this.am.setClaudeFallbackForProvider?.(providerKey, next);
-      this._addLog(`${label} takes over when Claude is out: ${next}`);
-    };
-    if (cur === 'never') {
-      this._confirm(
-        `Let ${label} take over when Claude is out?`,
-        // A provider web search no longer keeps a session off Claude: the search is turned
-        // into text before an account is chosen (test/glm-web-search-returns-to-claude.test.js).
-        `A session that starts on Claude can finish on ${label}. It usually goes back to Claude when a Claude account is free.`,
-        apply,
-      );
-      return;
-    }
-    return apply();
-  }
-
-  /** The five named routing modes, in cycle order. Each carries the plain-English
-   *  line the header shows, so the name the operator picks and the behaviour they
+  /** The five named routing modes, in the preset menu's order. Each carries the plain-English
+   *  line the preset menu shows, so the name the operator picks and the behaviour they
    *  get are described by ONE string — the old `never/when-exhausted/always` knob
    *  read as "load balance across everything" and did nothing of the sort. */
   static ROUTING_MODES = [
@@ -2407,39 +2948,6 @@ export class TUI {
     return TUI.ROUTING_MODES.find(m => m.id === id) || TUI.ROUTING_MODES[0];
   }
 
-  /** Toggle peak de-preference for every provider that HAS a peak window. This is the
-   *  setting that silently overrides the routing mode during the window, so it gets a
-   *  first-class key rather than living only in the config file. */
-  async _togglePeakDepreference() {
-    const fams = [...new Set(this.am.accounts.filter(a => a.type === 'provider').map(a => a.provider))]
-      .filter(p => (this.am._peakSettingsFor?.(p)?.windows || []).length > 0);
-    if (!fams.length) { this._addLog('No provider has a peak window configured'); return; }
-    const next = !(this.am._peakSettingsFor(fams[0]).depreference);
-    const providers = Object.fromEntries(fams.map(p => [p, { peakDepreference: next }]));
-    if (!await this._saveSettings({ providers })) return;
-    for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakDepreference: next });
-    this._addLog(next
-      ? 'Peak hours: GLM ranks last during the window (overrides the routing mode)'
-      : 'Peak hours: routing runs normally during the window (the cap still applies)');
-  }
-
-  /** Cycle the peak weekly cap across the values that mean something. */
-  async _cyclePeakCap() {
-    const order = [1, 0.75, 0.5, 0.25, 0];
-    const fams = [...new Set(this.am.accounts.filter(a => a.type === 'provider').map(a => a.provider))]
-      .filter(p => (this.am._peakSettingsFor?.(p)?.windows || []).length > 0);
-    if (!fams.length) { this._addLog('No provider has a peak window configured'); return; }
-    const cur = this.am._peakSettingsFor(fams[0]).cap;
-    const idx = order.findIndex(v => Math.abs(v - cur) < 1e-9);
-    const next = order[(idx === -1 ? 0 : idx + 1) % order.length];
-    const providers = Object.fromEntries(fams.map(p => [p, { peakCap: next }]));
-    if (!await this._saveSettings({ providers })) return;
-    for (const p of fams) this.am.setPeakSettingsForProvider?.(p, { peakCap: next });
-    this._addLog(next === 1 ? 'Peak cap: off (no weekly limit during peak)'
-      : next === 0 ? 'Peak cap: never use GLM during peak hours'
-        : `Peak cap: bench a GLM account once it passes ${Math.round(next * 100)}% of its weekly quota`);
-  }
-
   /** Toggle weekly-aware routing for the whole fleet. One scheduler flag — when OFF the
    *  score sees only the 5h session (the pre-2026-09-16 behavior); when ON the weekly
    *  number is folded in, so a nearly-exhausted account loses to a fresh one at ALL
@@ -2453,36 +2961,23 @@ export class TUI {
       : 'Weekly-aware routing: OFF — score sees only the 5h session window again');
   }
 
-  /** The sharing policy as the screen names it: the policy in force, or the earlier
-   *  per-person rules when none is set. */
-  _sharingText() {
+  /** The sharing policy in force on this pool, or null when none is chosen. */
+  _sharingPolicy() {
     const pp = this.am.perPerson;
-    const cfg = pp?.config?.();
-    if (!cfg) return { label: 'Not available', hint: '' };
-    const policy = pp.policy?.(cfg);
-    if (policy) return { label: SHARING_LABELS[policy], hint: SHARING_HINTS[policy] };
-    return cfg.enabled
-      ? { label: 'Earlier per-person rules', hint: 'own accounts first, borrows when full; x to choose a policy' }
-      : { label: 'Off', hint: 'every account shared; x to choose a policy' };
+    return pp?.policy?.(pp.config()) ?? null;
   }
 
-  /** Next sharing policy (Routing → x). Choosing one also turns per-person routing on: a
-   *  policy is a per-person choice, and Balance covers "no per-person preference". */
-  async _cycleSharingPolicy() {
-    if (this._sharingBusy) return;
-    const pp = this.am.perPerson;
-    const cfg = pp?.config?.();
-    if (!cfg) return;
-    this._sharingBusy = true;
-    try {
-      const next = nextSharingPolicy(pp.policy?.(cfg) ?? null);
-      const patch = { perPerson: { policy: next, ...(cfg.enabled ? {} : { enabled: true }) } };
-      if (!await this._saveSettings(patch)) return;
+  /** Save the sharing policy (Routing → x). Choosing one also turns per-person routing on:
+   *  a policy is a per-person choice, and Balance covers "no per-person preference". Null
+   *  goes back to the per-person rules and leaves the switch as it is. */
+  async _saveSharingPolicy(choice) {
+    return this._panelWrite(async () => {
+      const off = this.am.perPerson?.config?.().enabled === false;
+      if (!await this._saveSettings({ perPerson: { policy: choice.id, ...(choice.id && off ? { enabled: true } : {}) } })) return false;
       const team = this._teamPerPerson?.() ?? [];
-      this._addLog(`Account sharing: ${SHARING_LABELS[next]} — ${SHARING_HINTS[next]}${team.length ? ' (this pool; a team pool is set on its host)' : ''}`);
-    } finally {
-      this._sharingBusy = false;
-    }
+      this._addLog(`Account sharing: ${choice.label} — ${choice.hint}${team.length ? ' (this pool; a team pool is set on its host)' : ''}`);
+      return true;
+    });
   }
 
   /** The people a hand assignment can name: this pool's client names. */
@@ -2534,9 +3029,11 @@ export class TUI {
       await this.saveConfig(this.config);
     } catch (e) {
       this.config.routing = previous;
+      this._saveError = e.message;   // the routing screen shows it
       this._addLog(`Could not save: ${e.message}`);
       return;
     }
+    this._saveError = null;
     // SCOPE (TUI-01): `e` sets THIS pool's switch. A linked team pool keeps its own, set on
     // its host (`maxpool per-person on|off`); say so, with the state it reports.
     const team = this._teamPerPerson?.() ?? [];
@@ -2544,82 +3041,6 @@ export class TUI {
       ? ` on this pool. ${team.map(t => `Team pool ${t.name}: ${t.enabled == null ? 'not reported' : (t.enabled ? 'on' : 'off')}`).join(', ')} (set on its host)`
       : '';
     this._addLog(`${next ? 'Per-person routing on' : 'Per-person routing off'}${teamNote}`);
-  }
-
-  /** Each linked team pool's own per-person switch, as it last reported it (null: an older
-   *  pool that does not report one). */
-  /** The routing settings that decide where a chat may go, each with where its value comes
-   *  from, the linked team pools' values as they report them, and the move-over table of
-   *  the mode in force (stages 1 and 2 of the routing-settings design). Display only.
-   *  `optional` = false returns only the settings lines, for a short terminal. */
-  _routingSettingsLines(W = 80, { optional = true } = {}) {
-    const s = this.am.routingSettings?.();
-    if (!s) return [];
-    const out = [];
-    const FB = { never: 'Never', 'when-exhausted': 'When out', always: 'Anytime' };
-    const sticky = s.mode.value === 'sticky';
-    out.push(truncLine(` ${bold('m')} Mode  ${cyan(this._routingModeDef(s.mode.value).label)} ${sourceTag(s.mode.source)}`, W));
-    if (sticky && this.am.accounts.some(a => a.provider === 'zai' || a.provider === 'kimi')) {
-      out.push(truncLine(` ${bold('g')} Claude → GLM  ${cyan(FB[s.claudeToGlm.value])} ${sourceTag(s.claudeToGlm.source)}   `
-        + `${bold('k')} Claude → Kimi  ${cyan(FB[s.claudeToKimi.value])} ${sourceTag(s.claudeToKimi.source)}`, W));
-    }
-    out.push(truncLine(` Pause point  Claude and ChatGPT ${cyan(`${Math.round(s.pausePoint.value * 100)}%`)} ${sourceTag(s.pausePoint.source)}`
-      + `   ${dim('GLM and Kimi 100%')}`, W));
-    for (const link of this.am.poolLinks || []) {
-      const r = readReportedSettings(link.status);
-      // The leading "Cloud" is the source label for every value on the line.
-      const name = clipText(cleanLabel(link.name), 20);
-      if (!r) {
-        const why = link.lastOkAt == null ? 'connecting' : 'settings not reported (different version)';
-        out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(`: ${why}`)}`, W));
-        continue;
-      }
-      const parts = [];
-      if (r.mode) parts.push(this._routingModeDef(r.mode.value).label);
-      if (r.mode?.value === 'sticky') {
-        if (r.claudeToGlm) parts.push(`g ${FB[r.claudeToGlm.value]}`);
-        if (r.claudeToKimi) parts.push(`k ${FB[r.claudeToKimi.value]}`);
-      }
-      if (r.pausePoint) parts.push(`pause ${Math.round(r.pausePoint.value * 100)}%`);
-      out.push(truncLine(`   ${cyan('Cloud')} ${name}${dim(':')} ${parts.join(dim(' · '))}`, W));
-    }
-    if (!optional) return out;
-    out.push(...this._moveTableLines(W));
-    out.push(...this._refusalLines(W));
-    return out;
-  }
-
-  /** Requests refused or held in the last hour, by cause, per pool (this one and each team
-   *  pool that reports it). The counters are the analytics screen's; the routing screen
-   *  shows them next to the settings that cause them. A refusal with mixed causes counts
-   *  as "other". */
-  _refusalLines(W = 80, now = Date.now()) {
-    const out = [];
-    let sources = [];
-    try { sources = routingSources(this.am, now); } catch { return out; }
-    for (const src of sources) {
-      const h = src.report?.service?.['1h'];
-      if (!h || !(h.requests > 0)) continue;
-      const n = (v) => (Number.isFinite(v) ? v : 0);
-      const who = src.name === 'This worker' ? 'Here' : `${cyan('Cloud')} ${clipText(cleanLabel(src.name), 16)}`;
-      const causes = [['busy', h.concurrencyDenied], ['5h', h.sessionDenied], ['weekly', h.weeklyDenied], ['other', h.unclassifiedDenied]]
-        .map(([label, v]) => `${label} ${n(v)}`).join(dim(' · '));
-      out.push(truncLine(` ${dim('Last hour')}  ${who}: refused ${causes} ${dim(`· ${n(h.queuedRequests)} of ${n(h.requests)} waited`)}`, W));
-    }
-    return out;
-  }
-
-  /** crossProviderTable for this pool's settings, recomputed only when a setting it reads changes. */
-  _currentMoveTable() {
-    const sch = this.am.scheduler || {};
-    const providers = Object.fromEntries(Object.entries(sch.providers || {})
-      .map(([p, v]) => [p, [v?.claudeFallback, v?.sessionRouting]]));
-    const key = JSON.stringify([sch.routingMode, sch.crossProviderFallbackPolicy, sch.providerCrossFallback, sch.sessionRouting, providers]);
-    if (this._moveTableKey !== key) {
-      this._moveTableKey = key;
-      try { this._moveTable = crossProviderTable(AccountManager, sch); } catch { this._moveTable = null; }
-    }
-    return this._moveTable;
   }
 
   /** Accounts of a provider that could take a chat right now and are doing nothing: the
@@ -2647,7 +3068,7 @@ export class TUI {
     const waiting = this.am.queueState?.waiting || [];
     if (!waiting.length) return [];
     const out = [];
-    const table = this._currentMoveTable();
+    const table = moveTable.cellsFor(this.am.scheduler || {});
     const couldUse = (to, ri = {}) => (ri.profile || 'claude') === 'all'
       && (!ri.onlyProvider || ri.onlyProvider === to) && !ri.largeContext && !ri.pinAccount
       && !(to === 'kimi' && ri.hasImage)
@@ -2667,43 +3088,36 @@ export class TUI {
       // This pool allows the move, but a cloud that bars it refuses the pinned request.
       for (const link of this.am.poolLinks || []) {
         const r = readReportedSettings(link.status);
-        const cell = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        // Who holds this cloud's rows back, by the router's own rules:
+        // 1. A cloud with an EDITED table (it reports custom) decides its rows here: its cell.
+        // 2. Otherwise this pool's earlier Claude → GLM / Kimi key, but only in the one-account-
+        //    per-session mode (account-manager._isRequestCompatible gates on it there and nowhere
+        //    else). No key on any reachable screen changes it; the cloud editing its table does.
+        // 3. Otherwise an older cloud in that mode with no table refuses on ITS OWN key.
         const theirs = room.filter(a => a.remote?.link === link).length;
-        if (r?.mode?.value === 'sticky' && cell?.value === 'never' && theirs) {
-          out.push(`${clipText(cleanLabel(link.name), 16)} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
+        if (!theirs) continue;
+        const who = clipText(cleanLabel(link.name), 16);
+        if (r?.mode?.value === 'custom') {
+          if ((to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) === 'never') {
+            out.push(`${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
+          }
+          continue;
+        }
+        if (this.am.scheduler?.routingMode === 'sticky' && this.am._claudeFallbackFor?.(to) === 'never') {
+          out.push(`${who} cloud: ${theirs} ${label} idle, barred here · edit the cloud's table`);
+          continue;
+        }
+        const theirKey = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        if (r?.mode?.value === 'sticky' && !r.defaultTable && theirKey?.value === 'never') {
+          out.push(`${who} cloud: Claude → ${label} Never, ${theirs} idle there · set on the cloud`);
         }
       }
     }
     return out;
   }
 
-  /** The move-over table, read from the router itself (crossProviderTable runs the real
-   *  router on a scratch pool). Cached until a setting it reads changes. */
-  _moveTableLines(W = 80) {
-    const table = this._currentMoveTable();
-    if (!table) return [];
-    const present = new Set(this.am.accounts.map(a => (a.provider === 'zai' || a.provider === 'kimi' || a.provider === 'codex') ? a.provider : 'claude'));
-    const fams = PROVIDERS.filter(p => present.has(p));
-    if (fams.length < 2) return [];
-    const col = 11;
-    const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
-    const out = [truncLine(` Where a chat may move ${dim('· row: where it started · column: where it may go')}`, W)];
-    out.push(truncLine(`   ${pad('', 9)}${fams.map(p => dim(pad(PROVIDER_LABEL[p], col))).join('')}`, W));
-    for (const from of fams) {
-      const cells = fams.map(to => {
-        if (to === from) return dim(pad('—', col));
-        const v = table[from]?.[to];
-        const txt = v ? CELL_LABEL[v] : 'n/a';
-        return (v === 'never' ? yellow : v === 'anytime' ? cyan : (x) => x)(pad(txt, col));
-      });
-      out.push(truncLine(`   ${pad(PROVIDER_LABEL[from], 9)}${cells.join('')}`, W));
-    }
-    out.push(truncLine(` ${dim('Never: waits for its own provider · When out: moves only when its own is out')}`, W));
-    const na = fams.some(from => fams.some(to => to !== from && table[from]?.[to] == null));
-    out.push(truncLine(` ${dim(`For chats on any provider (cc all) · no peak hours${na ? ' · n/a: none start there' : ''}`)}`, W));
-    return out;
-  }
-
+  /** Each linked team pool's own per-person switch, as it last reported it (null: an older
+   *  pool that does not report one). */
   _teamPerPerson() {
     return (this.am.poolLinks || []).map(l => ({
       name: cleanLabel(l.name),
@@ -2738,21 +3152,6 @@ export class TUI {
       : 'Wait for busy account: off — a busy account moves the conversation at once');
   }
 
-  async _cycleRoutingMode() {
-    if (this._routingModeBusy) return;   // a second press while the first save is running is ignored
-    this._routingModeBusy = true;
-    try {
-      const modes = TUI.ROUTING_MODES;
-      const cur = this.am.scheduler?.routingMode || 'sticky';
-      const next = modes[(modes.findIndex(m => m.id === cur) + 1) % modes.length];
-      if (!await this._saveSettings({ scheduler: { routingMode: next.id } })) return;
-      this.am.setProviderRoutingMode?.(next.id);
-      this._addLog(`Routing: ${next.label} — ${next.help}`);
-    } finally {
-      this._routingModeBusy = false;
-    }
-  }
-
   _keySelect(k) {
     const selectable = this._selectableIndexes(this.selAction);
     const position = Math.max(0, selectable.indexOf(this.selIdx));
@@ -2767,20 +3166,6 @@ export class TUI {
       if (this.selAction === 'check quota') {
         this.mode = 'accounts';
         this._addLog(this.onQuotaRecheck(account));
-      } else if (this.selAction === 'prefer') {
-        if (account.type === 'provider') {
-          this._addLog('Manual preference is available only for Claude accounts');
-          return;
-        }
-        if (!account.enabled) {
-          this._addLog(`Enable "${account.name}" before selecting it as the manual preference`);
-          return;
-        }
-        this._confirm(
-          `Use manual preference for "${account.name}"?`,
-          'Move idle sessions on their next request; fail over and return automatically.',
-          () => this._setPreferredRouting(account.name),
-        );
       } else if (this.selAction === 'toggle') {
         const enable = !account.enabled;
         this._confirm(
@@ -2855,8 +3240,7 @@ export class TUI {
     if (!selectable.length) {
       const unavailable = action === 'check quota' ? 'No local Claude subscription to check'
         : 'No configurable account is available for this action';
-      this._addLog(action === 'prefer'
-        ? 'No enabled Claude account is available for manual preference' : unavailable);
+      this._addLog(unavailable);
       return;
     }
     this.mode = 'select';
@@ -2897,14 +3281,13 @@ export class TUI {
   _selectableIndexes(action) {
     // Map over _displayOrder() BEFORE filtering so the nav array is in DISPLAY order
     // with the existing selectability filter intact — _keySelect steps this array, so
-    // visual order == nav order automatically and it can never land on a provider
-    // (prefer) or a non-configurable runtime account.
+    // visual order == nav order automatically and it can never land on a
+    // non-configurable runtime account.
     return this._displayOrder()
       .map(index => ({ account: this.am.accounts[index], index }))
       .filter(({ account }) => {
         if (action === 'check quota') return account.type === 'oauth' && account.provider !== 'codex' && account.credential
           && !account.remote && !account.poolBenchedBy && !account.refreshDead;
-        if (action === 'prefer') return account.type !== 'provider' && account.enabled;
         if (action === 'codexLogin') return account.provider === 'codex';
         if (action === 'codexResets') return account.provider === 'codex' && !account.remote;
         // Enable/disable works on EVERY row — including a session-created provider,
@@ -3258,6 +3641,7 @@ export class TUI {
       const digits = v.replace(/[fd]/g, '');
       pct = parseInt(digits, 10);
       if (!Number.isInteger(pct) || pct < 1 || pct > 99) {
+        this._saveError = `usage cap must be 1-99, optionally f-prefixed for fixed (0 to remove), not "${raw}"`;
         this._addLog(`Usage cap must be 1-99, optionally f-prefixed for fixed (0 to remove) — got "${raw}"`);
         return;
       }
@@ -3481,7 +3865,9 @@ export class TUI {
 
   async _setAutomaticRouting() {
     const previous = this.config.routing;
-    this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+    const routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+    delete routing.pinExpiresAt;
+    this.config.routing = routing;
     try {
       await this.saveConfig(this.config);
     } catch (error) {
@@ -3492,20 +3878,23 @@ export class TUI {
     this._addLog('Routing set to automatic load balancing');
   }
 
-  async _setPreferredRouting(name) {
+  /** `expiresAt` (epoch ms) is the pin's end; omitted, the pin has none (the old behaviour). */
+  async _setPreferredRouting(name, expiresAt = null) {
     const account = this.am.accounts.find(candidate => candidate.name === name);
     if (!account?.enabled || account.type === 'provider') {
       throw new Error(`Claude account "${name}" must be enabled before it can be preferred`);
     }
     const previous = this.config.routing;
-    this.config.routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
+    const routing = { ...this.config.routing, mode: 'preferred', preferredAccount: name };
+    if (expiresAt != null) routing.pinExpiresAt = expiresAt; else delete routing.pinExpiresAt;
+    this.config.routing = routing;
     try {
       await this.saveConfig(this.config);
     } catch (error) {
       this.config.routing = previous;
       throw error;
     }
-    this.am.setRoutingMode('preferred', name);
+    this.am.setRoutingMode('preferred', name, expiresAt ?? undefined);
     this._addLog(`Routing now prefers "${name}" with automatic failover`);
   }
 
@@ -3702,12 +4091,25 @@ export class TUI {
       return;
     }
 
+    this._expirePinIfDue();
     if (this.mode === 'analytics') {
-      this._writeScreen(this._renderAnalyticsPage(W, H), W, H);
+      const page = this._renderAnalyticsPage(W, H);
+      const pin = this._panelPins();
+      // The pin banner is on every screen: it takes the row under the page title.
+      if (pin && Array.isArray(page)) {
+        page.splice(1, 0, truncLine(pinBanner(pin, Date.now(), 'other'), W));
+        const footer = page.pop();
+        page.length = Math.max(1, H - 1);
+        page.push(footer);
+      }
+      this._writeScreen(page, W, H);
       return;
     }
 
     const lines = [];
+    // Header rows the routing screen may take on a short terminal, first to last: the normal
+    // screen shows every one of them.
+    const spare = [];
 
     // ── Header
     const v = this.am.versionInfo;
@@ -3724,7 +4126,9 @@ export class TUI {
     lines.push(' ' + dim('─'.repeat(W - 2)));
     // Usage by person (owner 2026-10-29: "the only thing missing is usage by person").
     // Local named callers + each linked team pool's callers, one compact line.
-    const people = this._peopleLine(W);
+    // Not on the routing screen: it needs its rows for the controls.
+    const panelOpen = this.mode === 'routingPanel' || (this.mode === 'confirm' && this.confirmReturnMode === 'routingPanel');
+    const people = panelOpen ? null : this._peopleLine(W);
     if (people) lines.push(people);
     // Restart/reload in progress: admission is paused while active requests drain, then
     // the process swaps. Without live feedback the screen looks FROZEN (identical
@@ -3750,10 +4154,10 @@ export class TUI {
       // kills. Auto-update ON: it applies itself; either way 'u' pulls + reloads in place.
       const how = this._autoUpdateOn() ? 'applying automatically · or press u now' : 'press u to update now';
       lines.push('  ' + yellow(`↑ Update available: v${v.current} → v${v.latest}`) + dim(`  ·  ${how}`));
+      spare.push(lines.at(-1));
     }
-    // Routing header: name the mode + show the one-line description the operator
-    // picked when cycling. Under `preferred`, show the manual-preference line (still
-    // available via the 'p' key on the routing screen).
+    // Routing header: name the mode. Under `preferred`, show the manual-preference line
+    // (the 'p' key on the routing screen).
     // PER-PERSON ROUTING switch (owner 2026-12-10): named only while it is off. It sits right
     // after the mode label so it still shows whole at 80 columns, where the line is cut.
     // Linked to a team pool, the label names whose switch is off (TUI-01): this pool's
@@ -3782,6 +4186,9 @@ export class TUI {
       // the log line when the mode changes) — inlining it here pushed the provider-volume
       // and cross-provider fragments off the right edge at 120 columns.
       routing = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky').label;
+      // A saved table is its own mode: name it, and the mode it started from.
+      const savedTable = this._tableEdited() ? this.am.scheduler.moveTable : null;
+      if (savedTable) routing = `custom (started from ${this._routingModeDef(savedTable.from).label})`;
     }
     if (ppOff) routing += `  ·  ${yellow(ppOff)}`;
     // WHERE CLAUDE CODE ROUTES (owner 2026-11-01: "can the app show where the Claude
@@ -3809,7 +4216,7 @@ export class TUI {
       // byte-identical to today (render parity, TEST PLAN H1).
       // Cross-provider fragment is sticky-only — under other modes it is inert and
       // reading "always" next to "Balance all" looked like two conflicting controls.
-      if (mode === 'sticky') xpText = this._crossProviderText();
+      if (mode === 'sticky') xpText = this.am.scheduler?.moveTable ? this._tableCrossProviderText() : this._crossProviderText();
       // PEAK note is APPENDED after, never before: the sticky assignment above
       // overwrites xpText wholesale, so prepending silently discarded the peak note
       // in sticky — which is DEFAULT_SCHEDULER.routingMode, the TUI's own fallback,
@@ -3827,14 +4234,19 @@ export class TUI {
       if (provReq > 0) xpText += `  ${dim('·')}  ${yellow(`providers: ${provReq} req/15m`)}`;
     }
     lines.push(this._routingLine(routing, xpText));
+    // The pin banner is on every screen; the routing screen draws its own, with its notice.
+    const bannerPin = !panelOpen && this._panelPins();
+    if (bannerPin) lines.push(truncLine(pinBanner(bannerPin, Date.now(), 'other'), W));
     const efficiencyNow = Date.now();
-    const cacheLine = this._cacheLine(W, efficiencyNow);
+    const cacheLine = panelOpen ? null : this._cacheLine(W, efficiencyNow);
     if (cacheLine != null) lines.push(cacheLine);
-    const movesLine = this._movesLine(W, efficiencyNow);
+    const movesLine = panelOpen ? null : this._movesLine(W, efficiencyNow);
     if (movesLine != null) lines.push(movesLine);
-    const capacityLine = this._capacityLine(W, efficiencyNow);
+    const capacityLine = panelOpen ? null : this._capacityLine(W, efficiencyNow);
     if (capacityLine != null) lines.push(capacityLine);
-    lines.push(...this._cloudLinkLines(W));
+    const linkLines = this._cloudLinkLines(W);
+    lines.push(...linkLines);
+    spare.push(...linkLines);
     const queuedCount = this.am.queueState?.waiting?.length || 0;
     // Throttle and WAITING are different things and used to share one line labelled
     // "Anthropic upstream throttled" — so a request parked purely because every account
@@ -3846,6 +4258,7 @@ export class TUI {
       const remaining = throttle.until ? Math.max(0, Math.ceil((throttle.until - Date.now()) / 1000)) : 0;
       const state = throttle.probeInFlight ? 'probing recovery' : `retry in ${remaining}s`;
       lines.push(` ${yellow(' Anthropic upstream throttled')}  ${dim(state)}`);
+      spare.push(lines.at(-1));
     }
     if (queuedCount) {
       const oldest = Math.max(0, Date.now() - this.am.queueState.waiting[0].queuedAt);
@@ -3861,9 +4274,25 @@ export class TUI {
         }
       } catch { /* display-only; never let the oracle break the render */ }
       lines.push(` ${cyan(' Parked')} ${dim(`${queuedCount} request${queuedCount === 1 ? '' : 's'} held  oldest ${formatMs(oldest)}  ·  ${why}`)}`);
+      spare.push(lines.at(-1));
       try {
-        for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));
+        if (!panelOpen) for (const n of this._unusedCapacityNotices()) lines.push(truncLine(` ${yellow(' Unused')} ${n}`, W));   // the routing screen shows them once, itself
       } catch { /* display-only */ }
+    }
+
+    // ── Routing screen: dedicated and editable. No account list: the Accounts screen has it.
+    if (panelOpen) {
+      const confirming = this.mode === 'confirm';
+      const space = () => Math.max(0, H - lines.length - (confirming ? 3 : 2));
+      const body = this._renderPanelBody(W, H, space());
+      while (body.length > space() && spare.length) lines.splice(lines.indexOf(spare.shift()), 1);
+      lines.push(...body.slice(0, space()));
+      while (lines.length < H - (confirming ? 3 : 2)) lines.push('');
+      lines.push(' ' + dim('─'.repeat(W - 2)));
+      if (confirming) lines.push(` ${this.confirmDetail}`);
+      lines.push(this._renderFooter());
+      this._writeScreen(lines, W, H);
+      return;
     }
 
     // ── Capacity page — a DEDICATED screen, not a footer panel. It replaces the
@@ -3995,10 +4424,8 @@ export class TUI {
     // Completed log
     // 2 = separator + footer; confirm adds its detail line; updates adds its detail block.
     const codexAccountActions = this.mode === 'accounts' && this.am.accounts.some(a => a.provider === 'codex');
-    const routingDetail = this.mode === 'routing' ? this._renderRoutingDetail(W, efficiencyNow, H) : null;
     const footerH = this.mode === 'confirm' || codexAccountActions ? 3
       : this.mode === 'updates' ? 2 + this._renderUpdatesDetail().length
-      : routingDetail ? 2 + routingDetail.length
       : 2;
     const space = Math.max(0, H - lines.length - footerH);
     for (let i = 0; i < space && i < this.log.length; i++) {
@@ -4028,7 +4455,6 @@ export class TUI {
     // very bottom of a busy screen, which reads as "nothing happened" (reported twice).
     // Every other mode draws something visible; this one must too.
     if (this.mode === 'updates') lines.push(...this._renderUpdatesDetail());
-    if (routingDetail) lines.push(...routingDetail);
     lines.push(this._renderFooter());
 
     this._writeScreen(lines, W, H);
@@ -4146,6 +4572,9 @@ export class TUI {
 
     // Status
     let status;
+    // True only when the status cell itself reads "unchecked"; the note after the bars
+    // follows it, so an exhausted or capped row (held by another limit) never carries it.
+    let uncheckedRow = false;
     // A shared upstream throttle holds the whole Claude pool, not any one
     // account. Don't mislabel healthy accounts as per-account "paused": show
     // the one running the recovery probe as "probing" and the rest "waiting"
@@ -4215,6 +4644,7 @@ export class TUI {
       // 'active' exactly like one that was checked: say that it was not (owner 2026-12-14).
       case 'active': {
         const unchecked = noReadingText(a);
+        uncheckedRow = Boolean(unchecked);
         status = unchecked ? dim('unchecked') : (isCur ? green('active') : 'active');
         break;
       }
@@ -4439,7 +4869,11 @@ export class TUI {
       } else bars.push(dim('—'));
     } else {
       if (showFable) bars.push(a.provider === 'codex' ? ' '.repeat(4 + bw) : `Fbl ${scopedWeeklyBar(q, 'fable', bw)}`);
-      if (showSession) bars.push(`${l1} ${bar(r1, bw, t1)}`);
+      // "Anthropic reports no five-hour window" is a different state from "not read
+      // yet"; say which, as the weekly bar does with "none".
+      if (showSession) bars.push((r1 == null && l1 === 'Ses' && q.fiveHourAbsent === true)
+        ? `${l1} ${emptyBar('none', bw)}`
+        : `${l1} ${bar(r1, bw, t1)}`);
       if (showBoth) {
         // "no weekly cap on this plan" is a DIFFERENT state from "not read yet", and
         // both render as an empty bar. Say which, so a healthy uncapped account
@@ -4486,8 +4920,7 @@ export class TUI {
     // headers don't carry them). If the probe has gone stale, say so — and name the
     // cause (e.g. rate-limited) when a probe failure is on record — rather than imply
     // the last-known value is current.
-    const noReading = a?.enabled === false || a.refreshDead || a.subscriptionGone ? '' : noReadingText(a);
-    if (noReading) tails.push([`  ${dim('pause point not in force: no 5h reading')}`, false]);
+    if (uncheckedRow) tails.push([`  ${dim('pause point not in force: no 5h reading')}`, false]);
     tails.push([this._probeHealthNote(a, showFable), false]);
     const act = loadText(this._accountLoad(a));
     if (act) tails.push([`  ${dim(act)}`, false]);
@@ -4892,8 +5325,10 @@ export class TUI {
           + (r.state === 'quiet' ? ' · ' + number(r.requests) + ' of ' + CAPACITY_BANDS.minRequests + ' requests needed' : '')));
         lines.push(' Waited ' + number(r.queuedRequests) + ' of ' + number(r.requests) + ' requests (' + share(r.queuedRequests, r.requests)
           + ')   Longest wait ' + le(r.longestWaitMs, r.requests) + '   p95 ' + le(r.waitP95Ms, r.requests));
+        for (const reason of waitBreakdown(r)) lines.push('   ' + reason);
         lines.push(' Waiting now ' + number(r.pending) + (r.pending ? '   Oldest ' + time(r.oldestWaitMs) : '')
           + '   Refused ' + number(r.capacityDenied) + '   Refused after waiting ' + number(r.refusedAfterWait));
+        for (const reason of waitBreakdown(r, true)) lines.push('   ' + reason);
         lines.push(dim(' Requests, not sessions. Wait = held by the router, not model speed.'));
         lines.push('');
       }
@@ -4905,6 +5340,7 @@ export class TUI {
       lines.push(' Queue wait  p90 ≤' + time(m.waitP90Ms) + '   p95 ≤' + time(m.waitP95Ms)
         + '   Queued ' + number(m.queuedRequests));
       if (m.queuedRequests > 0) lines.push(' Among queued requests  p95 ≤' + time(m.queuedWaitP95Ms));
+      for (const reason of waitBreakdown(m)) lines.push('   ' + reason);
       lines.push(' Serving ' + number(m.serving) + '   Peak requests ' + number(m.peakServing)
         + '   Peak identified sessions ' + number(m.peakSessions));
       lines.push(' Capacity denials ' + number(m.capacityDenied) + '   Input served from cache ' + share(m.cachedInputTokens, m.inputTokens));
@@ -4952,6 +5388,9 @@ export class TUI {
       if (report.recent) {
         const B = CAPACITY_BANDS, pct = n => Math.round(n * 100) + '%';
         lines.push('', bold(' How headroom is judged'));
+        // Only a report built with reason accounting can promise this; an older worker's
+        // headline still counts every wait, so it keeps the wording that matches it.
+        if (r.waitReasons) lines.push(dim(' Waiting only for a chat’s own account does not count against headroom'));
         lines.push(dim(' Tight: ' + pct(B.tightWaitedShare) + ' or more of requests waited over ' + time(B.notableWaitMs) + ', any refusal, a request held '
           + time(B.tightOldestMs) + ' or more, or the slowest 5% of waited requests over ' + time(B.tightQueuedP95Ms) + '.'));
         lines.push(dim(' Short: ' + pct(B.shortWaitedShare) + ' or more waited over ' + time(B.notableWaitMs) + ', ' + pct(B.shortDeniedShare) + ' or more refused, or a request held '
@@ -5033,242 +5472,72 @@ export class TUI {
     if (k === 'esc' || k === 'q') { this.mode = 'normal'; }
   }
 
-  /**
-   * Capacity page — how much an account ACTUALLY delivers before it runs out.
-   *
-   * Each completed 5h/weekly cycle's token total IS that account's measured capacity
-   * for the window, so the columns compare a Claude account and a GLM account on the
-   * same axis. Only COMPLETE, never-disabled cycles count (a cycle maxpool sat out
-   * part of is an observation, not a capacity).
-   *
-   * The no-weekly account (legacy z.ai plan) has no weekly TANK to fill, so its weekly
-   * row is a rolling-7d THROUGHPUT — a volume, labelled as such, never a limit.
-   */
   _renderCapacityPage(W) {
-    const out = [];
     const win = this.capacityWindow === 'wk' ? 'wk' : 'ses';
-    const ledger = this.am.capacity;
     const title = win === 'wk' ? 'Weekly (7d) capacity' : 'Session (5h) capacity';
-    const windowLabel = win === 'wk' ? '7d windows' : '5h windows';
-    out.push('');
-    out.push(` ${bold(title)}  ${dim(`— tokens per ${windowLabel}, from completed cycles`)}`);
-    out.push('');
-
-    if (!ledger) { out.push(yellow('  Capacity ledger unavailable on this worker.')); return out; }
-
-    // Owner-specified table (2026-08-26): the same shape for BOTH views —
-    //   Current cycle (tokens + % used) · Prev cycle · Med (median) across all cycles · N cycles.
-    // Current is the live window (estimate while it runs; frozen into the columns at
-    // close). Prev/Avg/N are the completed-cycle history. The no-weekly account's
-    // weekly view approximates capacity as avg session tank × 33.6 (7×24/5h windows).
-    // Plan/Where are the leftmost extras and drop first when the terminal is narrow
-    // (the numeric columns are the point of the page). Where = which pool's ledger holds
-    // this account's cycles (cloud / laptop / both) — ONE row per account identity.
-    const ALL_COLS = ['Current', 'Prev', 'Med-3', 'Med-all', 'N', '$/1M'];
-    // Narrow terminals drop from the right, but Med-3 goes before Med-all.
-    const DROP_ORDER = ['$/1M', 'N', 'Med-3', 'Med-all', 'Prev', 'Current'];
-    const CW = 11;
-    const nameW = 12;
-    const WHERE_W = 7, PLAN_W = 16;
-    let COLS = ALL_COLS;
-    while (COLS.length > 1 && (nameW + PROVIDER_W + 2 + COLS.length * CW + 22) > W) {
-      const drop = DROP_ORDER.find(c => COLS.includes(c));
-      COLS = COLS.filter(c => c !== drop);
-    }
-    const showWhere = (nameW + PROVIDER_W + 2 + COLS.length * CW + WHERE_W + 1 + 22) <= W;
-    const showPlan = showWhere && (nameW + PROVIDER_W + 2 + COLS.length * CW + WHERE_W + PLAN_W + 2 + 22) <= W;
-    const header = '  ' + 'Account'.padEnd(nameW) + ' ' + 'Provider'.padEnd(PROVIDER_W) + ' '
-      + (showWhere ? 'Where'.padEnd(WHERE_W) : '')
-      + (showPlan ? 'Plan'.padEnd(PLAN_W) + ' ' : '')
-      + COLS.map(c => c.padStart(CW)).join('');
-    out.push(dimUnderline(fitLine(header, W)));
-
-    const capRows = this.am.capacityRows
-      ? this.am.capacityRows(this._displayOrder(), { hideDisabled: this.hideDisabled })
-      : this._displayOrder().map(i => ({ index: i, group: [i], unresolved: false, displayName: this.am.accounts[i]?.name, where: null, priceAccount: this.am.accounts[i], plan: null, cache: null }));
-    for (const cr of capRows) {
-      const i = cr.index;
-      const a = this.am.accounts[i];
-      if (!a) continue;
-      const name = truncate(cr.displayName + (cr.unresolved ? '?' : ''), nameW).padEnd(nameW);
-      const prov = gray(providerLabel(a).padEnd(PROVIDER_W));
-      const whereCell = showWhere ? gray((cr.where || '--').padEnd(WHERE_W)) : '';
-      const planCell = showPlan ? gray(planLabel(cr.plan, cr.priceAccount, this.am).padEnd(PLAN_W) + ' ') : '';
-      const lead = name + ' ' + prov + ' ' + whereCell + planCell;
-
-      // The no-weekly plan has NO weekly window to complete — its weekly "capacity" is
-      // derived: avg session tank × 33.6 (the number of 5h windows in 7 days). Shown
-      // without a marker (owner 2026-08-26: the row's text states the derivation);
-      // N is the count of session cycles it rests on.
-      if (win === 'wk' && a.type === 'provider' && a.quota?.weeklyAbsent) {
-        const sesTank = this.am.capacityTank?.(i, 'ses');
-        // D11/D12 (audit 2026-11-18): the ×33.6 ceiling assumes every 5h window holds
-        // the off-peak median, but z.ai peak windows (Mon-Fri 06:00-10:00 UTC, 20h of
-        // 168h) hold ~1/3 of that (measured 218.6M vs 648.2M). Label the figure as a
-        // ceiling ("max") so it reads as an upper bound, and mark N as 5h cycles —
-        // the footer's "N = cycles in Med-all" is false on this row by construction.
-        const approx = sesTank && sesTank.n > 0
-          ? formatTokens(Math.round(sesTank.avg * (7 * 24) / 5)) : '--';
-        const cellsByName = { Current: cyan((approx === '--' ? '--' : approx + ' max')), Prev: '--', 'Med-3': '--', 'Med-all': '--', N: sesTank?.n ? `${sesTank.n} (5h)` : '--' };
-        // Same price cell as the main path: this account's weekly capacity IS the
-        // derived tank (avg 5h × 33.6) — the price column must not go blank here.
-        const p2 = this.am.monthlyPriceFor?.(cr.priceAccount);
-        const weeklyDerived = sesTank?.avg ? Math.round(sesTank.avg * (7 * 24) / 5) : null;
-        cellsByName['$/1M'] = gray((pricePerMTokens(p2, weeklyDerived) ?? '--').padStart(CW));
-        out.push('  ' + lead
-          + COLS.map(c => cellsByName[c].padStart(CW)).join('')
-          + dim('  no weekly limit · avg 5h × 33.6 · peak hours hold less'));
-        continue;
-      }
-
-      const tank = this.am.capacityTank?.(i, win);
-      // A reading we cannot prove is from THIS window may describe the previous one —
-      // keep the number but never mark it live; it becomes a proper column at close.
-      const unprovenLive = tank?.source === 'live' && tank.fresh === false;
-      const util = this.am._windowUtilization?.(a, win);
-      const nowOpen = ledger.openCycle(a.name, win);
-
-      // Current = the LIVE window (audit D2, 2026-11-18): the open cycle's own
-      // estimate — its slope median when it has segments, else the whole-window
-      // absolute (tokens÷util) when the ledger provably watched from the window
-      // start. The closed median is what Med-all shows; repeating it in Current hid
-      // the running week (one row showed 1.1B while its live week held 3.5B).
-      // RED-TEAM F1 (2026-11-18): the same floors the ledger applies — a low-fullness
-      // window (tokens÷1% = 100x rounding noise) and a late-joined window (an
-      // understating lower bound) must NOT render; history shows instead. Mirrors
-      // (no local ledger entry) read the exported OPEN cycle from the cloud (F2).
-      let cur = '--';
-      const localOpen = nowOpen;
-      const remoteOpenCycle = a.remote ? (a.remoteOpen?.[win] || null) : null;
-      const openSrc = localOpen
-        ? { ...this.am.capacity?.exportOpenCycle?.(a.name, win), tokensSoFar: localOpen.tokensSoFar }
-        : remoteOpenCycle;
-      if (openSrc && openSrc.est) {
-        cur = formatTokens(openSrc.est);
-      } else if (openSrc
-        && Number.isFinite(openSrc.peakUtilization) && openSrc.peakUtilization >= TANK_MIN_UTIL && openSrc.peakUtilization < 1
-        && openSrc.tokensSoFar > 0
-        && (openSrc.windowStartedAt == null || openSrc.startedAt == null
-          || openSrc.startedAt <= openSrc.windowStartedAt + 60_000)) {
-        // Whole-window absolute only (a late join divides a partial numerator by a
-        // full-window denominator — a lower bound, and usually a bad one).
-        cur = formatTokens(Math.round(openSrc.tokensSoFar / openSrc.peakUtilization));
-      }
-      if (cur === '--' && tank && !(tank.source === 'live' && unprovenLive)) {
-        cur = formatTokens(tank.avg);   // no proven live reading — history as the fallback
-      }
-      const curPct = util != null && cur !== '--' ? dim(`@${Math.round(util * 100)}%`) : '';
-      // Every history column is a TANK number (tokens ÷ closing %). Prev/N used to
-      // come from windowStats — delivered tokens and a different cycle set — so one
-      // row mixed units (2026-10-13 owner report; see tankStats' reading-set note).
-      const cellsByName = {
-        Current: cur.padStart(CW - (curPct ? curPct.length + 1 : 0)),
-        // Prev = the newest FINISHED cycle (audit D4) — once Current is live, the
-        // reader wants "what did last week hold", which is `last`, not the
-        // second-newest (that comparison is Med-3's job).
-        Prev: (tank?.source === 'cycles' && tank.last != null ? formatTokens(tank.last) : (historyReason(this.am, a, win, nowOpen) || '--')),
-        'Med-3': (tank?.source === 'cycles' && tank.recent != null ? formatTokens(tank.recent) : '--'),
-        'Med-all': (tank?.source === 'cycles' ? formatTokens(tank.avg) : '--'),
-        // `n*` = at least one contributing cycle is a two-pool merge (no per-reading
-        // samples survive a merge, so it is estimated from close-time tokens only).
-        N: (tank?.source === 'cycles' ? String(tank.n) + (tank.mergedCount > 0 ? '*' : '') : '--'),
+    const out = ['', ` ${bold(title)}  ${dim('Estimated processed tokens per full window')}`, ''];
+    if (!this.am.capacity) return [...out, yellow('  Capacity ledger unavailable on this worker.')];
+    const accounts = this.am.capacityRows(this._displayOrder(), { hideDisabled: this.hideDisabled });
+    const bills = accounts.map(row => capacityBilling(this.config, this.am, row));
+    const reports = accounts.map(row => capacityReport(this.am, row, win));
+    const costLabel = capacityCostLabel(bills);
+    const rows = accounts.map((row, i) => {
+      const report = reports[i];
+      const { current, used, stats, scale, only5h } = report;
+      const billing = bills[i];
+      const tokens = n => n == null ? '--' : formatTokens(n * scale);
+      const cost = gray(pricePerMTokens(billing, report));
+      const note = only5h && win === 'wk';
+      const forecast = note && current == null && stats;
+      // A projection is not this window's reading, so it carries no live percentage.
+      const pct = used != null && used <= 1 && !forecast ? dim(` @${Math.round(used * 100)}%${note ? '/5h' : ''}`) : '';
+      const value = forecast ? tokens(stats.recent) + ' Proj' : tokens(current);
+      return {
+        Account: sliceCells(row.displayName, row.unresolved ? 11 : 12) + (row.unresolved ? '?' : ''),
+        Provider: gray(providerLabel(this.am.accounts[row.index])), Where: gray(row.where || '--'),
+        Plan: gray(billing.plan), Current: cyan(value) + pct,
+        Prev: stats ? tokens(stats.last) : historyReason(report, only5h ? 'ses' : win),
+        // The dagger rides the recent median too: that column outlives the reason cell
+        // and the sample count, so a narrow terminal still shows that some of this row's
+        // history is missing.
+        'Med-3': tokens(stats?.recent) + (report.withheld ? '†' : ''), 'Med-all': tokens(stats?.avg),
+        N: stats ? String(stats.n) + (stats.mergedCount ? '*' : '') + (report.withheld ? '†' : '') + (note ? '×5h' : '') : '--',
+        '$/1M': cost, 'Cost/1M': cost, note,
       };
-      // $/1M (owner 2026-10-31 "price per token, not per subscription"): the measured
-      // weekly tank divided by the plan's monthly-normalized price. Weekly in BOTH
-      // views — a 5h tank refills ~33.6x per week, so the weekly figure is what a
-      // month of subscription actually buys. '--' until a tank reading AND a price exist.
-      const sesTankObj = this.am.capacityTank?.(i, 'ses');
-      // Weekly-plan accounts: a measured weekly tank, or the derived form ses × 5.5 —
-      // MEASURED weekly tanks run 5-7× the 5h tank (2026-10-31: 1.27M→8.58M,
-      // 1.26M→6.85M, 1.53M→7.21M): the weekly window holds ~5 full 5h
-      // refills, not 33.6. The owner caught the ×33.6 error here ("your math seems
-      // completely off"). weeklyAbsent plans (no weekly limit at all) keep ×33.6.
-      const WK_PER_SES = 5.5;
-      const wkTank = (a.quota?.weeklyAbsent && a.type === 'provider')
-        ? (sesTankObj?.avg ? Math.round(sesTankObj.avg * (7 * 24) / 5) : null)
-        : (this.am.capacityTank?.(i, 'wk')?.avg
-          ?? (a.type === 'provider' && sesTankObj?.avg ? Math.round(sesTankObj.avg * WK_PER_SES) : null));
-      const price = this.am.monthlyPriceFor?.(cr.priceAccount);
-      const priceCell = pricePerMTokens(price, wkTank) ?? '--';
-      cellsByName['$/1M'] = gray(priceCell.padStart(CW));
-      const row = '  ' + lead
-        + COLS.map(c => cellsByName[c].padStart(CW)).join('');
-      out.push(row + (curPct ? ' ' + curPct : ''));
+    });
+    out.push(...capacityTable(rows, W, costLabel), '');
+    const legend = [
+      'Capacity = tokens a FULL window holds at the observed mix of requests',
+      'Current @% = quota used now. Prev = last measured window. Dates are UTC',
+      'Tokens ÷ quota used, or changes between readings after a reset or late start',
+      'Med-3 = median of up to 3 recent windows. Med-all = median of N kept windows',
+      'N counts measured windows. * = combined sources. † = some history withheld',
+      "Withheld = a shared window lacks another pool's part or predates its history",
+      'Old count = before 2026-11-06. No sample = too little to measure',
+      'Unproven = owner not proven yet, or usage saved before the workspace was known',
+      "Weeks of an unproven owner count once it is. The others never count",
+      'Account ? = identity unknown',
+      'Plan -- = no terms on record. Ended = term over',
+      'Multiple plans = overlapping subscriptions or conflicting terms',
+      'Plan or period with ? = missing price, currency or billing period',
+      'Cost = plan price per month (quarter ÷ 3, year ÷ 12), in the plan currency',
+      '1st wk MM-DD = first week ends then. No week yet / first 5h = none finished',
+      'Tokens = processed tokens (provider-native), including cache reads and writes',
+      'Different tokenizers and workloads make provider comparisons approximate',
+      `${costLabel} = Cost ÷ (weekly Med-3 in millions × 30.44/7)`,
+      'Live = priced on the open window. Renews = next renewal price',
+      'Est = monthly estimate used only when no plan file is configured',
+      'Cost column: -- = no usable price. No data = no weekly basis',
+      'Current -- with @% = too little data, shared window or unverified usage',
+    ];
+    if (costLabel === 'Cost/1M') legend.push('Each row uses its own plan currency. No currency conversion');
+    if (reports.some(r => r.only5h)) {
+      legend.push('5h only: weekly = 5h × 33.6 in weekly columns and cost. N×5h counts windows');
+      legend.push('Weekly Current uses live 5h capacity × 33.6, or 5h Med-3 × 33.6 for Proj');
+      legend.push('Peaks vary: the projection assumes every 5-hour window is used in full');
+      legend.push('@% /5h = share of the current 5-hour window');
     }
-
-    out.push('');
-    // Legend rewritten for truthfulness (audit D14/D15/D16, 2026-11-18): every line
-    // states what the code ACTUALLY does — the old "median of tokens ÷ % full across
-    // readings" described a formula the code never ran, and no line explained a dash.
-    out.push(' ' + dim('Capacity = tokens a FULL window holds. Per cycle: median of (tokens used ÷ rise in % full) over steps of ≥5 points. Med-3 = newest 3 cycles, Med-all = all admitted cycles.'));
-    out.push(' ' + dim('One row per account. Where = which side holds its history: cloud, laptop or both. ? = identity unknown.'));
-    // Axis honesty (audit 2026-11-17, finding 5): the figure counts processed tokens in
-    // EACH provider's own tokenizer (GLM ≈ 0.6x Anthropic for the same prompt), and a
-    // cache read (0.1x) weighs the same as a cache write (1.25x). So $/1M across a
-    // Claude and a GLM row is not a like-for-like price per Claude-equivalent token.
-    out.push(' ' + dim('Tokens = processed tokens (provider-native): input + cached + output, counted in each provider\'s own tokenizer.'));
-    out.push(' ' + dim('N = cycles in Med-all (Med-3 uses the newest 3). N* = includes a cycle both pools saw (merged) — estimated from close-time tokens, less precise. Cycles before 2026-11-06 used a different token count and are never admitted (old count).'));
-    out.push(' ' + dim('Current @% = the LIVE window, % full now. Prev = the newest finished cycle.'));
-    out.push(' ' + dim('No finished week yet? Prev says why: "1st wk MM-DD" = first week ends then · "old count" = only weeks counted before 2026-11-06 · "too short" = finished weeks too short to measure.'));
-    out.push(' ' + dim('$/1M = monthly plan price ÷ (weekly tank × 4.35), so it is the price a month of subscription actually buys per 1M tokens.'));
-    return out;
-  }
-
-  /**
-   * Routing DETAIL — what each key on this screen controls and how to undo it.
-   * (2026-10-13: "the cap setting only changes GLM", "I pinned an account and have no
-   * idea how to switch it back", "where is the cap for individual accounts?")
-   */
-  _renderRoutingDetail(W = 80, now = Date.now(), H = Infinity) {
-    // Every line fits 80 columns: a truncated explanation is no explanation.
-    const out = [];
-    const recent = this.am.efficiencyOverall?.('last15m', now);
-    const misses = [['claude', 'Claude'], ['glm', 'GLM'], ['codex', 'Codex']]
-      .filter(([key]) => recent?.[key]?.hit != null)
-      .map(([key, label]) => `${label} ${this._missTxt(recent[key].missTokens)}`);
-    if (misses.length) {
-      out.push(truncLine(` Cache misses ${dim('[15m]')}  ${misses.join(' · ')}`, W));
-    }
-    const pinned = this.am.routingMode === 'preferred' && this.am.preferredAccountName;
-    // The manual pin: state, what it does, and the way out — always visible.
-    if (pinned) {
-      out.push(` ${yellow(`Pinned to ${this.am.preferredAccountName}`)}  ${bold('a')} Unpin  ${bold('p')} Change`);
-      out.push(` ${dim('It gets every request it can take; the others only cover for it.')}`);
-    } else {
-      out.push(` ${bold('p')} Pin one Claude account ${dim('(undo:')} ${bold('a')}${dim(')')}`);
-      out.push(` ${dim('Sends everything to it first; the others only cover for it.')}`);
-    }
-    const hasPeak = this.am.accounts.some(a => a.type === 'provider'
-      && (this.am._peakSettingsFor?.(a.provider)?.windows || []).length > 0);
-    if (hasPeak) {
-      out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
-    }
-    // On a short terminal the table and the refusal counts go first, so the account list
-    // and the key footer stay on screen (at least 6 body rows; 2 = separator + footer).
-    const full = this._routingSettingsLines(W);
-    const tail = 13;   // the lines this function adds after the settings, at most
-    const fits = H - 6 - 2 - (out.length + full.length + tail) >= 0;
-    out.push(...(fits ? full : this._routingSettingsLines(W, { optional: false })));
-    const busySource = this.am.routingSettings?.().busyWaitMs?.source;
-    out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}${busySource && busySource !== 'env' ? ` ${sourceTag(busySource)}` : ''}`);
-    const teamPP = this._teamPerPerson();
-    out.push(` ${bold('e')} Per-person routing  ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')} ${dim(teamPP.length ? '— this pool' : '— each person\'s chats stay on their own accounts')}`);
-    const sharing = this._sharingText();
-    out.push(truncLine(` ${bold('x')} Account sharing  ${cyan(sharing.label)}${sharing.hint ? ` ${dim(`— ${sharing.hint}`)}` : ''}`, W));
-    for (const t of teamPP) {
-      const st = t.enabled == null ? dim('not reported') : (t.enabled ? cyan('on') : yellow('off'));
-      out.push(`   ${dim(`Team pool ${t.name}:`)} ${st} ${dim('— set on its host: maxpool per-person on|off')}`);
-    }
-    if (this.am.accounts.some(a => a.provider === 'codex')) {
-      const label = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'Stay on ChatGPT' : 'Allow provider switches';
-      out.push(` ${bold('o')} ChatGPT sessions  ${cyan(label)}`);
-    }
-    // Where the per-account cap actually is.
-    out.push(` ${dim('Usage cap for ONE account:')} ${bold('Esc')} ${dim('then')} ${bold('a')} ${dim('→')} ${bold('u')} ${dim('(Claude or GLM)')}`);
-    const capped = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
-    if (capped.length) {
-      out.push(` ${dim('Caps set:')} ${capped.map(a => `${a.name} ${Math.round(a.capUtilization * 100)}%`).join(', ')}`);
-    }
+    for (const text of legend) out.push(' ' + dim(text));
     return out;
   }
 
@@ -5287,7 +5556,6 @@ export class TUI {
         return ` ${bold('c')} Check & apply now  ${bold('t')} Automatic updates: ${state} ↻  ${bold('Esc')} Back`;
       }
       case 'accounts':
-        // o Assign sits before u: the footer is wider than 80 columns and the terminal cuts its tail.
         return ` ${bold('a')} Add account  ${bold('l')} Re-auth (browser)  ${bold('n')} Rename  ${bold('t')} Enable/disable  ${bold('o')} Assign  ${bold('u')} Usage cap  ${bold('v')} Check quota  ${bold('d')} Delete  ${bold('Esc')} Back`;
       case 'codexResets': {
         const auto = this.onSetCodexAutoRedeem ? `  ${bold('a')} Auto: ${this.codexResets.account.autoRedeemReset !== false ? 'on' : 'off'}` : '';
@@ -5299,54 +5567,24 @@ export class TUI {
       }
       case 'addtype':
         return ` ${bold('1')}-${bold('5')} pick a type  ${bold('Esc')} Back`;
-      case 'routing': {
-        const mode = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky');
-        const hasProviders = this.am.accounts.some(a => a.type === 'provider');
-        // g/k controls only affect routing under sticky — hide them under other modes
-        // so the operator never cycles a knob that does nothing.
-        const provPart = (hasProviders && mode.id === 'sticky')
-          ? `  ${bold('g')} GLM: ${cyan(this.am._claudeFallbackFor?.('zai') || 'never')}  ${bold('k')} Kimi: ${cyan(this.am._claudeFallbackFor?.('kimi') || 'never')}`
-          : '';
-        // PEAK controls — always visible when a provider has a window, in-window or not.
-        // They were config-file-only at first ship, which meant the feature was
-        // undiscoverable from the UI (reported 2026-08-19). The state is shown next to
-        // the key so you can read the current setting without opening the config.
-        let peakPart = '';
-        const peakFam = this.am.accounts.find(a => a.type === 'provider'
-          && (this.am._peakSettingsFor?.(a.provider)?.windows || []).length > 0);
-        if (peakFam) {
-          const ps = this.am._peakSettingsFor(peakFam.provider);
-          const st = this.am._peakStateFor?.(peakFam.provider);
-          const now = st?.inPeak ? red(' NOW') : '';
-          const dep = ps.depreference ? yellow('GLM last') : cyan('normal');
-          const cap = ps.cap >= 1 ? 'off' : ps.cap === 0 ? 'never' : `${Math.round(ps.cap * 100)}%`;
-          const wk = this.am.scheduler.weeklyAwareScoring === false ? yellow('5h-only') : cyan('weekly');
-          // "cap" alone read as THE usage cap for every account (2026-10-13). It is not:
-          // it only limits GLM accounts, only during GLM's peak hours. Say so.
-          peakPart = `  ${dim('│')} ${bold(' d ')}Peak${now}: ${dep} ${bold(' c ')}GLM peak cap ${cyan(cap)} ${bold(' w ')}score:${wk}`;
-        }
-        // The pin and the account-cap pointer live in the DETAIL block above this line
-        // (_renderRoutingDetail) — one footer line cannot carry them without truncating.
-        // The routing detail above carries the full `e` line; the footer repeats it only when the
-        // controls that were here before still show whole next to it (tests-F9), so the switch
-        // never pushes `w` score or `Esc Back` off the edge.
-        const perPersonPart = `  ${bold('e')} Per-person: ${this.am.perPerson?.config?.().enabled === false ? yellow('off') : cyan('on')}`;
-        const footer = withPart => ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${withPart}${peakPart}  ${bold('Esc')} Back`;
-        const room = (process.stdout.columns || 80) - 1;
-        return vw(footer(perPersonPart)) <= room ? footer(perPersonPart) : footer('');
+      case 'routingPanel': {
+        const v = this._panel?.view || 'main';
+        const keys = v === 'main'
+          ? `${dim('↑↓←→')} cell  ${bold('Enter')} change  ${bold('m')} presets  ${bold('t')} pause  ${bold('u')} cap  ${bold('p')} pin  ${bold('r')} restore  `
+          : v === 'threshold' || v === 'cap' ? `${dim('↑↓')} choose  ${bold('Enter')} type  `
+            : `${dim('↑↓')} choose  ${bold('Enter')} next  `;
+        return ` ${keys}${bold('Esc')} ${v === 'main' ? 'Back' : 'Cancel'}`;
       }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {
           const action = this.selAction === 'codexLogin' ? 'Reconnect' : 'View resets';
           return ` ${dim('↑↓')} Select Codex account  ${bold('Enter')} ${action}  ${bold('Esc')} Cancel`;
         }
-        const act = this.selAction === 'prefer'
-          ? 'prefer'
-          : this.selAction === 'toggle'
-            ? 'enable/disable'
-            : this.selAction === 'rename'
-              ? 'rename'
-              : this.selAction === 'assign' ? 'assign'
+        const act = this.selAction === 'toggle'
+          ? 'enable/disable'
+          : this.selAction === 'rename'
+            ? 'rename'
+            : this.selAction === 'assign' ? 'assign'
                 : this.selAction === 'check quota' ? 'check quota' : 'delete';
         return ` ${dim('↑↓')} select  ${bold('Enter')} ${act}  ${bold('Esc')} cancel`;
       }

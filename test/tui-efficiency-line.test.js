@@ -44,7 +44,7 @@ test('renders Cache then Moves directly under the Routing line, and not at all w
   assert.doesNotMatch(frame[cache], /miss|of cost/, 'the overview shows cache hit rates');
   assert.match(frame[cache], /\[15m\/24h\] .*Claude 99%\/99%/, 'the two windows stay beside the provider');
   assert.match(frame[moves], /cross 0\/100/, 'the Moves line carries the move figures');
-  tui.mode = 'routing';
+  tui._key('m');
   assert.match(frameAt(tui, 80).find(l => l.trim().startsWith('Cache misses')), /Claude 25k tok/, 'Routing includes detailed cache figures at terminal width');
 });
 
@@ -66,7 +66,7 @@ test('80-column Cache keeps every provider visible and Routing shows all three m
   assert.match(cache, /Claude 40%\/40% · GLM 90%\/90% · Codex 80%\/80%/, cache);
   assert.match(cache, /⚠/, 'the cache alert remains visible alongside all three providers');
   assert.doesNotMatch(cache, /miss|of cost/);
-  tui.mode = 'routing';
+  tui._key('m');
   const detail = frameAt(tui, 80).find(row => row.trim().startsWith('Cache misses'));
   assert.match(detail, /\[15m\]  Claude 150k tok · GLM 25k tok · Codex 50k tok/, detail);
 });
@@ -215,6 +215,95 @@ test('Headroom headline says how many linked workers report no headroom, and how
   // A remote verdict says how old it is; a fresh one does not.
   assert.match(show([link('Cloud', 'src-cloud', recent('tight', { queuedRequests: 3 }), now - 4 * 60_000)]), /Getting tight\s+\[15m\] 4m old/);
   assert.doesNotMatch(show([link('Cloud', 'src-cloud', recent('tight', { queuedRequests: 3 }), now - 20_000)]), /old/);
+});
+
+function waitFixture(own, free) {
+  const m = am();
+  const now = Date.now();
+  let clock = now - (own + free) * 4000;
+  m.routingService.now = () => clock;
+  m.routingService.lastObserved = clock;
+  m.routingService.started = now - 20 * 60_000;
+  for (let i = 0; i < 50; i++) m.routingService.begin().finish('completed');
+  for (let i = 0; i < own + free; i++) {
+    const t = m.routingService.begin();
+    t.wait({ sticky: i < own }); clock += 4000; t.route('c1'); t.finish('completed');
+  }
+  const tui = new TUI({ accountManager: m, config: { proxy: { port: 3456 } } });
+  return { m, tui, now, line: (width = 80) => strip(tui._capacityLine(width, now)) };
+}
+
+test('Headroom explains own-account waits on the overview and both routing windows', () => {
+  const { tui, line } = waitFixture(3, 0);
+  const text = line();
+  assert.match(text, /Headroom\s+Keeping up\s+\[15m\]\s+3 of 53 waited for their own account \(≤4s\)/);
+  assert.doesNotMatch(text, /free account/);
+  assert.ok(text.length <= 80);
+  tui._key('v'); tui._key('r');
+  const detail = tui._renderAnalyticsPage(80, 80).map(l => strip(__tuiTest.fitLine(l, 80))).join('\n');
+  assert.match(detail, /Waited 3 of 53 requests/);
+  assert.equal(detail.match(/3 waited for their own account \(≤4s\)/g)?.length, 2);
+  assert.match(detail, /Waiting only for a chat’s own account does not count against headroom/);
+});
+
+test('Headroom names a real queue wait at 80 columns', () => {
+  const text = waitFixture(0, 3).line();
+  assert.match(text, /Getting tight\s+\[15m\]\s+3 of 53 waited for a free account \(≤4s\)/);
+  assert.doesNotMatch(text, /own account/);
+  assert.ok(text.length <= 80);
+});
+
+test('Headroom keeps both counts at narrow widths and the total on a wide screen', () => {
+  const { line } = waitFixture(4, 3);
+  assert.match(line(140), /7 of 57 waited · 3 waited for a free account \(≤4s\) · 4 waited for their own account \(≤4s\)/);
+  const normal = line(80);
+  assert.match(normal, /Getting tight\s+\[15m\]\s+3 waited for a free account · 4 for their own/);
+  assert.ok(normal.length <= 80);
+  const narrow = line(65);
+  assert.match(narrow, /7 waited: 3 free · 4 own/);
+  assert.ok(narrow.length <= 65);
+});
+
+test('Headroom shows a linked worker’s own-account waits but leaves older totals unattributed', () => {
+  const { m: peer, now } = waitFixture(3, 0);
+  const report = peer.routingReport(now);
+  const m = am();
+  const tui = new TUI({ accountManager: m, config: { proxy: { port: 3456 } } });
+  const show = recent => {
+    m.poolLinks = [{ name: 'Cloud', lastOkAt: now, status: { routingAnalytics: { ...report, source: 'src-cloud', recent } } }];
+    return strip(tui._capacityLine(80, now));
+  };
+  const older = { state: 'tight', requests: 40, queuedRequests: 3, longestWaitMs: 7000, windowMs: 900_000, observedMs: 900_000 };
+  assert.match(show(older), /Getting tight\s+\[15m\]\s+3 of 40 waited · longest ≤7\.0s on Cloud/);
+  assert.doesNotMatch(show({ ...older, stickyWaited: '3', stickyLongestMs: 'bad' }), /own account|free account|bad/);
+  assert.match(show(report.recent), /Keeping up\s+\[15m\].*3 .*waited for their own account.*on Cloud/);
+  const held = { ...report.recent, pending: 1, stickyPending: 1, oldestWaitMs: 42000, stickyOldestMs: 42000 };
+  assert.match(show(held), /1 waiting for their own account \(≤42s\) on Cloud/);
+});
+
+test('Headroom keeps the state, window, pending hold, refusal and linked worker at 80 columns', () => {
+  const { m, now, line } = waitFixture(0, 0);
+  const recent = { state: 'tight', requests: 20, capacityDenied: 1, pending: 1, stickyPending: 1,
+    oldestWaitMs: 4000, stickyOldestMs: 4000, windowMs: 900_000, observedMs: 900_000, waitReasons: true };
+  m.poolLinks = [{ name: 'Cloud', lastOkAt: now, status: { routingAnalytics: { version: 1, source: 'src-cloud', asOf: now, recent } } }];
+  const text = line();
+  assert.match(text, /Getting tight\s+\[15m\]\s+1 waiting for own \(≤4s\) · 1 refused on Cloud$/);
+  assert.ok(text.length <= 80);
+});
+
+test('Routing help uses the selected linked worker’s advertised wait accounting', () => {
+  const { m, tui, now } = waitFixture(0, 0);
+  const report = m.routingReport(now);
+  assert.equal(report.recent.waitReasons, true, 'a new worker advertises support even with zero waits');
+  const legacy = { state: 'ok', requests: 20, queuedRequests: 0, pending: 0, observedMs: 900_000 };
+  const link = { name: 'Cloud', lastOkAt: now, status: { routingAnalytics: { ...report, source: 'src-cloud', recent: legacy } } };
+  m.poolLinks = [link];
+  tui._key('v'); tui._key('r'); tui._key('w');
+  const detail = () => tui._renderAnalyticsPage(80, 80).map(l => strip(__tuiTest.fitLine(l, 80))).join('\n');
+  assert.match(detail(), /How headroom is judged\s+Tight: 2% or more of requests waited/);
+  assert.doesNotMatch(detail(), /does not count against headroom/);
+  link.status.routingAnalytics.recent = report.recent;
+  assert.match(detail(), /Waiting only for a chat’s own account does not count against headroom/);
 });
 
 test('quiet Headroom still shows a request being held and the span it covers', () => {

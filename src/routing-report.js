@@ -3,12 +3,14 @@
 import { provisioningEvidence } from './routing-capacity-analytics.js';
 
 const HOUR = 3600_000;
-const METRICS = ['arrivals', 'requests', 'completed', 'timelyCompleted', 'failed', 'cancelled', 'incomplete',
+const WAIT_METRICS = ['stickyWaited', 'stickyLongestMs', 'stickyWaitedShare', 'capacityWaited', 'capacityLongestMs', 'networkWaited'];
+const METRICS = [...WAIT_METRICS, 'arrivals', 'requests', 'completed', 'timelyCompleted', 'failed', 'cancelled', 'incomplete',
   'capacityDenied', 'weeklyDenied', 'sessionDenied', 'concurrencyDenied', 'unclassifiedDenied', 'queuedRequests', 'waitP90Ms', 'waitP95Ms', 'queuedWaitP95Ms', 'waitTargetMs',
   'active', 'serving', 'peakServing', 'activeSessions', 'peakSessions',
   'inputTokens', 'cachedInputTokens', 'coverageSince', 'completeCoverage', 'from', 'to'];
 const metrics = row => Object.fromEntries(METRICS.filter(k => Number.isFinite(row[k]) || typeof row[k] === 'boolean').map(k => [k, row[k]]));
-const RECENT_METRICS = ['requests', 'queuedRequests', 'notableWaits', 'capacityDenied', 'refusedAfterWait', 'waitP90Ms', 'waitP95Ms',
+const RECENT_METRICS = [...WAIT_METRICS, 'stickyPending', 'stickyOldestMs', 'capacityPending', 'capacityOldestMs', 'networkPending',
+  'capacityNotableWaits', 'capacityWaitP95Ms', 'requests', 'queuedRequests', 'notableWaits', 'capacityDenied', 'refusedAfterWait', 'waitP90Ms', 'waitP95Ms',
   'queuedWaitP95Ms', 'longestWaitMs', 'pending', 'oldestWaitMs', 'windowMs', 'observedMs'];
 const RECENT_STATES = new Set(['quiet', 'ok', 'tight', 'short']);
 const num = (v, min = 0) => Number.isFinite(v) && v >= min ? v : 0;
@@ -17,7 +19,8 @@ const num = (v, min = 0) => Number.isFinite(v) && v >= min ? v : 0;
 // a malformed or older report can neither throw the render nor smuggle a value in as a string.
 function sanitizeRecent(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const recent = { state: RECENT_STATES.has(raw.state) ? raw.state : null };
+  // A zero-filled reason count is not evidence that an older worker supports reason accounting.
+  const recent = { state: RECENT_STATES.has(raw.state) ? raw.state : null, waitReasons: raw.waitReasons === true };
   if (!recent.state) return null;
   for (const key of RECENT_METRICS) recent[key] = num(raw[key]);
   recent.windowMs = num(raw.windowMs, 1) || 900_000;
@@ -48,13 +51,13 @@ export function buildRoutingReport(am, now) {
       accounts: (sample.accounts || []).map(a => ({ name: a.name, ...metrics(a) })) };
   }
   const live = am.routingService.recent(undefined, now);
-  const recent = sanitizeRecent({ state: live.state, ...Object.fromEntries(RECENT_METRICS.filter(k => Number.isFinite(live[k])).map(k => [k, live[k]])) });
+  const recent = sanitizeRecent({ state: live.state, waitReasons: true, ...Object.fromEntries(RECENT_METRICS.filter(k => Number.isFinite(live[k])).map(k => [k, live[k]])) });
   const demandBetween = am.routingService.demandReader(now);
   const owners = new Set();
   const quotas = [];
   for (const account of am.accounts) {
     if (account.remote || account.type === 'pool') continue;
-    const owner = am._localCacheKeys(account)[0];
+    const owner = am._localCacheKeys(account, { readOnly: true })[0];
     if (owners.has(owner)) continue;
     owners.add(owner);
     const sample = am.routingCapacity.snapshot(owner, now, demandBetween, 12);

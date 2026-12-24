@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { mergePeakDefaults } from '../src/peak-window.js';
 import { TUI, __tuiTest } from '../src/tui.js';
+import { press, screen, settle } from './helpers/routing-screen.js';
 const { strip } = __tuiTest;
 
 // Lanes B-E of the TEST PLAN. The clock is ALWAYS injected — never ambient (T3).
@@ -389,15 +390,14 @@ test('R6 SC9: the peak header survives STICKY mode (which overwrites xpText whol
 // in the TUI"). The settings were config-file-only at first ship — the red team
 // flagged the missing surface and it shipped anyway. These pin the controls.
 
-test('U1 the routing footer shows peak state + its two controls, in AND out of window', () => {
+test('U1 the routing screen shows peak state + its two controls', () => {
   const am = fleet(PEAK_SCHED_STICKY);
   am.loadConfigProviders([{ name: 'glm a', provider: 'zai', token: 'k' }]);
   const tui = new TUI({ accountManager: am, config: {} });
-  tui.mode = 'routing';
-  const f = strip(tui._renderFooter());
-  assert.match(f, /d Peak/, 'the depreference control is visible');
-  assert.match(f, /c GLM peak cap/, 'the cap control is visible and names its scope (GLM, peak hours)');
-  assert.match(f, /GLM last|normal/, 'and it shows the CURRENT state, not just a key');
+  press(tui, 'm');
+  const row = screen(tui).split('\n').find(l => / Peak /.test(l));
+  assert.match(row, /Peak {2}GLM {2}d back of queue/, 'the depreference control names its provider and its CURRENT state');
+  assert.match(row, /c back of queue from 50%/, 'and so does the cap control');
 });
 
 test('U2 d toggles depreference and persists it', async () => {
@@ -406,12 +406,13 @@ test('U2 d toggles depreference and persists it', async () => {
   let saved = null;
   const tui = new TUI({ accountManager: am, config: { scheduler: {} } });
   tui.saveConfig = async c => { saved = c; };
-  tui.mode = 'routing';
+  press(tui, 'm');
   const before = am._peakSettingsFor('zai').depreference;
-  await tui._keyRouting('d');
-  await new Promise(r => setImmediate(r));
+  press(tui, 'd');
+  await settle();
   assert.equal(am._peakSettingsFor('zai').depreference, !before, 'the live setting flipped');
   assert.equal(saved.scheduler.providers.zai.peakDepreference, !before, 'and it was written to config');
+  assert.match(screen(tui), /d normal order/, 'the screen follows');
 });
 
 test('U3 c cycles the cap through the meaningful values and persists', async () => {
@@ -420,11 +421,12 @@ test('U3 c cycles the cap through the meaningful values and persists', async () 
   let saved = null;
   const tui = new TUI({ accountManager: am, config: { scheduler: {} } });
   tui.saveConfig = async c => { saved = c; };
-  tui.mode = 'routing';
+  press(tui, 'm');
   const seen = new Set();
   for (let i = 0; i < 5; i++) {
-    await tui._keyRouting('c');
-    await new Promise(r => setImmediate(r));
+    press(tui, 'c');
+    if (tui.mode === 'confirm') press(tui, 'y');   // only the step to 0 asks
+    await settle();
     seen.add(am._peakSettingsFor('zai').cap);
   }
   assert.ok(seen.has(0), 'reaches 0 (never during peak)');

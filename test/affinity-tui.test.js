@@ -645,7 +645,7 @@ test('the key e on the routing screen flips the switch, saves it, and the screen
   const { tui, m, config } = wired({ enabled: true });
   const saved = [];
   tui.saveConfig = async c => { saved.push(c.routing.perPerson.enabled); };
-  tui.mode = 'routing';
+  tui._key('m');
   tui._key('e');
   await new Promise(r => setImmediate(r));
   assert.deepEqual(saved, [false], 'the new value went through saveConfig');
@@ -661,15 +661,11 @@ test('the key e on the routing screen flips the switch, saves it, and the screen
   assert.doesNotMatch(headerLine(frameAt(tui, 100)), /Per-person routing off/);
 });
 
-test('the key is in the help text: the routing detail names it at 80 columns and the controls line carries it', () => {
+test('the key is on the routing screen, whole at 80 columns', () => {
   const { tui } = wired({ enabled: true });
-  tui.mode = 'routing';
-  const detail = tui._renderRoutingDetail(80).map(strip);
-  const line = detail.find(l => l.includes('Per-person routing'));
-  assert.ok(line, detail.join('\n'));
-  assert.match(line, /^ e Per-person routing\s+on/);
-  assert.ok(line.length <= 80, `fits 80 columns (${line.length})`);
-  assert.match(strip(tui._renderFooter()), /e Per-person: on/);
+  tui._key('m');
+  const line = frameAt(tui, 80).find(l => l.includes('Per-person routing')).trimEnd();
+  assert.match(line, /^ e Per-person routing on · default · this pool   x Sharing no policy$/);
 });
 
 // TUI-01: on a Mac linked to a team pool, `e` is THIS pool's switch; the team pool has its
@@ -684,17 +680,14 @@ test('TUI-01: linked to a team pool, the header and the routing screen tell this
   const { tui } = wired({ enabled: true });
   linkedTo(tui, false);
   assert.match(headerLine(frameAt(tui, 140)), /Per-person routing off \(team pool\)/, 'the team pool\'s switch, as it reports it');
-  tui.mode = 'routing';
-  const detail = tui._renderRoutingDetail(100).map(strip);
-  assert.ok(detail.some(l => /^ e Per-person routing\s+on — this pool$/.test(l)), detail.join('\n'));
-  assert.ok(detail.some(l => /^ {3}Team pool team: off — set on its host: maxpool per-person on\|off$/.test(l)), detail.join('\n'));
+  tui._key('m');
+  const lines = frameAt(tui, 100).map(l => l.trimEnd());
+  assert.ok(lines.some(l => /^ e Per-person routing on · default · this pool   x Sharing no policy$/.test(l)), lines.join('\n'));
+  assert.match(headerLine(lines), /Per-person routing off \(team pool\)/, 'the team pool\'s state is named above it');
 
   const local = wired({ enabled: false });
   linkedTo(local.tui, true);
   assert.match(headerLine(frameAt(local.tui, 140)), /Per-person routing off \(this pool\)/);
-  linkedTo(local.tui, undefined);
-  local.tui.mode = 'routing';
-  assert.ok(local.tui._renderRoutingDetail(100).map(strip).some(l => /Team pool team: not reported/.test(l)), 'an older team pool reports nothing');
 });
 
 test('TUI-01: e on a linked Mac changes only this pool, and its log line says the team pool keeps its own', async () => {
@@ -702,19 +695,23 @@ test('TUI-01: e on a linked Mac changes only this pool, and its log line says th
   linkedTo(tui, true);
   const logs = [];
   tui._addLog = l => logs.push(l);
-  tui.mode = 'routing';
+  tui._key('m');
   tui._key('e');
   await new Promise(r => setImmediate(r));
   assert.equal(config.routing.perPerson.enabled, false);
   assert.equal(m.perPerson.config().enabled, false);
   assert.equal(tui.am.poolLinks[0].status.perPerson.enabled, true, 'the team pool\'s switch is not touched');
   assert.deepEqual(logs, ['Per-person routing off on this pool. Team pool team: on (set on its host)']);
+  linkedTo(tui, undefined);   // an older team pool reports no switch
+  tui._key('e');
+  await new Promise(r => setImmediate(r));
+  assert.equal(logs[1], 'Per-person routing on on this pool. Team pool team: not reported (set on its host)');
 });
 
 test('a failed save leaves the switch and the screen as they were', async () => {
   const { tui, config } = wired({ enabled: true });
   tui.saveConfig = async () => { throw new Error('disk full'); };
-  tui.mode = 'routing';
+  tui._key('m');
   tui._key('e');
   await new Promise(r => setImmediate(r));
   assert.equal(config.routing.perPerson.enabled, true);
@@ -793,8 +790,8 @@ test('TUI-05: an offline cloud row drops its "used by" roster and takes it back 
   assert.equal(cells(tui, 'cloud-a').assigned, 'p only');
 });
 
-// tests-F9: the footer of the routing screen keeps its old controls whole.
-test('tests-F9: with provider and peak controls in the footer, `w` and `Esc Back` stay whole where the old footer fit', () => {
+// tests-F9: the routing screen keeps every control whole at 80 columns with the switch on it.
+test('tests-F9: with provider and peak controls on the screen, `w`, `e` and `Esc Back` stay whole at 80 columns', () => {
   const am = new AccountManager([
     { name: 'a1', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
     { name: 'glm one', type: 'provider', provider: 'zai', authToken: 'k', upstream: 'http://x', profiles: ['all'] },
@@ -802,15 +799,9 @@ test('tests-F9: with provider and peak controls in the footer, `w` and `Esc Back
   am.setPerPersonSource({ getConfig: () => ({ enabled: true }) });
   const config = { proxy: { port: 3456 } };
   const tui = new TUI({ accountManager: am, config, saveConfig: async () => {} });
-  tui.mode = 'routing';
-  const footerAt = W => frameAt(tui, W).filter(l => /Routing: /.test(l)).pop().replace(/\u001b\[\?25[lh]/g, '');
-  // The footer as it was before the switch joined it: its width is where the old controls just fit.
-  const oldWidth = cellWidth(footerAt(260).replace(/ {2}e Per-person: on/, '').trimEnd());
-  const tightFrame = frameAt(tui, oldWidth + 1);
-  const tight = tightFrame.filter(l => /Routing: /.test(l)).pop().replace(/\u001b\[\?25[lh]/g, '');
-  assert.match(tight, /w score:\S+\s+Esc Back\s*$/, `the old controls are whole: ${tight}`);
-  assert.ok(!/Per-person: /.test(tight), 'the duplicate gives way (the routing detail above carries the full line)');
-  assert.ok(tightFrame.some(l => /e Per-person routing\s+on/.test(l)), "the switch is still on screen, in the detail");
-  // Room to spare: the footer carries it too.
-  assert.match(footerAt(230), /e Per-person: on.*Esc Back/);
+  tui._key('m');
+  const lines = frameAt(tui, 80).map(l => l.replace(/\u001b\[\?25[lh]/g, '').trimEnd());
+  assert.ok(lines.some(l => /^ b Wait for busy account .* w Count the week on · default$/.test(l)), lines.join('\n'));
+  assert.ok(lines.some(l => /^ e Per-person routing on · default · this pool   x Sharing no policy$/.test(l)), lines.join('\n'));
+  assert.match(lines.at(-1), /Esc Back$/);
 });

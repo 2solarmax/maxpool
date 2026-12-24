@@ -13,7 +13,7 @@ import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
 import { isDynamicPolicy } from './account-sharing.js';
-import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
+import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, refillFields, tankStatsFromCycles } from './capacity-ledger.js';
 // A1: the ONE shared grant-scope answer (display, routing, claim and lift all read it).
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
@@ -28,6 +28,7 @@ import {
 // Review r2 A: consecutive request-scoped faults before they count against the account.
 const REQUEST_FAULT_ESCALATE = 3;
 
+const CAPACITY_EXPORT_LIMIT = { wk: 12, ses: 60 };
 // Nominal window length per kind — mirrors capacity-ledger's WINDOW_MS (kept here as a
 // local table so account-manager does not import a private constant).
 const WINDOW_MS_BY_KIND = { ses: 5 * 3600_000, wk: 7 * 86400_000 };
@@ -39,7 +40,14 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 // window ADVANCE rather than reset-stamp jitter (see noteCapacityWindowAdvance).
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
-import { describeRoutingSettings } from './routing-settings.js';
+import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
+import { readMoveTable, cellOf, cellsFor, sameCells, sessionThresholdOf } from './move-table.js';
+import { readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
+import {
+  sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
+  latencyHold, trialDueAt, exportLimit, importLimit, limitGated, limitRecovering,
+  ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES, LIMIT_DEFAULTS,
+} from './adaptive-limit.js';
 
 // Bounded re-poll hold for an account blocked ONLY by a transient, self-clearing
 // condition whose exact recovery time is unknown: (a) a weekly-critical account
@@ -49,7 +57,7 @@ import { describeRoutingSettings } from './routing-settings.js';
 // waitForAvailableRoute's poll loop re-check real availability — never collapse to
 // an Infinity session-kill / error-fast.
 const BOUNDED_REPOLL_HOLD_MS = 60_000;
-// A provider row held down only by its learned concurrency limit frees a slot the moment a
+// An account held down only by its learned concurrency limit frees a slot the moment a
 // sibling request finishes, so a waiter re-checks at the queue's own poll interval.
 const PROVIDER_CAP_REPOLL_HOLD_MS = 1_000;
 
@@ -98,6 +106,19 @@ function emptyQuota() {
     // "this plan has no weekly limit", NOT "we couldn't read one". Without it both
     // states render as an empty bar and a healthy account reads as broken.
     weeklyAbsent: false,
+    // TRUE when Anthropic's own answer carried no five-hour window for this account:
+    // a live response with the weekly utilization header and no 5h one, or a successful
+    // usage read whose limits list has no session entry. Positive knowledge, the
+    // session twin of weeklyAbsent: "Anthropic reports no 5-hour window" is a
+    // different state from "we have not read one" (the TUI's "unchecked"). Display
+    // only: routing already treats a missing 5h reading as no pause. A 5h reading,
+    // or a refusal Anthropic attributes to the five-hour window, clears it.
+    fiveHourAbsent: false,
+    // Window NAMES (never values) from the last Anthropic answer that carried any:
+    // e.g. ['7d'] from the response headers, ['weekly_all','weekly_scoped'] from the
+    // usage read. Lets anyone check from /maxpool/status what Anthropic reported.
+    unifiedWindowsSeen: null,
+    usageLimitKinds: null,
     resetsAt: null,
     // Provider (z.ai / Kimi) quota — kept SEPARATE from unified* so a provider
     // reading never leaks into the OAuth quota gates (_isAvailable / _weeklyRawState
@@ -135,6 +156,9 @@ function emptyQuota() {
     // staleness marker tell "probe stale but bars fresh from live traffic" (a busy
     // account — NOT stale) from "genuinely nothing refreshed it" (idle — stale).
     lastHeaderQuotaAt: null,    // ms
+    // When a live reply last carried the WEEKLY utilization itself (updateQuota). Lets a
+    // reset hold count a busy peer whose background usage check is rate-limited.
+    weeklyHeaderAt: null,       // ms
   };
 }
 
@@ -157,7 +181,8 @@ const DEFAULT_SCHEDULER = {
   // Bench at the LIMIT (100%), the same point every automatic reset is spent at (owner
   // 2026-11-28: "route until the provider refuses, then spend promptly"). The old 99.9%
   // bench stopped routing while resets waited for 100%, so an account at 99.9% sat
-  // benched with its reset unspent. Critical (0.95-1) stays last-resort-only (pass 2).
+  // benched with its reset unspent. Critical (0.95-1) stays last-resort-only (pass 2),
+  // except on GLM, which has no critical band on its weekly window (_spendsWholeWeek).
   weeklyExhaustedThreshold: POLICY.limitReached,
   // ── Situational CRITICAL unlock (2026-08-24) ────────────────────────────────
   // An account at critical (≥0.95 weekly) used to be pass-2-only: spent ONLY during
@@ -288,7 +313,7 @@ const DEFAULT_SCHEDULER = {
   // pre-flag behavior is the bug this fixes.
   weeklyAwareScoring: true,
   scarcityWeight: 6,              // legacy; superseded by paceCostWeight (kept so old configs don't error)
-  // Reserve-account OVERFLOW model. A weekly-RESERVE account (util 0.85-0.95) used to
+  // Reserve-account OVERFLOW model. A weekly-RESERVE account (util 0.85-0.95; GLM 0.85-1) used to
   // sit idle behind a healthy-only first pass; now it's eligible in the first pass but
   // ranked BELOW healthy accounts by _reserveCost (so healthy stays first-pick). Among
   // reserve accounts the SOONEST-to-reset is cheapest (use-it-or-lose-it); the further
@@ -447,7 +472,7 @@ const PERSISTED_QUOTA_FIELDS = [
   // drops until the next probe sweep re-learns it. The probe still rewrites it on
   // every successful sweep, so a plan change heals on the same cadence.
   'zaiSessionRedeemedUntil', 'zaiWeekRedeemedUntil',
-  'weeklyAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
+  'weeklyAbsent', 'fiveHourAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
   'providerQuotaSource', 'lastProbeOkAt', 'probeRetryAt', 'noPlan', 'codexModels', 'codexCatalogEtag', 'codexCatalogVersion',
   'codexCatalogCheckedAt', 'codexResetCredits', 'codexLimitByModel', 'codexScopedFiveHour', 'codexSharedFiveHourVerified', 'codexFiveHourAbsent', 'codexWeeklyReadingAt',
 ];
@@ -552,6 +577,10 @@ const isClaudeAccount = (a) => (a?.type === 'oauth' || a?.type === 'apikey') && 
 // 4.9h): z.ai GLM->GLM hops re-wrote ~150-2.6k tokens vs ~190k per GLM->Claude hop.
 // Kimi is unmeasured, so it stays per account.
 const SHARED_CACHE_PROVIDERS = new Set(['zai']);
+// Per-person families with no Mac busy wait and one cache shared by every row: a linked pin
+// to a full row of these may be served on a sibling (cloud), and the Mac offers their
+// siblings whatever its own busy view says (2026-12-21 GLM full-row bounce).
+const LINK_SET_IGNORES_BUSY_FAMILIES = new Set(['zai']);
 const sharesProviderCache = (a, b) => Boolean(a && b && a.type === 'provider' && b.type === 'provider'
   && a.provider === b.provider && SHARED_CACHE_PROVIDERS.has(a.provider));
 // A Claude copy of a conversation that went to GLM is treated as dead after this long:
@@ -568,6 +597,11 @@ const COLD_HOLD_MIN_BYTES = 150_000;
  *  family — z.ai's cache is shared across that provider's accounts, so a zai→zai hop
  *  re-writes ~nothing while a Claude↔provider hop re-writes the whole prompt. */
 const accountFamily = (a) => (isClaudeAccount(a) ? 'claude' : String(a?.provider || 'provider'));
+// Paths only Anthropic serves. /v1/messages/batches is one too, but stays with messages.
+const CLAUDE_ONLY_PATH = /^\/v1\/(?!(?:messages|models)(?:[/?]|$))/;
+// Only actual Messages and native Responses requests can use an extra slot. Search,
+// compaction, metadata and token counts are not evidence of model capacity.
+const isInference = info => info?.modelRequest === true && info._service && !info.isCountTokens;
 const cacheProvider = account => isClaudeAccount(account) ? 'claude' : account.provider === 'zai' ? 'glm' : account.provider;
 const cacheOwnerKey = account => JSON.stringify([cacheProvider(account),
   nativeCodexOwnerIdentity(account) || accountIdentity(account) || (account.type === 'apikey' && credentialFp(account.credential)) || account.name]);
@@ -581,11 +615,15 @@ const IDENTITY_RECOVER_RATE = 0.7;
 const PROVIDER_429_MIN_BENCH_SEC = 60;
 const PROVIDER_429_MAX_BENCH_SEC = 15 * 60;
 const PROVIDER_429_STREAK_FORGET_MS = 60 * 60 * 1000;
-// A provider 429 beside N running requests teaches the row a concurrency limit of N
-// (never below 1), so a reopened row is not hit by every waiter at once. It is forgotten
-// an hour after the last refusal, which lets the row prove a deeper limit again.
+// routing.limits.mode 'off' only (the code before the adaptive limit, adaptive-limit.js):
+// a z.ai 429 beside N running requests teaches the row a concurrency limit of N (never
+// below 1), forgotten an hour after the last refusal.
 const PROVIDER_CAP_FORGET_MS = 60 * 60 * 1000;
-
+// How long a parsed routing.limits block is reused before the live config is read again.
+const LIMITS_CONFIG_TTL_MS = 1_000;
+// How long ambiguous 429s with the same fingerprint match across accounts (and how long a
+// deferred Claude refusal waits before it may be learned).
+const AMBIGUOUS_RATE_LIMIT_WINDOW_MS = 30_000;
 function clampRetryAfterSeconds(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 60;
@@ -661,6 +699,19 @@ export function sanitizePlan(plan) {
 
 /** Default plan of every Anthropic (OAuth) account when none is configured (owner 2026-11-06). */
 export const DEFAULT_CLAUDE_PLAN = { tier: 'Claude Max', cadence: 'monthly', priceUsd: 200, billingMonths: 1 };
+
+/** Name → provider kind for configured or saved providers that may not have loaded
+ *  this boot. A malformed config value is ignored, as every other reader ignores it. */
+export function expectedCapacityProviders(...lists) {
+  const pending = new Map();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const p of list) {
+      if (p?.name && p.provider && !pending.has(p.name)) pending.set(p.name, cacheProvider(p));
+    }
+  }
+  return pending;
+}
 
 /** Monthly-normalized USD from a plan, or null when it cannot be derived. */
 export function planMonthlyUSD(plan) {
@@ -832,6 +883,21 @@ function mergeScopedReadings(previous, readings) {
   return fresh;
 }
 
+/** A table with the set of cells that differ from its preset ('from>to'). */
+function withEdits(table, preset) {
+  const edited = new Set();
+  for (const [from, row] of Object.entries(table.cells)) {
+    for (const [to, v] of Object.entries(row)) if (preset?.[from]?.[to] !== v) edited.add(`${from}>${to}`);
+  }
+  return { ...table, edited };
+}
+
+function _legacyKeyStamp(s) {
+  const p = s?.providers || {};
+  return JSON.stringify([s?.crossProviderFallbackPolicy, s?.providerCrossFallback, s?.sessionRouting,
+    p.zai?.claudeFallback, p.kimi?.claudeFallback, p.codex?.sessionRouting]);
+}
+
 export class AccountManager {
   constructor(accounts, switchThreshold = 0.90, schedulerOptions = {}, dependencies = {}) {
     this.scheduler = { ...DEFAULT_SCHEDULER, ...schedulerOptions };
@@ -872,6 +938,24 @@ export class AccountManager {
     // PER-PERSON ROUTING (owner 2026-12-10): account → person assignments learned from use.
     // Its config, the per-account hand settings and the client names are wired by the
     // server (setPerPersonSource); until then no caller is a person, so nothing changes.
+    // ADAPTIVE PER-ACCOUNT LIMIT (2026-12-20, adaptive-limit.js): routing.limits, read
+    // live from the server's config once wired (setLimitsSource), else from the scheduler
+    // options (`limits`). Saved limits wait here, by account name, until the row exists.
+    this._limitsSource = null;
+    this._limitsCache = null;
+    this._savedLimits = new Map();
+    this._leaseSeq = 0;
+    // The one trial in flight per limit family (claude / zai / kimi / codex): family → lease.
+    this._limitTrials = new Map();
+    this._scheduleObservation = dependencies.scheduleObservation ?? setTimeout;
+    this._pendingRefusals = new Map(); // one in-memory observation and timer per Claude account
+    this._claudePressureAt = -Infinity;
+    // 5-hour readings at dispatch and during replies on this pool's own accounts (design
+    // stage 6): anonymous counts, last 24 h, in getStatus().quotaObservations.
+    this.quotaObservations = new QuotaObservations();
+    // Live leases carrying a snapshot, by account: the reply's own first quota write sets
+    // each one's baseline. Emptied at release, so it never outgrows what is in flight.
+    this._quotaObsLeases = new Map();
     this.perPerson = new PerPersonRouter({
       getAccounts: () => this.accounts,
       seedUse: () => new Map([...this.callerWindowStats()].map(([n, w]) => [n, w?.d7?.req || 0])),
@@ -918,6 +1002,9 @@ export class AccountManager {
       // from when), not a constant buried in the scheduler.
       capCeiling: _sanitizeCap(acct.capCeiling, acct.name, true),
       capRampStart: _sanitizeRampStart(acct.capRampStart, acct.name),
+      // The account's own 5-hour pause point (design 2.5), or null: the install's cutoff for
+      // Claude and ChatGPT, 100% for GLM and Kimi. A cap below it still wins.
+      sessionThreshold: sessionThresholdOf(acct),
       model: acct.model || null,
       modelMap: acct.modelMap || null,
       plan: sanitizePlan(acct.plan),
@@ -968,6 +1055,7 @@ export class AccountManager {
     // next turn is balanced fresh.
     this.conversationLastAccount = new Map();
     this.conversationProvider = new Map();
+    this.conversationOrigin = new Map();   // key -> the provider a chat belongs to (move-over table)
     this.pendingSessionProviders = new Map();
     this.sessionProviderDrain = false;
     this.nativeCodexConversationOwners = new Map();
@@ -996,6 +1084,7 @@ export class AccountManager {
     // CAPACITY LEDGER (2026-08-22): observed tokens per completed window cycle, so
     // "true capacity" is comparable across providers. Restored from state on boot.
     this.capacity = new CapacityLedger();
+    this._bindCapacityIdentity();
     this.routingService = new RoutingServiceAnalytics();
     this.placementCounts = { since: Date.now(), observed: 0, comparable: 0, disagreed: 0, successful: 0, failed: 0 };
     this.placementTanks = new WeakMap();
@@ -1033,6 +1122,7 @@ export class AccountManager {
    * single-use refresh token — that's the lease holder's job).
    */
   setWriterLease(held) {
+    if (this.writerLease !== Boolean(held)) this._cancelPendingRefusals();
     this.writerLease = Boolean(held);
   }
 
@@ -1057,10 +1147,9 @@ export class AccountManager {
    *  pressure count of free routes) does not leak into the second. Nothing waits between
    *  them. Returns the account, or null. */
   _selectSharing(requestInfo, excludedIndexes, placement) {
-    const view = Object.create(requestInfo);
-    view._ppNoOverlap = true;
-    view.pinRefusal = null;
-    view.pinRefusedBusy = false;
+    // A flat copy: the move-over table copies the request with { ...ri }, which would lose
+    // every inherited field of a prototype view.
+    const view = { ...requestInfo, _ppNoOverlap: true, pinRefusal: null, pinRefusedBusy: false };
     const now = requestInfo.now;
     const account = this._selectNext(view, excludedIndexes, now, placement);
     if (account) {
@@ -1088,12 +1177,14 @@ export class AccountManager {
   hasNonOverlappingRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
     const policy = this.perPerson.policy();
     if (policy !== 'last-resort') return this.hasAvailableRoute(requestInfo, excludedIndexes, now);
-    const view = Object.create(requestInfo);
-    view._ppNoOverlap = true;
-    return this.hasAvailableRoute(view, excludedIndexes, now);
+    return this.hasAvailableRoute({ ...requestInfo, _ppNoOverlap: true }, excludedIndexes, now);
   }
 
   nextRetryForRequest(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+    return this._withMoves(requestInfo, excludedIndexes, now, () => this._nextRetryForRequestWithPolicy(requestInfo, excludedIndexes, now));
+  }
+
+  _nextRetryForRequestWithPolicy(requestInfo, excludedIndexes, now) {
     this.refreshExpiredQuotas();
     const upstreamRetry = this._upstreamThrottleRetry();
     if (upstreamRetry && !this._hasAvailableProvider(requestInfo, excludedIndexes)) {
@@ -1272,6 +1363,10 @@ export class AccountManager {
   }
 
   hasAvailableRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+    return this._withMoves(requestInfo, excludedIndexes, now, () => this._hasAvailableRouteWithPolicy(requestInfo, excludedIndexes, now));
+  }
+
+  _hasAvailableRouteWithPolicy(requestInfo, excludedIndexes, now) {
     this.refreshExpiredQuotas();
     const profile = requestInfo.profile || 'claude';
     // Route-EXISTENCE check only (order-independent `.some`): unlike the acquire
@@ -1290,7 +1385,7 @@ export class AccountManager {
           { allowWeeklyReserve: true, allowWeeklyCritical: true },
         ];
 
-    return weeklyPasses.some(options => this.accounts.some(account => {
+    const hasRoom = weeklyPasses.some(options => this.accounts.some(account => {
       if (excludedIndexes.has(account.index)) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
       // A row that JUST refused busy (pinBusyUntil, clamped 1-5 s) is no route for a NEW
@@ -1304,6 +1399,33 @@ export class AccountManager {
         && (!this._holdsRequest(account, requestInfo) || requestInfo._busyExcluded?.has(account.name))) return false;
       return this._isAvailable(account, { ...options, model: this._availabilityModel(account, requestInfo), now });
     }));
+    if (hasRoom) return true;
+    // A due trial can wake a queued request even while every ordinary slot is full.
+    // The queue poll still calls canAdmitQueuedRequest before resuming the waiter.
+    return Boolean(requestInfo.queueTicket && this._canRunLimitTrial(requestInfo)
+      && this.accounts.some(account => this._trialEligible(account, profile, requestInfo, excludedIndexes, now)));
+  }
+
+  /** Request-side trial gates, shared by the queue poll and selection. */
+  _canRunLimitTrial(requestInfo) {
+    const pinned = requestInfo.pinAccount != null;
+    return this._limitsAdaptive() && isInference(requestInfo) && !requestInfo._limitTrialUsed
+      && !requestInfo.pinnedAccountName && (!pinned || (requestInfo.pinHop === '1' && !requestInfo.codexReplayUsed));
+  }
+
+  /** Account-side trial gates, shared by the queue poll and selection. */
+  _trialEligible(account, profile, requestInfo, excludedIndexes, now) {
+    const pinned = requestInfo.pinAccount != null;
+    if (excludedIndexes.has(account.index) || account.remote || account.poolBenchedBy) return false;
+    // A pin recovers only on the row the linked pool named, never a set sibling.
+    if (pinned && account.name !== requestInfo.pinAccount) return false;
+    const b = this._limitBounds(account);
+    const limit = currentLimit(account.adaptiveLimit, b);
+    if ((account.inFlight || 0) !== limit || (pinned && !limitRecovering(account.adaptiveLimit, b))
+      || !this._matchesRequest(account, profile, requestInfo, { trial: true })
+      || !this._limitTrialOpen(account, now)) return false;
+    // A trial is optional: never on a weekly-critical account.
+    return this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: false, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo), now });
   }
 
   /** OUTSIDE-USAGE (2026-10-27): count every request the pool sends on a provider
@@ -1370,7 +1492,39 @@ export class AccountManager {
     const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
-    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt };
+    // seq orders leases against a limit decrease (once per burst); depthAtStart is the
+    // depth this request made, which says whether it used the account's whole limit.
+    const lease = { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo, ppPending: requestInfo._ppPending || null, poolSendAt,
+      seq: ++this._leaseSeq, depthAtStart: account.inFlight };
+    // The 5-hour reading at dispatch (design stage 6): this pool's own accounts, a real model
+    // request only (never a count-tokens call). Booked once at release, then dropped.
+    lease.quotaObs = !account.remote && isInference(requestInfo)
+      ? this.quotaObservations.dispatch(accountFamily(account), fiveHourReading(account), this._pausePointFor(account), requestInfo.now ?? Date.now())
+      : null;
+    if (lease.quotaObs) {
+      // A failover's earlier attempt left its own first-byte stamp on the shared request:
+      // this lease's reply has started only once that stamp changes.
+      lease.quotaObsFirstByteBefore = requestInfo._firstUpstreamByteAt ?? null;
+      let live = this._quotaObsLeases.get(account);
+      if (!live) this._quotaObsLeases.set(account, live = new Set());
+      live.add(lease);
+    }
+    if (isClaudeAccount(account) && !account.remote) {
+      account.lastAdaptiveLeaseSeq = lease.seq;
+      this._cancelPendingRefusal(account);
+    }
+    // Selection and booking are synchronous: the trial pass names its pick, and the trial
+    // and its family's slot are booked here in the same step. Start the clock on real traffic.
+    const limit = this.accountLimit(account);
+    const trialPick = requestInfo._limitTrialPick === account.name;
+    requestInfo._limitTrialPick = null;
+    if (limit != null && isInference(requestInfo)) {
+      if (trialPick && account.inFlight > limit) {
+        requestInfo._limitTrialUsed = true;
+        this._limitTrialStart(account, lease);
+      } else if (limit < this._limitBounds(account).ceiling) this._limitState(account);
+    }
+    return lease;
   }
 
   /** Fail-safe: snap a session's binding back to the pre-migration issuing account
@@ -1428,10 +1582,12 @@ export class AccountManager {
   }
 
   /** ROOM: fewer requests in flight than the measured hold limit (6; 4 on a reserve or
-   *  unlocked-critical account), from routing.perPerson.room. */
+   *  unlocked-critical account), from routing.perPerson.room. With adaptive limits those are
+   *  the values at the start limit and move with it: the limit, and on a reserve
+   *  ceil(limit x 2/3) — rounded up, so a limit of 2 keeps room for 2 (design 2026-12-20). */
   _perPersonRoom(account, critUnlock, cfg) {
-    const limit = this._reserveTightening(account, critUnlock) < 1 ? cfg.room.reserveInFlight : cfg.room.inFlight;
-    return (account.inFlight || 0) < limit;
+    const base = this._reserveTightening(account, critUnlock) < 1 ? cfg.room.reserveInFlight : cfg.room.inFlight;
+    return (account.inFlight || 0) < this._scaledByLimitCeil(account, base);
   }
 
   /** The separate step after the selection loop: re-order its accepted candidates by
@@ -1558,8 +1714,23 @@ export class AccountManager {
     if (!this.perPerson.familyEnabled(ctx.cfg, family)) return null;
     const members = new Set([String(requestInfo.pinAccount)]);
     for (const n of set) if (perPersonFamily(own(n)) === family) members.add(n);
-    if (requestInfo.pinWarm && !this._perPersonReturnWanted(ctx, requestInfo, members, excludedIndexes, now)) return null;
+    if (requestInfo.pinWarm && !this._perPersonReturnWanted(ctx, requestInfo, members, excludedIndexes, now)
+      && !this._warmPinMayUseSet(pinned, family, requestInfo, now)) return null;
     return members;
+  }
+
+  /** LINK (cloud side): a warm pin stays a plain pin only so the Mac's busy wait works, and
+   *  the Mac busy-waits on Claude rows alone (holdsWarmConversation). A z.ai row has no such
+   *  wait and z.ai's cache is shared by every row (SHARED_CACHE_PROVIDERS), so a warm GLM pin
+   *  whose row is AT its pin depth (the exact test that would refuse it "busy") may use the
+   *  offered set instead: served on a sibling with room, not refused (2026-12-21 GLM
+   *  full-row bounce). With room on its row it stays a plain pin, as before. A row that is
+   *  unavailable without being full keeps today's "unavailable" answer, which cools the row
+   *  on the Mac; a row this person may not use keeps "ineligible". */
+  _warmPinMayUseSet(pinned, family, requestInfo = {}, now = Date.now()) {
+    return LINK_SET_IGNORES_BUSY_FAMILIES.has(family) && pinned != null && perPersonFamily(pinned) === family
+      && !this.perPerson.excludes(pinned, requestInfo)
+      && (pinned.inFlight || 0) >= this.pinDepthLimit(pinned, now);
   }
 
   /** At acquire: the PENDING placement of this attempt. A named caller always gets one (the
@@ -1575,7 +1746,8 @@ export class AccountManager {
     const ctx = this.perPerson.context(requestInfo);
     const family = perPersonFamily(account);
     if (ctx && !account.remote && this.perPerson.familyEnabled(ctx.cfg, family)
-      && !requestInfo.nativeCodexOwner && !requestInfo.nativeCodexClient) {
+      && !requestInfo.nativeCodexOwner && !requestInfo.nativeCodexClient
+      && !CLAUDE_ONLY_PATH.test(requestInfo.path || '')) {
       const now = requestInfo.now ?? Date.now();
       this.perPerson.maintain(now, ctx.cfg);
       const hops = Number.parseInt(requestInfo.pinHop ?? '0', 10) || 0;
@@ -1623,7 +1795,8 @@ export class AccountManager {
 
   /** LINK (Mac side): the cloud rows a negotiated pin may be served on — the pick first,
    *  then every row of the same link, family and priority tier that this pool would accept
-   *  for the request now (exclusions, cooling and busy rows left out). Null when the Mac's
+   *  for the request now (exclusions and cooling left out; rows this pool thinks busy too,
+   *  except z.ai rows, whose depth only the cloud knows). Null when the Mac's
    *  own switch is off or the family is out of scope (then a bare pin is sent, as today). */
   linkEligibleNames(account, requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
     if (!account?.remote) return null;
@@ -1646,7 +1819,12 @@ export class AccountManager {
       const prereset = this._weeklyRawState(r) === 'critical' && this._preresetUnlock(r, now) != null;
       if (!this._isAvailable(r, { allowWeeklyReserve: true, allowWeeklyCritical: prereset, model: this._availabilityModel(r, requestInfo), now })) continue;
       if (this._effectivePriority(r, requestInfo, now) !== priority) continue;
-      if (this._softCooling(r, now) || this._pinBusyForNew(r, now)) continue;
+      if (this._softCooling(r, now)) continue;
+      // This pool's depth for a GLM mirror is a 30 s poll snapshot, and at a limit of 1 it
+      // calls a row "busy" after one request: offer it anyway. The cloud judges the set by
+      // its real depth and silently skips a full member; only the pick can be refused
+      // (2026-12-21 GLM full-row bounce). Other families keep the filter.
+      if (!LINK_SET_IGNORES_BUSY_FAMILIES.has(family) && this._pinBusyForNew(r, now)) continue;
       names.push(r.remote.remoteName);
     }
     return names;
@@ -1890,6 +2068,18 @@ export class AccountManager {
       }
     }
     const account = lease.account;
+    if (outcome.error === 'request_shape_refused') this._cancelPendingRefusal(account);
+    this._limitTrialEnd(account, lease);
+    // Book the dispatch's reading beside the reading now (design stage 6). A bounced or
+    // link-faulted lease never reached the account, so it books nothing. Booked once.
+    if (lease.quotaObs) {
+      const live = this._quotaObsLeases.get(account);
+      if (live) { live.delete(lease); if (!live.size) this._quotaObsLeases.delete(account); }
+      if (!outcome.bounced && !outcome.linkFault && !outcome.neutral) {
+        this.quotaObservations.book(lease.quotaObs, fiveHourReading(account), Date.now());
+      }
+      lease.quotaObs = null;
+    }
 
     const depthBefore = account.activeWeight;
     account.inFlight = Math.max(0, account.inFlight - 1);
@@ -1961,6 +2151,13 @@ export class AccountManager {
       account.requestFaultEscalated = false;
       account.softCooldownUntil = null;
       account.providerRateLimitStreak = 0;
+      if (!account.remote && isClaudeAccount(account) && this._isRealInference(lease, outcome)) {
+        const now = Date.now();
+        for (const [other, pending] of this._pendingRefusals) {
+          if (other !== account && now >= pending.at && now < pending.deadline) pending.siblingServed = true;
+        }
+      }
+      this._limitNoteSuccess(account, lease, outcome);
       account.lastStatus = outcome.status || account.lastStatus;
       account.lastResponseMs = Date.now() - lease.startedAt;
       if (account.provisionalUpstreamFingerprint) {
@@ -2487,9 +2684,8 @@ export class AccountManager {
 
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount) return false;
     // `ignoreProviderCap` lets a pinned request ask whether the row is otherwise usable, so a
-    // cap-full row answers 'busy' (a slot frees in seconds) rather than 'unavailable'.
-    const providerCap = options.peek ? this._effectiveProviderCap(account, now) : account.providerCap;
-    if (!options.ignoreProviderCap && providerCap && account.inFlight >= providerCap) return false;
+    // limit-full row answers 'busy' (a slot frees in seconds) rather than 'unavailable'.
+    if (!options.ignoreProviderCap && this._capFull(account, now)) return false;
     if (this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) return false;
     if (account.status === 'exhausted' || account.status === 'error') return false;
     // `now` is threaded deliberately: under a DYNAMIC cap the bench threshold moves with
@@ -2537,6 +2733,7 @@ export class AccountManager {
     this.upstreamThrottle.count++;
     this.upstreamThrottle.lastAt = Date.now();
     console.log(`[Maxpool] Anthropic upstream temporarily limiting requests for ${retryAfter}s; pausing Claude routes`);
+    this._noteSharedPressure(this.upstreamThrottle.lastAt);
   }
 
   clearUpstreamThrottle(reason = 'recovered') {
@@ -2585,13 +2782,14 @@ export class AccountManager {
     this.upstreamThrottle.reason = reason;
     this.upstreamThrottle.probeInFlight = false;
     this.upstreamThrottle.lastAt = Date.now();
+    this._noteSharedPressure(this.upstreamThrottle.lastAt);
     console.log(`[Maxpool] Anthropic recovery probe failed (${this.upstreamThrottle.failedProbes}/${MAX_FAILED_PROBES}); retrying in ${retryAfter}s (${reason})`);
   }
 
   noteAmbiguousRateLimit(accountIndex, fingerprint, _retryAfterSeconds) {
     if (!fingerprint) return false;
     const now = Date.now();
-    const windowMs = 30_000;
+    const windowMs = AMBIGUOUS_RATE_LIMIT_WINDOW_MS;
     for (const [key, incident] of this.ambiguousRateLimits) {
       if (now - incident.lastAt > windowMs) this.ambiguousRateLimits.delete(key);
     }
@@ -2600,10 +2798,15 @@ export class AccountManager {
       accounts: new Set(),
       firstAt: now,
       lastAt: now,
+      replies: 0,
     };
     incident.accounts.add(accountIndex);
     incident.lastAt = now;
+    incident.replies++;
     this.ambiguousRateLimits.set(fingerprint, incident);
+    for (const [account, pending] of this._pendingRefusals) {
+      if (pending.incident !== incident) this._cancelPendingRefusal(account);
+    }
     if (incident.accounts.size < 2) return false;
 
     for (const index of incident.accounts) {
@@ -2619,6 +2822,9 @@ export class AccountManager {
       account.lastErrorAt = null;
       account.provisionalRateLimitFingerprint = null;
     }
+    // The same fingerprint on two accounts is the provider refusing, not either account:
+    // nothing a deferred observation on either may learn from.
+    this._noteSharedPressure(now);
     this.ambiguousRateLimits.delete(fingerprint);
     return true;
   }
@@ -2961,8 +3167,52 @@ export class AccountManager {
    */
   _sessionBenchThreshold(account, now = Date.now()) {
     const cap = this._effectiveCap(account, 'ses', now);
-    const wall = account?.type === 'provider' ? PROVIDER_SES_WALL : this.switchThreshold;
+    const wall = this._pausePointFor(account);
     return (cap != null && cap < wall) ? cap : wall;
+  }
+
+  /** The cutoff a rising cap climbs to when the account names no ceiling: the OWNER's
+   *  switchThreshold, for every provider as today (the number does not change, design 11),
+   *  read from the cloud for a mirror of a cloud account (design 2.5, 4.3). */
+  _cutoffFor(account) {
+    const cloud = account?.remote ? this._cloudLimits(account.remote.link)?.pausePoint : null;
+    return cloud ?? this.switchThreshold;
+  }
+
+  /** The account's 5-hour pause point before any cap (design 2.5): the account's own value
+   *  when it has one; otherwise the owner's. Claude and ChatGPT accounts pause at the cutoff
+   *  of the pool that owns them (the cloud's for a mirror, never this Mac's: owner decision
+   *  2026-12-14, no override); GLM and Kimi serve to 100% of the window (owner 2026-10-30).
+   *  A mirror's own pause point is the one the cloud reported on its row; a cloud that sent
+   *  none leaves the mirror on the cloud's cutoff, or on this pool's when it sent neither. */
+  _pausePointFor(account) {
+    const own = sessionThresholdOf(account);
+    if (own != null) return own;
+    // Every provider-type row (GLM, Kimi, any other key-based provider), exactly as before.
+    if (account?.type === 'provider') return PROVIDER_SES_WALL;
+    return this._cutoffFor(account);
+  }
+
+  /** The weekly bands an account is held to: the cloud's for a mirror when the cloud sent
+   *  them all, else this pool's. Mirrors never mix the two sets. */
+  _bandsFor(account) {
+    const cloud = account?.remote ? this._cloudLimits(account.remote.link)?.bands : null;
+    if (cloud) return cloud;
+    const s = this.scheduler;
+    return { soft: s.weeklySoftThreshold, reserve: s.weeklyReserveThreshold, critical: s.weeklyCriticalThreshold, exhausted: s.weeklyExhaustedThreshold };
+  }
+
+  /** The limits a linked pool applies to its own accounts, as its last status reported them
+   *  (readCloudLimits), or null while the link has no status yet. Validated on read, so a
+   *  value missing or malformed on the wire is absent here too. */
+  _cloudLimits(link) {
+    const status = link?.status;
+    if (!status) return null;
+    const c = this._cloudLimitsCache;
+    if (c && c.status === status) return c.limits;
+    const limits = readCloudLimits(status);
+    this._cloudLimitsCache = { status, limits };
+    return limits;
   }
 
   /**
@@ -3028,13 +3278,15 @@ export class AccountManager {
     // max(ses,wk) cap (a GLM capped below 0.90 never reaches the z.ai wall).
     // Give-back-only grants (gives_back_weekly, no seven_day) lift to a measured
     // ceiling, not the full wall — see _capLiftCeiling.
-    if (this.capLiftActive(account, now)) {
+    // Read without ending an expired lift: the screen asks this directly on every tick.
+    // The routing path settles the lift first (_weeklyRawState, _isSessionQuotaUnavailable).
+    if (this.capLiftActive(account, now, { peek: true })) {
       const ceil = this._capLiftCeiling(account, window, now);
       if (ceil != null) return ceil;
       return null;                                        // full lift for this window
     }
     if (account.capMode !== 'dynamic') return floor;      // fixed — byte-for-byte as before
-    const ceiling = account.capCeiling ?? this.switchThreshold;
+    const ceiling = account.capCeiling ?? this._cutoffFor(account);
     if (floor >= ceiling) return floor;                   // never pull a high floor DOWN
     const { resetAt, durationMs } = this._capWindowFields(account, window);
     const elapsed = _windowElapsedRatio(resetAt, durationMs, now);
@@ -3081,34 +3333,33 @@ export class AccountManager {
    *  load terms still apply. A give-back lift refills only what the model used, so
    *  it keeps weekly pricing. */
   _weeklyRefilledByLift(account, now = Date.now()) {
-    return this.capLiftActive(account, now) && account.capLift?.mode !== 'giveback';
+    return this.capLiftActive(account, now, { peek: true }) && account.capLift?.mode !== 'giveback';
   }
 
-  /** True while the account's usage cap is suspended by a held full-refill reset. */
-  capLiftActive(account, now = Date.now()) {
+  /** True while the account's usage cap is suspended by a held full-refill reset. On the
+   *  routing path (the default): a lift that has run out is ENDED here, as before, and
+   *  logged with the reason. With `peek` (the screen and the status export): the same
+   *  answer and no write, so a display can never end a lift. A mirror honours the holder
+   *  pool's export only (never recompute). */
+  capLiftActive(account, now = Date.now(), { peek = false } = {}) {
     if (!account || account.enabled === false) return false;
-    if (account.remote) {
-      // Mirror: honour the holder pool's export only (never recompute).
-      return account.capLift?.active === true;
-    }
+    if (account.remote) return account.capLift?.active === true;
+    if (!account.capLift?.active) return false;
+    const ended = this._liftEnded(account, now);
+    if (!ended) return true;
+    if (!peek) this.endCapLift(account.index, ended, now);
+    return false;
+  }
+
+  /** Why a stored lift is no longer in force ('account dead/benched', 'grace expired' or
+   *  'free refill <24h away'), or null while it holds. DEAD/OUT conditions end the lift
+   *  regardless of grace; listing failures hold it LIFT_GRACE_MS from the first failure. */
+  _liftEnded(account, now) {
     const st = account.capLift;
-    if (!st?.active) return false;
-    // DEAD/OUT conditions end the lift regardless of grace.
-    if (account.poolBenchedBy || account.refreshDead || account.subscriptionGone) {
-      this.endCapLift(account.index, 'account dead/benched', now);
-      return false;
-    }
-    // GRACE: listing failures hold the lift for LIFT_GRACE_MS, then end it.
-    if (now > (st.graceUntil ?? 0)) {
-      this.endCapLift(account.index, 'grace expired', now);
-      return false;
-    }
-    // The free refill moved inside 24h while lifted: the cap returns now.
-    if (this._liftRefillHeld(account, st.sourceEndsAt ?? null, now)) {
-      this.endCapLift(account.index, 'free refill <24h away', now);
-      return false;
-    }
-    return true;
+    if (account.poolBenchedBy || account.refreshDead || account.subscriptionGone) return 'account dead/benched';
+    if (now > (st.graceUntil ?? 0)) return 'grace expired';
+    if (this._liftRefillHeld(account, st.sourceEndsAt ?? null, now)) return 'free refill <24h away';
+    return null;
   }
 
   /** The lifted ceiling for a window, or null for "no cap at all".
@@ -3122,7 +3373,7 @@ export class AccountManager {
     if (st.mode !== 'giveback') return null;   // full lift
     // Uncapped: the line it would otherwise stop at is the last-resort tier.
     const cap = account.capUtilization != null ? Number(account.capUtilization) || 0
-      : this.scheduler.weeklyCriticalThreshold;
+      : this._bandsFor(account).critical;
     if (account.remote) return Number.isFinite(st.ceiling) ? st.ceiling : cap;
     const drop = Number(account.giveBack?.drop);
     return Number.isFinite(drop) && drop > 0 ? Math.min(1, cap + drop) : cap;
@@ -3241,7 +3492,7 @@ export class AccountManager {
   _capUnbenchAt(account, utilization, window = 'wk', now = Date.now()) {
     if (account?.capMode !== 'dynamic' || utilization == null) return null;
     const floor = account.capUtilization;
-    const ceiling = account.capCeiling ?? this.switchThreshold;
+    const ceiling = account.capCeiling ?? this._cutoffFor(account);
     if (floor == null || floor >= ceiling) return null;
     if (utilization >= ceiling) return null;              // the ramp never reaches it
     if (utilization < floor) return null;                 // not cap-benched at all
@@ -3275,7 +3526,10 @@ export class AccountManager {
    *  screen asks this way, every tick). Without it an expired window is closed here. */
   _isSessionQuotaUnavailable(account, now = Date.now(), peek = false) {
     const q = account.quota;
-    if (!peek) this._clearExpiredQuotas(account);
+    if (!peek) {
+      this._clearExpiredQuotas(account);
+      this.capLiftActive(account, now);   // routing: end a lift that has run out, as before
+    }
     const bench = this._sessionBenchThreshold(account, now);
 
     // Unified 5h quota is immediate availability. Weekly quota is handled
@@ -3563,7 +3817,7 @@ export class AccountManager {
     // 06:00 UTC. Precedence: weekly_exhausted (below) outranks peak when the weekly
     // reset dominates; here the max() merge with shortTerm means BOTH must clear.
     if (this._peakHardBarred(account, now)) {
-      const { endsAt } = this._peakStateFor(account.provider, now);
+      const { endsAt } = this._peakStateFor(accountFamily(account), now);
       // Only a weekly reset that is ACTUALLY BLOCKING may dominate. providerWkReset is
       // set on every successfully-PROBED provider account — i.e. the steady state, not
       // an exceptional one — so reading it unconditionally made a HEALTHY account at 5%
@@ -3637,12 +3891,11 @@ export class AccountManager {
     // self-clearing block (a sibling completing frees a slot in seconds). HOLD a
     // bounded re-poll rather than error-fasting (Infinity): the symmetric case to a
     // concurrency-capped weekly-critical account, which already holds finite above.
-    const providerCap = this._effectiveProviderCap(account, now);
-    const capFull = providerCap != null && account.inFlight >= providerCap;
+    const capFull = this._capFull(account, now);
     if (account.inFlight >= this.scheduler.safetyMaxActivePerAccount
         || capFull
         || this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) {
-      // Held only by the provider's learned limit (not the safety or global ceilings)?
+      // Held only by the account's learned limit (not the safety or global ceilings)?
       const providerCapOnly = capFull
         && account.inFlight < this.scheduler.safetyMaxActivePerAccount
         && this.getGlobalInFlight() < this.scheduler.safetyMaxGlobalActive;
@@ -3719,7 +3972,10 @@ export class AccountManager {
       // unbenches at its own ramp crossing, often hours before the 5h reset. Without
       // this, util 0.55 over a floor 0.50 that has just rolled tells the client to wait
       // ~5h when the cap releases it at ~2.8h (architect finding 2026-09-24).
-      const crossing = this._capUnbenchAt(account, q.unified5h, 'ses', now);
+      // The crossing counts only while the cap can unbench BELOW the pause point: an
+      // account's own pause point under the cutoff would otherwise be told to retry when
+      // the cap releases it, though its own point still benches it until the reset.
+      const crossing = q.unified5h < this._pausePointFor(account) ? this._capUnbenchAt(account, q.unified5h, 'ses', now) : null;
       const retryAt = crossing ?? (q.unified5hReset || null);
       return { cause: 'session_limit', retryAt, queueable: Boolean(retryAt) };
     }
@@ -3750,6 +4006,10 @@ export class AccountManager {
   // `now` is the injected clock for every time-varying predicate on the selection
   // path (peak tier, sticky escape). Defaults to the real clock; tests pass it.
   _selectNext(requestInfo = {}, excludedIndexes = new Set(), now = Date.now(), placement = null) {
+    return this._withMoves(requestInfo, excludedIndexes, now, () => this._selectNextWithPolicy(requestInfo, excludedIndexes, now, placement));
+  }
+
+  _selectNextWithPolicy(requestInfo, excludedIndexes, now, placement) {
     // Adaptive least-loaded balancing: spread requests across every healthy
     // account immediately, and let live load, quota pressure, and recent errors
     // push traffic away from weaker accounts.
@@ -3758,6 +4018,7 @@ export class AccountManager {
     let bestPriority = Infinity;
     const profile = requestInfo.profile || 'claude';
     const scoringCtx = this._scoringContext();
+    requestInfo._limitTrialPick = null;   // set only by the trial pass below, read once by acquireAccount
     // Per-person link protocol: which accounts a negotiated pin may use on THIS selection
     // (null = a plain pin, today's behaviour; always null with the switch off).
     if (requestInfo.pinEligible) requestInfo.pinSetActive = this._linkPinSet(requestInfo, excludedIndexes, now);
@@ -3791,6 +4052,7 @@ export class AccountManager {
       }
     }
 
+    this.expirePin(now);
     const preferred = this._preferredAccount(profile, excludedIndexes, requestInfo);
     if (preferred) {
       const preferredPasses = [
@@ -3860,6 +4122,7 @@ export class AccountManager {
     for (const weeklyOptions of weeklyPasses) {
       if (placement) placement.candidates.length = 0;
       const ppCands = ppCtx ? [] : null;
+      const orderCands = (this.scheduler.localFirst || this.scheduler.orderedChoice) ? [] : null;
       best = null;
       bestScore = Infinity;
       bestPriority = Infinity;
@@ -3905,6 +4168,7 @@ export class AccountManager {
         }
         if (placement) placement.candidates.push({ account, priority, score });
         if (ppCands) ppCands.push({ account, priority, score, critUnlock });
+        if (orderCands) orderCands.push({ account, priority, score, critUnlock });
         if (priority < bestPriority || (priority === bestPriority && score < bestScore)) {
           bestPriority = priority;
           bestScore = score;
@@ -3985,6 +4249,49 @@ export class AccountManager {
         }
       }
 
+      // MAC BEFORE CLOUD (design 5.2, scheduler.localFirst — off by default): among the
+      // candidates this pass accepted, a local account beats a cloud copy of the same
+      // provider in the same priority tier. Never against the chat's warm holder or the home
+      // return just chose: keeping the chat on its account comes first (design 5, step 1).
+      const keptHere = (holdCand && best === holdCand.account) || (home && requestInfo.returnedHome && best?.name === home.name)
+        || (best && this._holdsRequest(best, requestInfo));
+      // The warm hold let go of its holder (depth ceiling or a release gate): the order step
+      // must not put the chat straight back on it.
+      const holdDeclined = Boolean(holdCand && best !== holdCand.account
+        && (requestInfo.warmHoldCeiling || this._affinityRelease(holdCand.account, holdCand.critUnlock)));
+      const swapTo = (cand, why) => {
+        best = cand.account; bestPriority = cand.priority; bestScore = cand.score;
+        if (cand.critUnlock) bestUnlockMap.set(best.name, cand.critUnlock); else bestUnlockMap.delete(best.name);
+        if (requestInfo.returnedHome && requestInfo.returnedHome.name !== best.name) requestInfo.returnedHome = null;
+        requestInfo._moveWhy = why;
+      };
+      if (orderCands && this.scheduler.localFirst && best?.remote && !keptHere) {
+        const local = orderCands.filter(c => !c.account.remote && accountFamily(c.account) === accountFamily(best) && c.priority === bestPriority)
+          .sort((x, y) => x.score - y.score)[0];
+        if (local) swapTo(local, 'mac-first');
+      }
+
+      // ORDER OF CHOICE (design 5, scheduler.orderedChoice — off by default): inside the chat's
+      // OWN provider, its current account and then this person's own accounts outrank the
+      // provider order. Across providers the table and the mode decide, as without the switch,
+      // so a chat that moved under Anytime is not held on the other provider.
+      if (orderCands && this.scheduler.orderedChoice && best && !(home && requestInfo.returnedHome)) {
+        const origin = this._chatProvider(requestInfo);
+        const key = this._affinityKey(requestInfo);
+        const heldName = key ? this.conversationLastAccount.get(key) : null;
+        const rank = (a) => {
+          if (accountFamily(a) !== origin) return null;
+          if (a.name === heldName) {
+            if (this.identityHealth?.degraded || !requestInfo.affinityKey) return null;
+            return holdDeclined && holdCand?.account?.name === a.name ? null : 0;
+          }
+          if (!a.remote && ppCtx && this.perPerson.routingOwnerOf(a.name) === ppCtx.person) return 1;
+          return null;
+        };
+        const pick = orderCands.map(c => ({ c, r: rank(c.account) })).filter(x => x.r != null).sort((x, y) => (x.r - y.r) || (x.c.score - y.c.score))[0];
+        if (pick && pick.c.account !== best) swapTo(pick.c, 'ordered-choice');
+      }
+
       // PER-PERSON STEP (owner 2026-12-10): a separate step AFTER the loop, the return home
       // and the warm hold, so bestScore keeps its meaning. It only re-orders candidates the
       // loop accepted in this pass (same family and tier): own account with room, then an
@@ -4051,6 +4358,37 @@ export class AccountManager {
       }
     }
 
+    // After both normal passes found no eligible room, try one extra real request.
+    // A one-hop pin can recover on the serving worker but cannot expand its eligible
+    // set or start a speculative trial. A client pin cannot run a trial.
+    const pinned = requestInfo.pinAccount != null;
+    if (this._canRunLimitTrial(requestInfo)) {
+      let trialBest = null;
+      let trialScore = Infinity;
+      let trialPriority = Infinity;
+      for (const account of this.accounts) {
+        if (!this._trialEligible(account, profile, requestInfo, excludedIndexes, now)) continue;
+        const critUnlock = this._criticalUnlock(account, requestInfo, excludedIndexes, null, now);
+        const priority = this._effectivePriority(account, requestInfo, now);
+        const score = this._scoreAccount(account, requestInfo, scoringCtx, critUnlock);
+        if (priority < trialPriority || (priority === trialPriority && score < trialScore)) {
+          trialPriority = priority;
+          trialScore = score;
+          trialBest = account;
+        }
+      }
+      if (trialBest) {
+        this.nextIndex = (trialBest.index + 1) % this.accounts.length;
+        this.currentIndex = trialBest.index;
+        requestInfo._limitTrialPick = trialBest.name;
+        if (pinned) {
+          requestInfo.pinRefusedBusy = false;
+          requestInfo.pinRefusal = null;
+        }
+        return trialBest;
+      }
+    }
+
     // All accounts unavailable — find the one that resets soonest
     let soonestAccount = null;
     let soonestTime = Infinity;
@@ -4058,9 +4396,11 @@ export class AccountManager {
     for (const account of this.accounts) {
       if (!this._matchesRequest(account, profile, requestInfo)) continue;
       if (!account.enabled) continue;
-      // A row at its learned provider limit has no free slot, whatever its reset says.
+      // A row at its learned limit has no free slot, whatever its reset says.
       this._forgetStaleProviderCap(account);
-      if (account.providerCap && account.inFlight >= account.providerCap) continue;
+      if (this._capFull(account) || excludedIndexes.has(account.index)
+        || account.inFlight >= this.scheduler.safetyMaxActivePerAccount
+        || this.getGlobalInFlight() >= this.scheduler.safetyMaxGlobalActive) continue;
       const resetTime = account.rateLimitedUntil
         || account.quota.unified5hReset
         || account.quota.unified7dReset
@@ -4196,7 +4536,20 @@ export class AccountManager {
     return account;
   }
 
-  setRoutingMode(mode, preferredAccount = null) {
+  expirePin(now = Date.now()) {
+    if (this.pinExpiresAt == null || now < this.pinExpiresAt) return false;
+    // Which pin ended, so a caller clears its saved copy only if it is still that pin.
+    this.lastPinEnded = { at: now, account: this.preferredAccountName, expiresAt: this.pinExpiresAt };
+    this.setRoutingMode('automatic');
+    return true;
+  }
+
+  setRoutingMode(mode, preferredAccount = null, expiresAt = null) {
+    this.pinExpiresAt = null;
+    if (mode === 'preferred' && expiresAt != null && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now())) {
+      this.setRoutingMode('automatic');
+      return false;
+    }
     if (mode !== 'preferred') {
       this.routingMode = 'automatic';
       this.preferredAccountName = null;
@@ -4210,6 +4563,7 @@ export class AccountManager {
     }
     this.routingMode = 'preferred';
     this.preferredAccountName = account.name;
+    this.pinExpiresAt = expiresAt;
     this.currentIndex = account.index;
     return true;
   }
@@ -4225,6 +4579,10 @@ export class AccountManager {
       if (!account.remote) this.routingCapacity.markUnavailable(this._localCacheKeys(account)[0]);
     }
     account.enabled = Boolean(enabled);
+    if (!enabled) {
+      this._cancelPendingRefusal(account);
+      account.lastAdaptiveLeaseSeq = null;
+    }
     if (!enabled && account.name === this.preferredAccountName) {
       this.setRoutingMode('automatic');
     }
@@ -4237,13 +4595,382 @@ export class AccountManager {
   }
 
   /** The in-flight depth at which a PINNED request is refused busy (the cloud's only
-   *  hard per-account cap for pinned traffic). One helper for the gate and the export. */
-  _pinBusyLimit(_account) {
-    return 2 * this.scheduler.perAccountConcurrencyTarget;
+   *  hard per-account cap for pinned traffic), before a learned 'off'-mode z.ai cap. With
+   *  adaptive limits it is the account's limit (2x the soft target at the start value). */
+  _pinBusyLimit(account, now = Date.now()) {
+    return this.accountLimit(account, now) ?? 2 * this.scheduler.perAccountConcurrencyTarget;
   }
 
   pinDepthLimit(account, now = Date.now()) {
-    return Math.min(this._pinBusyLimit(account), this._effectiveProviderCap(account, now) ?? Infinity);
+    const pin = this._pinBusyLimit(account, now);
+    return this._limitsAdaptive() ? pin : Math.min(pin, this._effectiveProviderCap(account, now) ?? Infinity);
+  }
+
+  // ── ADAPTIVE PER-ACCOUNT LIMIT (2026-12-20, adaptive-limit.js) ───────────────────
+  /** Wire the live config: `getConfig()` → routing.limits, read again at most once a second. */
+  setLimitsSource(getConfig) {
+    this._limitsSource = typeof getConfig === 'function' ? getConfig : null;
+    this._limitsCache = null;
+  }
+
+  _limitsConfig(now = Date.now()) {
+    const c = this._limitsCache;
+    if (c && now - c.at < LIMITS_CONFIG_TTL_MS && now >= c.at) return c.cfg;
+    const live = this._limitsSource?.();
+    const cfg = sanitizeLimitsConfig(live ?? this.scheduler.limits);
+    this._limitsCache = { at: now, cfg };
+    if (cfg.mode !== 'adaptive') this._cancelPendingRefusals();
+    return cfg;
+  }
+
+  /** routing.limits.mode: 'adaptive' (default) or 'off' (the code before 2026-12-20). */
+  _limitsAdaptive() {
+    return this._limitsConfig().mode === 'adaptive';
+  }
+
+  /** Both Anthropic OAuth and API keys use providers.claude. */
+  _limitFamily(account) {
+    return accountFamily(account);
+  }
+
+  _limitBounds(account) {
+    return limitBounds(this._limitsConfig(), this._limitFamily(account), account.name,
+      this.scheduler.safetyMaxActivePerAccount, this._legacyPinDepth());
+  }
+
+  _limitState(account) {
+    return account.adaptiveLimit ??= newLimitState(Date.now());
+  }
+
+  /** The serving worker owns the learned limit; mirrors read it as pinBusyAt. */
+  accountLimit(account, _now) {
+    if (!account || account.remote || !this._limitsAdaptive()) return null;
+    return currentLimit(account.adaptiveLimit, this._limitBounds(account));
+  }
+
+  _limitGated(account, now = Date.now()) {
+    return limitGated(account.adaptiveLimit, this._limitBounds(account), now);
+  }
+
+  // Legacy targets change pin depth, not the independent warm-hold and room knobs.
+  // Scale those knobs and the soft target only relative to the configured pin depth.
+  _legacyPinDepth() {
+    const depth = 2 * this.scheduler.perAccountConcurrencyTarget;
+    return Number.isFinite(depth) && depth >= 1 ? Math.ceil(depth) : LIMIT_DEFAULTS.start;
+  }
+
+  _limitScale(account) {
+    const limit = this.accountLimit(account);
+    if (limit == null) return 1;
+    return limit / this._legacyPinDepth();
+  }
+
+  /** A number that is `base` at the legacy pin depth and moves in proportion to the limit
+   *  (pin depth, warm-hold ceiling, soft target), nearest integer. Never below 1. */
+  _scaledByLimit(account, base) {
+    const scale = this._limitScale(account);
+    return scale === 1 ? base : Math.max(1, Math.round(base * scale));
+  }
+
+  /** A number that is `base` at the legacy pin depth and moves with the limit, rounded UP:
+   *  the per-person room and the warm hold on a reserve account keep the design's
+   *  ceil(limit x 2/3), where nearest-integer rounding would give 1 at limit 2. */
+  _scaledByLimitCeil(account, base) {
+    const scale = this._limitScale(account);
+    return scale === 1 ? Math.max(1, Math.ceil(base)) : Math.max(1, Math.ceil(base * scale));
+  }
+
+  // The learned depth binds while recovering, in a refused trial's backoff, or for an
+  // hour after a refusal; otherwise only an explicit ceiling constrains admission below
+  // the safety caps.
+  _capFull(account, now = Date.now()) {
+    if (this._limitsAdaptive()) {
+      const limit = this.accountLimit(account);
+      if (limit == null) return false;
+      if (this._limitGated(account, now)) return (account.inFlight || 0) >= limit;
+      const b = this._limitBounds(account);
+      return b.capped && (account.inFlight || 0) >= b.ceiling;
+    }
+    const cap = this._effectiveProviderCap(account, now);
+    return Boolean(cap && account.inFlight >= cap);
+  }
+
+  /** Is this refusal a "too many at once" signal for the account? One rule for every
+   *  family: the server says so explicitly (`limitSignal`), having read what the provider's
+   *  refusal means (a quota wall, a request-shape rejection and an explicit shared throttle
+   *  are not the account's depth). A direct caller is read from the z.ai code / Kimi type. */
+  _limitSignalOf(account, options = {}) {
+    if (typeof options.limitSignal === 'boolean') return options.limitSignal;
+    if (account.type !== 'provider' || (options.status || 429) !== 429 || options.zaiSessionDeadline != null) return false;
+    if (account.provider === 'zai') return ZAI_LIMIT_CODES.has(String(options.providerCode ?? ''));
+    if (account.provider === 'kimi') return KIMI_LIMIT_TYPES.has(String(options.providerErrorType ?? ''));
+    return false;
+  }
+
+  /** A refusal of `account` that may lower its limit (called before the refused lease is
+   *  released, so inFlight still counts it). Once per burst: the refused request was sent
+   *  before the last decrease (lease seq), or, with no lease, the row is still on the
+   *  bench a counted refusal put it on. A trial's own refusal counts a trial failure and
+   *  leaves the limit where it is. */
+  _limitNoteRefusal(account, options, now = Date.now()) {
+    if (account.remote || !this._limitsAdaptive()) return false;
+    if (!this._limitSignalOf(account, options)) return false;
+    const cfg = this._limitsConfig(now);
+    const b = this._limitBounds(account);
+    const s = this._limitState(account);
+    const lease = options.lease;
+    const seq = lease?.seq;
+    // No lease: the bench a counted refusal set marks its burst (the bench runs on real time).
+    const benchNow = Date.now();
+    const sameBurst = seq != null
+      ? seq <= s.burstSeq
+      : Boolean(s.burstUntil && s.burstUntil > benchNow && account.status === 'throttled' && account.rateLimitedUntil > benchNow);
+    const r = applyRefusal(s, b, {
+      inFlight: account.inFlight, factor: cfg.decreaseFactor, now, sameBurst, seq: this._leaseSeq, trialLease: lease,
+    });
+    const code = options.providerCode != null && /^\d{1,8}$/.test(String(options.providerCode)) ? ` code ${options.providerCode}` : '';
+    this._logLimitRefusal(account, b, r, now, account.inFlight, code);
+    return true;
+  }
+
+  _logLimitRefusal(account, b, result, at, depth, detail) {
+    if (result.trialFailed) {
+      const due = trialDueAt(account.adaptiveLimit, b, account.name);
+      console.log(`[Maxpool] Account "${account.name}" limit ${result.from} (trial beyond it refused; next trial in ${Math.round((due - at) / 60_000)} min${detail})`);
+    } else if (result.decreased) {
+      console.log(`[Maxpool] Account "${account.name}" limit ${result.from} → ${result.to} (refused at ${depth} in flight${detail})`);
+    }
+  }
+
+  _isRealInference(lease, outcome) {
+    if (!isInference(lease.requestInfo)) return false;
+    const trace = lease.requestInfo?._service;
+    return Boolean(trace.answer && !trace.rejected && trace.terminal === 'completed' && !trace.denied
+      && !outcome.refusal && !outcome.error && outcome.status >= 200 && outcome.status < 300);
+  }
+
+  _cancelPendingRefusal(account) {
+    const pending = this._pendingRefusals.get(account);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this._pendingRefusals.delete(account);
+  }
+
+  _cancelPendingRefusals() {
+    for (const account of this._pendingRefusals.keys()) this._cancelPendingRefusal(account);
+  }
+
+  _noteSharedPressure(now) {
+    this._claudePressureAt = now;
+    this._cancelPendingRefusals();
+  }
+
+  /** Observe before releasing the lease. The incident log still owns cooldown and
+   * promotion. This path retains only scalar lease observations, never a request. */
+  _observeClaudeRefusal(account, options, now = Date.now()) {
+    if (account.remote || !isClaudeAccount(account)) return;
+    const { fingerprint, deferLearning: observed, lease } = options;
+    const incident = this.ambiguousRateLimits.get(fingerprint);
+    if (!observed || incident?.replies !== 1 || lease?.account !== account || !isInference(lease.requestInfo)
+      || !account.enabled || !this.writerLease || !this._limitsAdaptive()
+      || now - this._claudePressureAt <= AMBIGUOUS_RATE_LIMIT_WINDOW_MS || this.upstreamThrottle.until) {
+      this._cancelPendingRefusal(account);
+      return;
+    }
+    // A competing ambiguous incident makes either explanation unsafe to learn from.
+    for (const other of this.ambiguousRateLimits.values()) {
+      if (other !== incident && now - other.lastAt <= AMBIGUOUS_RATE_LIMIT_WINDOW_MS) {
+        this._cancelPendingRefusals();
+        return;
+      }
+    }
+    const state = account.adaptiveLimit;
+    if (observed.depth < 2 || !Number.isInteger(observed.seq) || observed.seq !== account.lastAdaptiveLeaseSeq
+      || lease.seq > observed.seq || lease.seq <= (state?.burstSeq ?? 0)) return;
+    const trialLease = lease.trial ? { trial: lease.trial, startedAt: lease.startedAt, depthAtStart: lease.depthAtStart } : null;
+    const observation = { incident, at: now, deadline: now + AMBIGUOUS_RATE_LIMIT_WINDOW_MS,
+      depth: observed.depth, seq: observed.seq, state, burstSeq: state?.burstSeq, siblingServed: false, trialLease };
+    observation.timer = this._scheduleObservation(() => this._resolvePendingRefusal(account, observation), AMBIGUOUS_RATE_LIMIT_WINDOW_MS);
+    observation.timer.unref?.();
+    this._pendingRefusals.set(account, observation);
+  }
+
+  _resolvePendingRefusal(account, observation) {
+    if (this._pendingRefusals.get(account) !== observation) return;
+    this._pendingRefusals.delete(account);
+    const now = Date.now();
+    const { incident, at, deadline, depth, seq, state, burstSeq, siblingServed, trialLease } = observation;
+    if (now < deadline || !siblingServed || !this._limitsAdaptive() || !account.enabled || account.remote
+      || !isClaudeAccount(account) || this.accounts[account.index] !== account || account.status === 'error'
+      || account.lastAdaptiveLeaseSeq !== seq || account.adaptiveLimit !== state || state?.burstSeq !== burstSeq
+      || incident.replies !== 1 || this._claudePressureAt >= at) return;
+    const s = this._limitState(account);
+    const b = this._limitBounds(account);
+    const r = applyRefusal(s, b, { inFlight: depth, factor: this._limitsConfig(now).decreaseFactor,
+      now: at, sameBurst: false, seq, trialLease });
+    this._logLimitRefusal(account, b, r, at, depth, '; isolated 429');
+  }
+
+  /** Ordinary answers at the working depth can make a trial eligible sooner. Only a
+   *  completed extra lease promotes, and a newer burst invalidates it.
+   *  Only a real model answer counts: the request's service trace says the inference
+   *  completed (message_stop / a final message / response.completed). An error frame on a
+   *  200 stream, a rerouted refusal, count_tokens, metadata (no trace) and a cancelled or
+   *  cut-off stream never grow a limit or promote a trial. */
+  _limitNoteSuccess(account, lease, outcome = {}) {
+    if (account.remote || !this._limitsAdaptive()) return;
+    if (!account.adaptiveLimit || !this._isRealInference(lease, outcome)) return;
+    const grew = applySuccess(account.adaptiveLimit, this._limitBounds(account), lease, Date.now());
+    if (grew != null) console.log(`[Maxpool] Account "${account.name}" limit ${grew - 1} → ${grew} (trial served)`);
+  }
+
+  // At most one trial in flight per family across the pool. A reservation whose account
+  // holds no lease (removed row, nothing in flight) cannot be live and is dropped.
+  _limitTrialSlotFree(account) {
+    const family = this._limitFamily(account);
+    const held = this._limitTrials.get(family);
+    if (!held) return true;
+    if (this.accounts[held.account.index] === held.account && (held.account.inFlight || 0) > 0) return false;
+    this._limitTrials.delete(family);
+    return true;
+  }
+
+  _limitTrialOpen(account, now = Date.now()) {
+    const s = account.adaptiveLimit;
+    if (!s || account.remote || this._pendingRefusals.has(account) || !this._limitTrialSlotFree(account)) return false;
+    const b = this._limitBounds(account);
+    const limit = currentLimit(s, b);
+    return limitGated(s, b, now) && limit < b.ceiling
+      && now >= trialDueAt(s, b, account.name) && !latencyHold(s, this._limitsConfig().latencyHoldRatio, now);
+  }
+
+  /** Book a trial lease on `account` (the request goes beyond the limit), reserving its
+   *  family's one trial slot in the same synchronous step as the selection. */
+  _limitTrialStart(account, lease) {
+    const s = this._limitState(account);
+    const b = this._limitBounds(account);
+    this._limitTrials.set(this._limitFamily(account), { account, lease });
+    // Only a completed answer or a real concurrency refusal spends the opportunity.
+    // An interrupted trial (including a restart) has no durable outcome.
+    lease.trial = { base: currentLimit(s, b), seq: s.burstSeq };
+    console.log(`[Maxpool] Account "${account.name}" limit ${lease.trial.base}: one trial request beyond it (real demand, no account with room)`);
+  }
+
+  /** The trial lease ended (any outcome): free its family's slot. */
+  _limitTrialEnd(account, lease) {
+    if (!lease?.trial) return;
+    const family = this._limitFamily(account);
+    if (this._limitTrials.get(family)?.lease === lease) this._limitTrials.delete(family);
+  }
+
+  /** The status view of an account's limit (null with mode off and on cloud rows). */
+  limitStatus(account, now = Date.now()) {
+    const limit = this.accountLimit(account, now);
+    if (limit == null) return null;
+    const b = this._limitBounds(account);
+    const s = account.adaptiveLimit;
+    const learned = currentLimit(s, b);
+    const trialHeld = this._limitTrials.get(this._limitFamily(account));
+    return { value: limit, learned, gated: this._limitGated(account, now), start: b.start, floor: b.floor, ceiling: b.ceiling,
+      full: this._capFull(account, now, true),
+      provenLimit: provenLimitOf(s, b), lastRefusalAt: s?.lastRefusalAt ?? null, lastDecreaseAt: s?.lastDecreaseAt ?? null,
+      lastTrialAt: s?.lastTrialAt ?? null, trialFailures: s?.trialFailures ?? 0, trialInFlight: trialHeld?.account === account ? 1 : 0,
+      trialDueAt: !s || learned >= b.ceiling ? null : trialDueAt(s, b, account.name) };
+  }
+
+  exportLimitState() {
+    if (!this._limitsAdaptive()) return {};
+    const out = Object.fromEntries(this._savedLimits);
+    for (const a of this.accounts) {
+      if (a.remote || !a.adaptiveLimit) continue;
+      const state = a.adaptiveLimit;
+      const entry = exportLimit(state, this._limitBounds(a));
+      // Preserve the doubling streak with its own timestamp whether or not a bench is still
+      // running (a restart after the bench ended must not forget it), and the actual bench
+      // deadline while it runs. A parallel quota or unknown refusal can extend that
+      // deadline without being a new concurrency signal.
+      if (a.type === 'provider') {
+        if ((a.providerRateLimitStreak || 0) > 0 && Number.isSafeInteger(a.providerRateLimitAt)) {
+          entry.streak = a.providerRateLimitStreak;
+          entry.streakAt = a.providerRateLimitAt;
+        }
+        if (state.burstUntil != null && a.status === 'throttled' && a.rateLimitedUntil > Date.now()) {
+          entry.benchUntil = a.rateLimitedUntil;
+          entry.burstUntil = state.burstUntil;
+          if (a.zaiBench) entry.zaiBench = { sessionDeadline: a.zaiBench.sessionDeadline, otherUntil: a.zaiBench.otherUntil };
+        }
+      }
+      out[a.name] = entry;
+    }
+    return out;
+  }
+
+  _restoreLimit(row, entry, now) {
+    const state = importLimit(entry, now);
+    if (!state || row.remote || row.inFlight) return;
+    this._cancelPendingRefusal(row);
+    // Boot and takeover read separate snapshots. Order learned limit outcomes and
+    // provider benches independently: quota can extend a bench without teaching depth.
+    const live = row.adaptiveLimit;
+    const limitChangeAt = s => Math.max(s?.lastDecreaseAt ?? -1, s?.lastTrialAt ?? -1, s?.lastTrialRefusedAt ?? -1);
+    const newer = limitChangeAt(live) > limitChangeAt(state);
+    if (row.type !== 'provider') {
+      if (!newer) row.adaptiveLimit = state;
+      return;
+    }
+    const streakAt = Number.isSafeInteger(entry.streakAt) && entry.streakAt <= now + 60_000 ? entry.streakAt : state.lastRefusalAt;
+    const keepLocal = newer && (row.providerRateLimitAt ?? live.lastRefusalAt) > (streakAt ?? -1);
+    if (!keepLocal && streakAt != null) {
+      row.providerRateLimitAt = streakAt;
+      row.providerRateLimitStreak = Math.min(64, Math.max(0, Math.floor(Number(entry.streak) || 0)));
+    }
+    if (state.lastRefusalAt != null && Number.isSafeInteger(entry.benchUntil) && entry.benchUntil > now
+      && entry.benchUntil <= now + 86400_000 && row.status !== 'error') {
+      const localBench = newer && row.status === 'throttled' ? row.rateLimitedUntil : null;
+      row.status = 'throttled';
+      row.lastError = 'rate_limited';
+      row.rateLimitedUntil = Math.max(localBench || 0, entry.benchUntil);
+      if (!newer) state.burstUntil = Number.isSafeInteger(entry.burstUntil) ? Math.min(entry.burstUntil, entry.benchUntil) : entry.benchUntil;
+      if (!keepLocal && row.provider === 'zai' && entry.zaiBench) {
+        const { sessionDeadline, otherUntil } = entry.zaiBench;
+        row.zaiBench = { sessionDeadline: Number.isSafeInteger(sessionDeadline) ? sessionDeadline : null,
+          otherUntil: Number.isSafeInteger(otherUntil) ? otherUntil : null };
+      }
+    }
+    if (newer) {
+      // This worker's own cut is the more recent one: its limit stays, its burst runs to
+      // the bench actually in force (the later of the two, when both snapshots had one).
+      if (row.status === 'throttled' && row.rateLimitedUntil > now) live.burstUntil = row.rateLimitedUntil;
+      return;
+    }
+    row.adaptiveLimit = state;
+  }
+
+  // The outgoing worker's final snapshot supersedes the boot snapshot. Rows
+  // loaded later adopt their saved state in addAccount, before first admission.
+  restoreLimitState(saved, now = Date.now()) {
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
+    for (const [name, entry] of Object.entries(saved)) {
+      const row = this.accounts.find(a => !a.remote && a.name === name);
+      if (row) this._restoreLimit(row, entry, now);
+      else if (importLimit(entry, now)) this._savedLimits.set(name, entry);
+    }
+  }
+
+  /** Sticky busy wait (Mac side, adaptive mode): wait for this busy account only when the
+   *  expected wait for a free slot (average completion time over its parallel slots) is
+   *  shorter than what moving the conversation costs (the measured move penalty plus a
+   *  re-write of the whole prompt on the new account). Unknown numbers keep today's wait. */
+  waitBeatsMove(account, requestInfo = {}) {
+    if (!account || !this._limitsAdaptive()) return true;
+    const limit = account.remote ? account._remotePinLimit : this.pinDepthLimit(account);
+    const remoteAvg = account.remote ? account._remoteLoad?.last15m?.avgMs : null;
+    const avgMs = Number.isFinite(remoteAvg) ? remoteAvg : this._loadSummary(account, 15 * 60_000).avgMs;
+    if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(avgMs)) return true;
+    const cfg = this._limitsConfig();
+    const expectedWaitMs = avgMs / limit;
+    const moveCostMs = cfg.moveBaseMs + cfg.moveColdMsPerKB * ((requestInfo.bodyBytes || 0) / 1024);
+    return expectedWaitMs < moveCostMs;
   }
 
   /** A cloud row NEW placements should skip right now: it just refused busy
@@ -4252,8 +4979,6 @@ export class AccountManager {
   _pinBusyForNew(a, now = Date.now()) {
     if (this._recentlyRefusedBusy(a, now)) return true;
     const depth = this._remoteDepthEstimate(a, now);
-    // One short of the limit, but never below one: at a limit of 1 an idle row (depth 0)
-    // must stay open to new placements, else it gets no new work at all (2026-12-20).
     return Boolean(a.remote && Number.isFinite(a._remotePinLimit) && depth != null
       && depth >= Math.max(1, a._remotePinLimit - 1));
   }
@@ -4347,7 +5072,7 @@ export class AccountManager {
     if (Number.isFinite(limit)) a._remotePinLimit ??= limit;
   }
 
-  _matchesRequest(account, profile, requestInfo = {}) {
+  _matchesRequest(account, profile, requestInfo = {}, { trial = false } = {}) {
     if (this.admissionPaused) return false;
     // EXCLUSIVE ACCOUNT (per-person routing, SC 7): never serves anyone but its person,
     // even when that leaves the request to queue or fail. Off with the switch. A linked
@@ -4395,6 +5120,9 @@ export class AccountManager {
       // unavailable one (rate-limited, cooling, exhausted) matches here and is rejected
       // by the selection loop's _isAvailable, so the refusal reads 'unavailable' and the
       // edge moves at once instead of waiting out its budget on it.
+      // The final trial pass may cross only this depth check. It separately books
+      // the extra lease and checks every other availability gate.
+      if (trial) return true;
       const depthLimit = this.pinDepthLimit(account);
       if ((account.inFlight || 0) >= depthLimit
         && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, ignoreProviderCap: true, model: this._availabilityModel(account, requestInfo) })) {
@@ -4518,6 +5246,47 @@ export class AccountManager {
     });
   }
 
+  /** The install's own move-over table, or null when none is saved (never edited): then the
+   *  mode and the keys g, k, o decide through the code that has always read them, and
+   *  nothing below changes. Cached per scheduler object and re-read when that object is
+   *  replaced (the terminal saves a new scheduler block). */
+  _moveTable() {
+    const s = this.scheduler;
+    const c = this._moveTableCache;
+    if (c && c.s === s && c.raw === s.moveTable && c.mode === s.routingMode && c.keys === _legacyKeyStamp(s)) return c.table;
+    // A saved table is the setting only where it differs from the cells its mode and keys
+    // already produce. Equal cells leave the legacy router in charge, so editing a cell and
+    // putting it back routes exactly as before (the 765 recorded decisions).
+    const saved = readMoveTable(s);
+    const preset = cellsFor({ ...s, moveTable: undefined });
+    const table = saved && preset && !sameCells(saved.cells, preset) ? withEdits(saved, preset) : null;
+    this._moveTableCache = { s, raw: s.moveTable, mode: s.routingMode, keys: _legacyKeyStamp(s), table };
+    return table;
+  }
+
+  /** The provider a chat BELONGS to (its row of the table): the provider that first served
+   *  it, else the one its request names, else Claude. Never the provider it is temporarily on. */
+  _chatProvider(requestInfo = {}) {
+    // A linked pool that sent the pin knows the whole chat: its answer wins on this pool.
+    if (requestInfo.linkOrigin) return requestInfo.linkOrigin;
+    const refusal = this._effectiveIncompatible(requestInfo);
+    if (refusal.incompatible && (refusal.homeProvider === 'zai' || refusal.homeProvider === 'kimi')) return refusal.homeProvider;
+    const key = this._providerConversationKey(requestInfo);
+    const recorded = key && this.conversationOrigin.get(key);
+    if (recorded) return recorded;
+    return this._requestedProvider(requestInfo);
+  }
+
+  /** The provider a request itself names: a real refusal's home, a named provider, a Codex
+   *  profile, else Claude. Never the account that serves it. */
+  _requestedProvider(requestInfo = {}) {
+    const refusal = this._effectiveIncompatible(requestInfo);
+    if (refusal.incompatible && (refusal.homeProvider === 'zai' || refusal.homeProvider === 'kimi')) return refusal.homeProvider;
+    if (requestInfo.onlyProvider) return requestInfo.onlyProvider;
+    if ((requestInfo.profile || '') === 'codex' || requestInfo.nativeCodexClient) return 'codex';
+    return 'claude';
+  }
+
   _crossProviderFallbackPolicy() {
     const p = this.scheduler.crossProviderFallbackPolicy;
     return (p === 'never' || p === 'always') ? p : 'when-exhausted';
@@ -4544,6 +5313,19 @@ export class AccountManager {
   }
 
   _basePriority(account, requestInfo = {}) {
+    const legacy = this._legacyBasePriority(account, requestInfo);
+    const policy = this._movePolicy(account);
+    if (!policy || this._effectiveIncompatible(requestInfo).incompatible) return legacy;
+    const origin = this._chatProvider(requestInfo);
+    const family = accountFamily(account);
+    if (family === origin || !policy.edited.has(`${origin}>${family}`) || policy.cells[origin]?.[family] !== 'anytime') return legacy;
+    // Anytime: the other provider competes with the chat's own provider on score.
+    let own = Infinity;
+    for (const a of this.accounts) if (accountFamily(a) === origin) own = Math.min(own, this._legacyBasePriority(a, requestInfo));
+    return Number.isFinite(own) ? Math.min(legacy, own) : legacy;
+  }
+
+  _legacyBasePriority(account, requestInfo = {}) {
     const base = Number.isFinite(account.priority) ? account.priority : 0;
     const mode = this.scheduler.routingMode;
     const incompatible = this._effectiveIncompatible(requestInfo).incompatible;
@@ -4584,7 +5366,7 @@ export class AccountManager {
     return true;
   }
 
-  // Legacy shim — the TUI routing screen still cycles this. Maps to the new mode.
+  // Legacy shim: nothing in src calls it any more. Maps to the new mode.
   setCrossProviderFallbackPolicy(policy) {
     if (!['never', 'when-exhausted', 'always'].includes(policy)) return false;
     this.scheduler.crossProviderFallbackPolicy = policy;
@@ -4614,16 +5396,6 @@ export class AccountManager {
     const per = this.scheduler.providers?.[providerKey]?.claudeFallback;
     const valid = new Set(['never', 'when-exhausted', 'always']);
     return valid.has(per) ? per : this._crossProviderFallbackPolicy();
-  }
-
-  setClaudeFallbackForProvider(providerKey, policy) {
-    const valid = new Set(['never', 'when-exhausted', 'always']);
-    if (!providerKey || !valid.has(policy)) return false;
-    const providers = { ...(this.scheduler.providers || {}) };
-    providers[providerKey] = { ...(providers[providerKey] || {}), claudeFallback: policy };
-    this.scheduler.providers = providers;
-    this._peakCache = null;   // provider settings changed → peak memo is stale (MINOR 10)
-    return true;
   }
 
   /** Peak settings setter (TUI + config writes). Validates, spread-preserves sibling
@@ -4666,9 +5438,13 @@ export class AccountManager {
   peakSummary(now = Date.now()) {
     const providers = {};
     for (const a of this.accounts) {
-      if (a.type !== 'provider' || providers[a.provider]) continue;
-      const { inPeak, endsAt, settings } = this._peakStateFor(a.provider, now);
-      providers[a.provider] = { inPeak, endsAt, cap: settings.cap, depreference: settings.depreference };
+      const family = accountFamily(a);
+      if (providers[family]) continue;
+      const { inPeak, endsAt, settings } = this._peakStateFor(family, now);
+      // GLM and Kimi are always listed, as before; Claude and ChatGPT only once a peak window
+      // is set for them (design 2.3), so the status of an install without one is unchanged.
+      if (a.type !== 'provider' && !settings.windows.length) continue;
+      providers[family] = { inPeak, endsAt, cap: settings.cap, depreference: settings.depreference };
     }
     return { providers };
   }
@@ -4729,7 +5505,7 @@ export class AccountManager {
    *  plan / weeklyAbsent) FAILS OPEN: unknown must never mean over-cap. Provider-only,
    *  like every peak predicate — OAuth accounts have no peak concept. */
   _peakWeeklyUtilization(account) {
-    const wk = account?.quota?.providerWk;
+    const wk = account?.type === 'provider' ? account?.quota?.providerWk : account?.quota?.unified7d;
     return wk != null ? clamp01(wk) : null;
   }
 
@@ -4748,18 +5524,19 @@ export class AccountManager {
    *  Utilization is irrelevant — zero means zero. The ONLY peak predicate that gates
    *  ELIGIBILITY (_isAvailable); everything else is ranking. */
   _peakHardBarred(account, now = Date.now()) {
-    if (account?.type !== 'provider') return false;
-    const { inPeak, settings } = this._peakStateFor(account.provider, now);
+    if (!account) return false;
+    const { inPeak, settings } = this._peakStateFor(accountFamily(account), now);
     return inPeak && settings.cap === 0;
   }
 
   /** 0 = unaffected · 1 = peak, de-preferred · 2 = peak + over the soft cap.
-   *  OAuth accounts are 0 always (no peak concept). A provider with no window is 0
-   *  always (Kimi by default — SC5). The cap is independent of depreference: turning
-   *  depreference off must not disable the cap (both knobs exist, D7). */
+   *  Keyed by the account's family (design 2.3: a peak rule for any provider). A family
+   *  with no window is 0 always: Claude, ChatGPT and Kimi by default (SC5). The cap is
+   *  independent of depreference: turning depreference off must not disable the cap
+   *  (both knobs exist, D7). */
   _peakTier(account, now = Date.now()) {
-    if (account?.type !== 'provider') return 0;
-    const { inPeak, settings } = this._peakStateFor(account.provider, now);
+    if (!account) return 0;
+    const { inPeak, settings } = this._peakStateFor(accountFamily(account), now);
     if (!inPeak) return 0;
     if (this._peakCapExceeded(account, settings)) return 2;
     return settings.depreference ? 1 : 0;
@@ -4767,7 +5544,23 @@ export class AccountManager {
 
   _isRequestCompatible(account, profile, requestInfo = {}) {
     const family = accountFamily(account);
-    const pinnedFamily = this.pinnedSessionProvider(requestInfo);
+    const table = this._movePolicy(account);
+    // An edited cell decides this move; every other move follows the mode and keys as before.
+    let opened = false;
+    if (table) {
+      const refused = this._effectiveIncompatible(requestInfo);
+      const unknownHome = refused.incompatible && !refused.homeProvider && account.type === 'provider';
+      const decision = this._moveDecision(table, family, requestInfo);
+      if (decision === 'deny' && !unknownHome) {
+        // A table refusal is about this chat, never the row: a linked pool must not cool it.
+        // A pool that named the chat's provider reads 'table' (this chat, this time); an older
+        // one only knows 'ineligible'.
+        if (requestInfo.pinAccount != null && account.name === requestInfo.pinAccount) requestInfo.pinRefusal ??= requestInfo.linkOrigin ? 'table' : 'ineligible';
+        return false;
+      }
+      opened = decision === 'allow';
+    }
+    const pinnedFamily = opened ? null : this.pinnedSessionProvider(requestInfo);
     const only = pinnedFamily === 'codex' ? pinnedFamily : requestInfo.onlyProvider || (requestInfo.pinAccount ? null : pinnedFamily);
     if (only && family !== only) return false;
     if (family === 'codex') {
@@ -4823,11 +5616,12 @@ export class AccountManager {
       // allowed even under 'never' (that reliable direction is governed separately
       // from the Claude→provider policy).
       if (account.type !== 'provider' && account.type !== 'pool') return false;
-      if (policy === 'never' && homeProvider && account.provider !== homeProvider
+      if (!opened && policy === 'never' && homeProvider && account.provider !== homeProvider
         && this.scheduler.providerCrossFallback === false) return false;
       return true;
     }
 
+    if (opened) return true;
     // Compatible session — includes Kimi and GLM-without-server-tools, whose regular
     // tool_use ids pass Anthropic's loose validation, AND ordinary Claude sessions.
     // Under the new routing modes, providers are eligible whenever the mode allows
@@ -4847,10 +5641,99 @@ export class AccountManager {
     return true;
   }
 
+  /** The edited table that decides moves to this row, or null when none does and the mode
+   *  and the keys g, k, o decide. A local row follows this pool's table. A cloud row follows
+   *  the serving pool's table when that pool reports an edited one; otherwise it follows this
+   *  pool's MODE AND KEYS, never this pool's table. Validated on read; cached per status object. */
+  _movePolicy(account) {
+    if (!account.remote) return this._moveTable();
+    // A mirror follows the serving pool's table only when that pool's own router would apply
+    // one: it reports `mode: custom` exactly then (routing-settings.js: whenever a saved table
+    // is edited). A pool with no edited table leaves its rows to this pool's rules, as before
+    // the move-over table existed.
+    const status = account.remote.link?.status;
+    if (!status || typeof status !== 'object') return null;
+    this._reportedPolicies ??= new WeakMap();
+    if (!this._reportedPolicies.has(status)) {
+      // `custom` is the serving pool's own word that ITS router applies this table
+      // (routing-settings.js), so every cell of it is the rule for its rows here. This pool
+      // does not re-derive "which cells are edits": the other pool may edit against a starting
+      // table this pool cannot see (a new install's default), and a cell it set to Never would
+      // then be missed (council, final round 2026-12-22).
+      const r = readReportedSettings(status);
+      const t = r?.mode?.value === 'custom' ? r.moveTable : null;
+      this._reportedPolicies.set(status, t ? withEdits(t, null) : null);
+    }
+    return this._reportedPolicies.get(status);
+  }
+
+  // Scope the availability snapshot to ONE synchronous selector/oracle call.
+  // In particular a retry can have different exclusions, and queue polls see
+  // newly freed slots. A scan only looks at own-family candidates, so does not
+  // depend on whether any cross-family destination has room.
+  _withMoves(ri, excluded, now, run) {
+    if (!this._moveTable() && !this.accounts.some(a => a.remote && this._movePolicy(a))) return run();
+    const previous = this._moveScan;
+    this._moveScan = { ri, excluded, now, origin: this._chatProvider(ri) };
+    try { return run(); } finally { this._moveScan = previous; }
+  }
+
+  /** What an edited table says about moving this chat to `family`: 'legacy' when the cell
+   *  is not edited (the mode and keys decide, through their own code), else 'allow' or
+   *  'deny'. Inside one provider the table says nothing. */
+  _moveDecision(table, family, ri) {
+    const scan = this._moveScan?.ri === ri ? this._moveScan : null;
+    const origin = scan?.origin ?? this._chatProvider(ri);
+    if (origin === family || !table.edited.has(`${origin}>${family}`)) return 'legacy';
+    return this._moveAllowed(table, family, ri, scan, origin) ? 'allow' : 'deny';
+  }
+
+  /** The cell's answer for a chat of `origin`, a different provider; `scan` is the selection
+   *  this question belongs to, or null outside one. Asked by _moveDecision only. */
+  _moveAllowed(table, family, ri, scan, origin) {
+    const cell = cellOf(table.cells, origin, family);
+    if (cell !== 'when-out') return cell === 'anytime';
+    if (!scan || scan.checking) return true; // shape-only queries outside selection
+    if (scan.room == null) {
+      scan.checking = true;
+      try {
+        // A linked pin names a destination, not the complete inventory of its
+        // origin. Check that inventory without permitting a different pin.
+        const probe = ri.pinAccount == null ? ri : { ...ri, pinAccount: null, pinSetActive: null, queueAdmitted: true };
+        scan.room = this.accounts.some(a => accountFamily(a) === origin && !scan.excluded.has(a.index)
+          && !(ri.pinAccount != null && a.remote)
+          && this._matchesRequest(a, ri.profile || 'claude', probe)
+          && !this._recentlyRefusedBusy(a, scan.now)
+          && (ri.pinAccount == null || (a.inFlight || 0) < this.pinDepthLimit(a, scan.now))
+          // A provider kept for last resort (weekly critical) counts as out, as the mode
+          // ladders always treated it: its first pass admits healthy and reserve rows only.
+          && this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false,
+            model: this._availabilityModel(a, ri), now: scan.now }));
+      } finally { scan.checking = false; }
+    }
+    return !scan.room;
+  }
+
   rememberMessageRoute(id, provider, model) {
     if (!['codex', 'zai', 'kimi'].includes(provider) || typeof id !== 'string' || id.length > 300
       || typeof model !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,100}$/i.test(model)) return;
     lruSet(this.recentMessageRoutes, id, { provider, model });
+  }
+
+  /** A request only a Claude account can answer, such as Claude Code's connector list
+   *  (GET /v1/mcp_servers): GLM and Kimi return 404 for it. It goes to a Claude account
+   *  whenever one can take it now; with none, it routes as before.
+   *  It is not a chat turn: it claims no account for its person, never binds a chat, nor
+   *  touches the binding of one whose home or current account is another provider's (a chat
+   *  waiting out GLM's peak on Claude). A pin, a named provider and the terminal's profile
+   *  still win. */
+  preferClaudeEndpoint(requestInfo) {
+    if (!CLAUDE_ONLY_PATH.test(requestInfo.path || '') || requestInfo.pinAccount != null || requestInfo.onlyProvider) return;
+    const bound = this._sessionBinding(requestInfo.sessionKey);
+    const onClaude = (name) => this.accounts.some(a => a.name === name && accountFamily(a) === 'claude');
+    const sessionKey = bound && onClaude(bound.homeName) && onClaude(bound.currentName) ? requestInfo.sessionKey : null;
+    if (!this.hasAvailableRoute({ ...requestInfo, sessionKey, onlyProvider: 'claude' })) return;
+    Object.assign(requestInfo, { sessionKey, onlyProvider: 'claude', claudeEndpoint: true });
   }
 
   _noteRequestPolicy(requestInfo = {}) {
@@ -5007,7 +5890,8 @@ export class AccountManager {
    *  per-model count. The number
    *  feeds decideClaudeWithReason's hold gate (opts.peersWithRoom), so it must be
    *  computed LIVE from current account state — the hold re-evaluates every sweep.
-   *  Conservative per peer: only a probe-FRESH (≤ CLAIM_FRESH_MS) reading counts,
+   *  Conservative per peer: only a FRESH (≤ CLAIM_FRESH_MS) reading counts — the usage
+   *  check's, or for Claude the one a live reply carried (_peerReadingFresh),
    *  every disqualifier means "cannot confirm room" (claim, never hold on a guess):
    *   - serves the SAME traffic (red-team r3 #4, r4 #5): counted PER routing profile
    *     self serves, by the router's own _matchesProfile, and the THINNEST profile
@@ -5091,14 +5975,20 @@ export class AccountManager {
       // same gates as a local row. Its cooldown is the cloud's, copied separately.
       if (p.remote && p.remoteCooldownUntil && p.remoteCooldownUntil > now) continue;
       const q = p.quota || {};
-      // Probe-fresh only: a peer whose reading predates this sweep's decision is
-      // unknown capacity, and unknown capacity must not hold a claim.
-      const readingAt = family === 'codex' ? q.codexWeeklyReadingAt : q.lastProbeOkAt;
-      const fresh = readingAt != null && now - readingAt <= CLAIM_FRESH_MS;
-      if (!fresh) continue;
       const wkCeiling = this._effectiveCap(p, 'wk', now) ?? 1;
       if (!roomLeft(q.unified7d, wkCeiling, POLICY.holdPeerWeeklyRoom)) continue;
-      if (!(family === 'codex' && q.codexFiveHourAbsent === true)
+      // A peer whose provider reports no five-hour window has no session limit to keep
+      // room under, so its weekly alone decides. Codex: codexFiveHourAbsent. Claude:
+      // fiveHourAbsent with no 5h reading on record (measured 2026-12-21: Anthropic's
+      // headers and usage read carry the weekly window only). Without the Claude half no
+      // Claude peer ever counted, and every banked reset was spent at the weekly wall.
+      const noSessionLimit = family === 'codex'
+        ? q.codexFiveHourAbsent === true
+        : q.fiveHourAbsent === true && q.unified5h == null;
+      // Fresh only: a peer nobody has measured lately is unknown capacity, and unknown
+      // capacity must not hold a claim.
+      if (!this._peerReadingFresh(q, family, noSessionLimit, now)) continue;
+      if (!noSessionLimit
         && !roomLeft(q.unified5h, this._sessionBenchThreshold(p, now), POLICY.holdPeerSessionRoom)) continue;
       if (family === 'codex' && Object.values(q.codexScopedFiveHour || {}).some(e => e && !roomLeft(e.utilization, 1, POLICY.holdPeerSessionRoom))) continue;
       const buckets = Object.values(q.scopedWeekly || {}).filter(e => e && e.isActive !== false);
@@ -5110,6 +6000,23 @@ export class AccountManager {
     if (!selfProfiles.length) return 0;
     return Math.min(...selfProfiles.map(pr =>
       new Set(roomy.filter(({ p }) => family === 'codex' || this._matchesProfile(p, pr)).map(({ key }) => key)).size));
+  }
+
+  /** Is a peer's room reading recent enough to hold a claim on? The usage check's own
+   *  reading (≤ CLAIM_FRESH_MS) always was. A Claude reply carries the same weekly number,
+   *  so a peer serving right now is measured by its replies while its check is behind
+   *  (2026-12-22: the shared usage endpoint answered 429, checks came 7–8 minutes apart,
+   *  and a reset was spent while four accounts with room were serving). Its five-hour
+   *  number must come from a reply too when the account has that window, and the last
+   *  check must be within POLICY.holdPeerProbeMaxMs: only the check reads per-model
+   *  buckets. */
+  _peerReadingFresh(q, family, noSessionLimit, now) {
+    const within = (at, ms) => Number.isFinite(at) && now - at <= ms;
+    if (family === 'codex') return within(q.codexWeeklyReadingAt, CLAIM_FRESH_MS);
+    if (within(q.lastProbeOkAt, CLAIM_FRESH_MS)) return true;
+    return within(q.weeklyHeaderAt, CLAIM_FRESH_MS)
+      && (noSessionLimit || within(q.fiveHourReadAt, CLAIM_FRESH_MS))
+      && within(q.lastProbeOkAt, POLICY.holdPeerProbeMaxMs);
   }
 
   // ── R7 hold register (red-team r2 #1/#2) ──────────────────────────────────
@@ -5245,9 +6152,9 @@ export class AccountManager {
     // An UNLOCKED critical account is the lowest-headroom tier of all — it gets the
     // same tight target as reserve (red team finding A: inheriting the looser
     // per-account target removed the anti-dogpile cap exactly where quota is lowest).
-    const concTarget = (weeklyState === 'reserve' || (weeklyState === 'critical' && criticalUnlock))
+    const concTarget = this._softTarget(account, (weeklyState === 'reserve' || (weeklyState === 'critical' && criticalUnlock))
       ? this.scheduler.reserveConcurrencyTarget
-      : this.scheduler.perAccountConcurrencyTarget;
+      : this.scheduler.perAccountConcurrencyTarget);
     // FAST-REFILL (2026-08-29): carries the discount for the same reason as the
     // linear term — at live weights every account sits past D, so the marginal
     // in-flight price IS capPenalty; discounting one without the other changes
@@ -5408,6 +6315,11 @@ export class AccountManager {
     // at the first deliverable payload.
     const providerKey = accountFamily(account);
     const providerKeyForConversation = this._providerConversationKey(requestInfo);
+    // The provider the chat BELONGS to (design 3.1), recorded once from the request itself,
+    // never from the account that served it: a detour does not change it.
+    if (providerKeyForConversation && !this.conversationOrigin.has(providerKeyForConversation)) {
+      lruSet(this.conversationOrigin, providerKeyForConversation, this._requestedProvider(requestInfo));
+    }
     if (providerKeyForConversation && !this.conversationProvider.has(providerKeyForConversation)) {
       lruSet(this.conversationProvider, providerKeyForConversation, providerKey);
     }
@@ -5703,11 +6615,21 @@ export class AccountManager {
   }
 
   /** Warm-hold in-flight ceiling for `account`: the reserve knob when reserve/unlocked-critical
-   *  tightening applies, else the normal knob. Invalid values (non-finite, < 1) fall back to 6 / 4. */
+   *  tightening applies, else the normal knob. Invalid values (non-finite, < 1) fall back to 6 / 4.
+   *  With adaptive limits the knob is the value at the start limit and moves with the limit
+   *  (6 / 4 at the defaults: the limit, and two thirds of it on a reserve holder). */
   _warmHoldMaxInFlight(account, criticalUnlock) {
     const tight = this._reserveTightening(account, criticalUnlock) < 1;
     const v = Number(tight ? this.scheduler.claudeWarmHoldReserveMaxInFlight : this.scheduler.claudeWarmHoldMaxInFlight);
-    return Number.isFinite(v) && v >= 1 ? Math.floor(v) : (tight ? 4 : 6);
+    const base = Number.isFinite(v) && v >= 1 ? Math.floor(v) : (tight ? 4 : 6);
+    // Reserve: ceil(limit x 2/3), like per-person room (a limit of 2 holds to 2, not 1).
+    return tight ? this._scaledByLimitCeil(account, base) : this._scaledByLimit(account, base);
+  }
+
+  /** The soft per-account in-flight target D (capPenalty bites past it): `base` at the
+   *  start limit, moving with the account's adaptive limit (3 at 6: half the limit). */
+  _softTarget(account, base) {
+    return this._scaledByLimit(account, base);
   }
 
   /** Multiplier (<= 1) on the anti-dogpile depth allowance: a reserve (or unlocked-critical)
@@ -5736,7 +6658,14 @@ export class AccountManager {
     if (!this._matchesRequest(last, requestInfo.profile || 'claude', requestInfo)) return 'released:not-eligible';
     const unlock = weeklyOptions.allowWeeklyCritical ? null : this._criticalUnlock(last, requestInfo, excludedIndexes, null, now);
     const avail = { ...weeklyOptions, allowWeeklyCritical: weeklyOptions.allowWeeklyCritical || !!unlock, model: this._availabilityModel(last, requestInfo), now };
-    if (!this._isAvailable(last, avail)) return `released:unavailable(${this._unavailableCause(last, now)})`;
+    if (!this._isAvailable(last, avail)) {
+      if (this._capFull(last, now) && this._isAvailable(last, { ...avail, ignoreProviderCap: true })) {
+        const ceiling = this._warmHoldMaxInFlight(last, unlock);
+        if (isClaudeAccount(last) && last.inFlight >= ceiling) return `released:hold-ceiling(inflight=${last.inFlight + 1}/${ceiling})`;
+        return 'released:unavailable(in-flight-cap)';
+      }
+      return `released:unavailable(${this._unavailableCause(last, now)})`;
+    }
     const gate = this._affinityRelease(last, unlock);
     if (gate) return `released:${gate}`;
     if (this._effectivePriority(last, requestInfo, now) > this._effectivePriority(best, requestInfo, now)) return 'released:priority-tier';
@@ -6047,7 +6976,7 @@ export class AccountManager {
   }
 
   /**
-   * Overflow cost for a weekly-RESERVE account (util 0.85-0.95). 0 for every other
+   * Overflow cost for a weekly-RESERVE account (util 0.85-0.95; GLM 0.85-1). 0 for every other
    * tier — normal/soft aren't softened, and critical/exhausted are hard-benched by the
    * pass gate (never made cheaper here). This is what lets a reserve account be eligible
    * in the FIRST selection pass yet still rank below healthy accounts: floor keeps it
@@ -6123,9 +7052,9 @@ export class AccountManager {
       if (excludedIndexes.has(a.index)) continue;
       if (!this._matchesRequest(a, profile, requestInfo)) continue;
       if (!this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false, model: this._availabilityModel(a, requestInfo), now })) continue;
-      const target = this._weeklyRawState(a) === 'reserve'
+      const target = this._softTarget(a, this._weeklyRawState(a) === 'reserve'
         ? this.scheduler.reserveConcurrencyTarget
-        : this.scheduler.perAccountConcurrencyTarget;
+        : this.scheduler.perAccountConcurrencyTarget);
       if (a.activeWeight + 1 > target) continue;   // at/over cap — cannot take more
       n++;
     }
@@ -6207,9 +7136,22 @@ export class AccountManager {
     return 1 - disc * (1 - ses / Math.max(1e-6, fade));
   }
 
+  /** GLM SPENDS ITS WHOLE WEEK (owner 2026-12-23): what is left at the weekly reset is lost,
+   *  and as last resort an account sat idle from the critical band while requests went to
+   *  Claude or Codex. So it stays `reserve` to 100%. Only a z.ai plan with a weekly reading. */
+  _spendsWholeWeek(account) {
+    return account.provider === 'zai' && account.quota?.providerWk != null;
+  }
+
   _reserveCost(account, now = Date.now(), weeklyState = this._weeklyRawState(account)) {
     if (weeklyState !== 'reserve') return 0;
     const q = account.quota;
+    // Close to its reset such an account keeps the drain-first price of the critical unlock,
+    // never dearer than an ordinary reserve account.
+    if (this._spendsWholeWeek(account) && q.providerWk >= this._bandsFor(account).critical) {
+      const pre = this._preresetUnlock(account, now);
+      if (pre) return Math.min(this.scheduler.reserveFloorCost, this._criticalCost(account, now, pre, 'critical'));
+    }
     const util = clamp01(q.unified7d);
     const band = clamp01(
       (util - this.scheduler.weeklyReserveThreshold)
@@ -6233,15 +7175,16 @@ export class AccountManager {
     return this.scheduler.recoveryRampWeight * (1 - age / this.scheduler.recoveryRampMs);
   }
 
-  _weeklyState(account) {
-    const rawState = this._weeklyRawState(account);
+  _weeklyState(account, now = Date.now(), { peek = false } = {}) {
+    const rawState = peek ? this._weeklyTier(account, now) : this._weeklyRawState(account, now);
     if (rawState === 'unknown' || rawState === 'exhausted' || rawState === 'capped') return rawState;
-    if (this._weeklyRefilledByLift(account)) return rawState;
+    if (this._weeklyRefilledByLift(account, now)) return rawState;
 
+    const bands = this._bandsFor(account);
     const pressure = Math.max(clamp01(account.quota.unified7d ?? 0), this._effectiveWeeklyUsage(account));
-    if (pressure >= this.scheduler.weeklyCriticalThreshold) return 'critical';
-    if (pressure >= this.scheduler.weeklyReserveThreshold) return 'reserve';
-    if (pressure >= this.scheduler.weeklySoftThreshold) return 'soft';
+    if (pressure >= bands.critical) return 'critical';
+    if (pressure >= bands.reserve) return 'reserve';
+    if (pressure >= bands.soft) return 'soft';
     return 'normal';
   }
 
@@ -6257,13 +7200,14 @@ export class AccountManager {
   _isAccountWideRejected(account) {
     const q = account?.quota || {};
     if (q.unifiedStatus !== 'rejected') return false;
-    const floor = this.scheduler.weeklyExhaustedThreshold;
+    const floor = this._bandsFor(account).exhausted;
     return (Number.isFinite(q.unified5h) && q.unified5h >= floor)
       || (Number.isFinite(q.unified7d) && q.unified7d >= floor);
   }
 
   _weeklyRawState(account, now = Date.now()) {
     this._clearExpiredQuotas(account);
+    this.capLiftActive(account, now);   // routing: end a lift that has run out, as before
     return this._weeklyTier(account, now);
   }
 
@@ -6272,6 +7216,7 @@ export class AccountManager {
    *  mid-render (the "exhausted" status word must never disagree with routing). */
   _weeklyTier(account, now = Date.now()) {
     const q = account.quota;
+    const bands = this._bandsFor(account);
     if (this._isAccountWideRejected(account)) return 'exhausted';
 
     // Provider accounts (GLM/Kimi) carry their quota in providerSes/providerWk, NOT
@@ -6292,10 +7237,10 @@ export class AccountManager {
       const used = wkUsed != null ? wkUsed : (sesUsed ?? 0);
       // C3 CAP LIFT (provider twin): a lifted z.ai account tiers `normal` below
       // the wall so it can climb to the 0.90 card wall instead of being stranded
-      // in reserve/critical by its own cap.
-      if (this.capLiftActive(account, now)) {
+      // in reserve/critical by its own cap. Read-only: a display asks this too.
+      if (this.capLiftActive(account, now, { peek: true })) {
         const ceil = this._capLiftCeiling(account, 'wk', now);
-        if ((ceil == null && used < this.scheduler.weeklyExhaustedThreshold) || (ceil != null && used < ceil)) return 'normal';
+        if ((ceil == null && used < bands.exhausted) || (ceil != null && used < ceil)) return 'normal';
       }
       // USAGE CAP — checked FIRST, before every tier: a reservation is owner intent
       // and outranks both the tier ladder and the upstream verdict. There is no
@@ -6305,10 +7250,10 @@ export class AccountManager {
       // the 5h reading is real consumption against it.
       const capUsed = Math.max(sesUsed ?? 0, wkUsed ?? 0);
       if (this._capped(account, capUsed, 'wk', now)) return 'capped';
-      if (used >= this.scheduler.weeklyExhaustedThreshold) return 'exhausted';
-      if (used >= this.scheduler.weeklyCriticalThreshold) return 'critical';
-      if (used >= this.scheduler.weeklyReserveThreshold) return 'reserve';
-      if (used >= this.scheduler.weeklySoftThreshold) return 'soft';
+      if (used >= bands.exhausted) return 'exhausted';
+      if (used >= bands.critical && !this._spendsWholeWeek(account)) return 'critical';
+      if (used >= bands.reserve) return 'reserve';
+      if (used >= bands.soft) return 'soft';
       return 'normal';
     }
 
@@ -6320,9 +7265,9 @@ export class AccountManager {
     // last-resort-only, so it never reaches the 100% claim point. Below the wall
     // (100%, or the give-back ceiling cap+drop) a lifted account tiers as
     // `normal`, at ordinary share; above the ceiling the ordinary logic applies.
-    if (this.capLiftActive(account, now)) {
+    if (this.capLiftActive(account, now, { peek: true })) {
       const ceil = this._capLiftCeiling(account, 'wk', now);
-      if (ceil == null && used < this.scheduler.weeklyExhaustedThreshold) return 'normal';
+      if (ceil == null && used < bands.exhausted) return 'normal';
       if (ceil != null && used < ceil) return 'normal';
     }
     // NEVER bench on utilization alone while the upstream explicitly says the account is
@@ -6342,23 +7287,24 @@ export class AccountManager {
     // for (measured: this exact shape sat at unified7d=1.00 'allowed_warning').
     if (this._capped(account, used, 'wk', now)) return 'capped';
     const upstreamAllows = typeof q.unifiedStatus === 'string' && q.unifiedStatus.startsWith('allowed');
-    if (used >= this.scheduler.weeklyExhaustedThreshold && !upstreamAllows) return 'exhausted';
-    if (used >= this.scheduler.weeklyCriticalThreshold) return 'critical';
-    if (used >= this.scheduler.weeklyReserveThreshold) return 'reserve';
-    if (used >= this.scheduler.weeklySoftThreshold) return 'soft';
+    if (used >= bands.exhausted && !upstreamAllows) return 'exhausted';
+    if (used >= bands.critical) return 'critical';
+    if (used >= bands.reserve) return 'reserve';
+    if (used >= bands.soft) return 'soft';
     return 'normal';
   }
 
-  _weeklyPaceState(account, now = Date.now()) {
+  _weeklyPaceState(account, now = Date.now(), { peek = false } = {}) {
     // Provider quota lives in separate fields — see _weeklyRawState.
-    if (account.type === 'provider') return this._weeklyRawState(account, now);
+    if (account.type === 'provider') return peek ? this._weeklyTier(account, now) : this._weeklyRawState(account, now);
     if (account.quota.unified7d == null) return 'unknown';
-    if (this._weeklyRefilledByLift(account, now)) return this._weeklyRawState(account, now);
+    if (this._weeklyRefilledByLift(account, now)) return peek ? this._weeklyTier(account, now) : this._weeklyRawState(account, now);
     const effective = this._effectiveWeeklyUsage(account);
-    if (effective >= this.scheduler.weeklyExhaustedThreshold) return 'exhausted';
-    if (effective >= this.scheduler.weeklyCriticalThreshold) return 'critical';
-    if (effective >= this.scheduler.weeklyReserveThreshold) return 'reserve';
-    if (effective >= this.scheduler.weeklySoftThreshold) return 'soft';
+    const bands = this._bandsFor(account);
+    if (effective >= bands.exhausted) return 'exhausted';
+    if (effective >= bands.critical) return 'critical';
+    if (effective >= bands.reserve) return 'reserve';
+    if (effective >= bands.soft) return 'soft';
     return 'normal';
   }
 
@@ -6398,6 +7344,7 @@ export class AccountManager {
         q.unified5hReset = usage.fiveHour.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.fiveHour.resetAt);
       }
+      this._noteFiveHourReading(account, Date.now(), usage.fiveHour.utilization);
     }
     if (usage.sevenDay) {
       if (usage.sevenDay.utilization != null) q.unified7d = clamp01(usage.sevenDay.utilization);
@@ -6420,6 +7367,10 @@ export class AccountManager {
     // caps — either one claiming "uncapped" would mislabel a capped account as having no
     // weekly limit, which is the exact wrong direction (it reads as free capacity).
     if (!usage.error && usage.weeklyAbsent !== undefined) q.weeklyAbsent = Boolean(usage.weeklyAbsent);
+    // Same rule for the five-hour window. fetchUsage leaves the flag undefined when the
+    // answer is ambiguous (old response shape, or a limit kind this build does not know).
+    if (!usage.error && usage.fiveHourAbsent !== undefined) q.fiveHourAbsent = Boolean(usage.fiveHourAbsent);
+    if (!usage.error && Array.isArray(usage.limitKinds)) q.usageLimitKinds = usage.limitKinds;
     // Per-model weekly sub-limits (Fable, Opus, ...). Replace wholesale with the
     // fresh probe set so a family that dropped out of the response doesn't linger
     // stale; expiry on reset is a backstop for the between-probe window. EXCEPTION:
@@ -6527,13 +7478,17 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account) return;
     this._noteAccountResponse(account);
-    if (sentAt < (account.codexQuotaSentAt || 0)) return;
+    // This reply's own quota write sets its baseline on EVERY path: a header older than
+    // another reply's (the guard below is about the quota write only) and one with no quota
+    // headers still mark the moment this reply started. A fresh header sets it after its own
+    // write, so the reply's own reading is where it starts, never a reading during it.
+    if (sentAt < (account.codexQuotaSentAt || 0)) { this._noteFiveHourReading(account); return; }
     const parsed = parseCodexQuota(headers);
     const activeLimit = parseCodexActiveLimit(headers);
     if (model && activeLimit) {
       account.quota.codexLimitByModel = { ...account.quota.codexLimitByModel, [model]: activeLimit };
     }
-    if (!Object.keys(parsed).length) return;
+    if (!Object.keys(parsed).length) { this._noteFiveHourReading(account); return; }
     account.quota.lastHeaderQuotaAt = Date.now();
     const window = (utilization, resetAt) => utilization == null ? null : { utilization, resetAt };
     this.applyCodexUsageData(accountIndex, {
@@ -6542,6 +7497,7 @@ export class AccountManager {
       modelBuckets: parsed.modelBuckets,
       modelFiveHourBuckets: parsed.modelFiveHourBuckets,
     }, { sentAt, partial: true });
+    this._noteFiveHourReading(account);   // a reply with no 5-hour meter: baseline only
   }
 
   /**
@@ -6793,6 +7749,8 @@ export class AccountManager {
         q.providerSesReset = usage.ses.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.ses.resetAt);
       }
+      // A window already redeemed stores no reading, whatever the probe carried.
+      this._noteFiveHourReading(account, Date.now(), q.providerSes == null ? undefined : usage.ses.utilization);
     }
     if (usage.wk) {
       if (sameZaiWindow(q.zaiWeekRedeemedUntil, usage.wk.resetAt)) q.providerWk = null;
@@ -6845,6 +7803,64 @@ export class AccountManager {
     account.usage.lastUsed = new Date().toISOString();
   }
 
+  /** Called by every writer that stores a 5-hour utilization. Stamps the reading's own time
+   *  whenever the writer received a 5-hour number (the same number again included: the stamp
+   *  says when the number was last measured), and hands each live reply on the account its
+   *  baseline: the first reading its own response applied, taken after its first upstream
+   *  byte (design stage 6). */
+  _noteFiveHourReading(account, when = Date.now(), received) {
+    const q = account.quota;
+    // Every reading a writer received is a reading, the same number again included: the
+    // stamp says when the account's 5-hour number was last MEASURED, which is what a
+    // reading's age and a reply's own baseline mean. `received` is the value the writer
+    // got; absent means "no 5-hour meter in it", which moves nothing.
+    if (Number.isFinite(received)) q.fiveHourReadAt = when;
+    const live = this._quotaObsLeases?.get(account);
+    if (!live) return;
+    const reading = fiveHourReading(account);
+    for (const lease of live) {
+      const firstByteAt = lease.requestInfo?._firstUpstreamByteAt;
+      if (!(Number.isFinite(firstByteAt) && firstByteAt !== lease.quotaObsFirstByteBefore)) continue;
+      this.quotaObservations.setBaseline(lease.quotaObs, reading, firstByteAt);
+    }
+  }
+
+  /**
+   * Did this Anthropic answer carry a five-hour window? Reads header NAMES only.
+   * - a 5h utilization header, or a refusal Anthropic attributes to the five-hour
+   *   window (representative claim), means the window exists;
+   * - utilization headers for the weekly only (7d, or a per-model 7d_*) mean
+   *   Anthropic reported no five-hour window for this account;
+   * - any other window name is one this build does not know: leave the flag as it
+   *   was and log the name once, so a renamed window is never read as "absent".
+   */
+  _noteFiveHourWindow(account, headers) {
+    const q = account.quota;
+    const windows = [];
+    for (const key of Object.keys(headers || {})) {
+      const m = /^anthropic-ratelimit-unified-(.+)-utilization$/.exec(key.toLowerCase());
+      if (m) windows.push(m[1]);
+    }
+    const claim = String(headers?.['anthropic-ratelimit-unified-representative-claim'] || '').toLowerCase();
+    if (windows.length) q.unifiedWindowsSeen = [...new Set(windows)].sort();
+    if (windows.includes('5h') || claim.includes('five_hour')) {
+      q.fiveHourAbsent = false;
+      return;
+    }
+    if (!windows.length) return;
+    const unknown = windows.filter(w => w !== '7d' && !w.startsWith('7d_'));
+    if (unknown.length) {
+      this._unknownWindowsLogged ??= new Set();
+      for (const w of unknown) {
+        if (this._unknownWindowsLogged.has(w)) continue;
+        this._unknownWindowsLogged.add(w);
+        console.log(`[Maxpool] Anthropic reported a usage window this build does not know: "${w}"`);
+      }
+      return;
+    }
+    q.fiveHourAbsent = true;
+  }
+
   /**
    * Update an account's quota tracking from upstream response headers.
    */
@@ -6873,11 +7889,17 @@ export class AccountManager {
     if (!isNaN(u7d)) {
       account.quota.unified7dRaw = u7d;
       account.quota.unified7d = clamp01(u7d);
+      account.quota.weeklyHeaderAt = Date.now();
     }
+
+    this._noteFiveHourWindow(account, headers);
 
     const r5h = headers['anthropic-ratelimit-unified-5h-reset'];
     const r7d = headers['anthropic-ratelimit-unified-7d-reset'];
     if (r5h) account.quota.unified5hReset = parseResetHeader(r5h);
+    // A reply's own quota write, header or not: stamps the reading it carried and sets the
+    // baseline of the reply it belongs to (GLM and Kimi replies carry no 5-hour header).
+    this._noteFiveHourReading(account, Date.now(), isNaN(u5h) ? undefined : clamp01(u5h));
     if (r7d) {
       account.quota.unified7dReset = parseResetHeader(r7d);
       this.observeRoutingQuota(account, 'wk', { utilization: u7d, resetAt: account.quota.unified7dReset });
@@ -6978,12 +8000,13 @@ export class AccountManager {
    *  accrual is far behind now) means maxpool was down for part of that cycle, so the
    *  cycle is no longer a truthful capacity observation — flag it partial (B2/SC6).
    *  It still displays; it is excluded from averages. */
-  restoreCapacityState(payload, now = Date.now(), downtimeMs = null) {
+  restoreCapacityState(payload, now = Date.now(), downtimeMs = null, { pending = null } = {}) {
     // Preserve the test seam across the ledger swap (fromSerialized returns a fresh
     // instance; without this the zero-floor harness override dies on any restore).
     const floorOverride = this.capacity?._readFloorOverride ?? null;
     this.capacity = CapacityLedger.fromSerialized(payload);
     this.capacity._readFloorOverride = floorOverride;
+    this._bindCapacityIdentity({ pending });
     // Partial is keyed on MAXPOOL'S OWN downtime, NEVER on the account's last request:
     // an account parked >10min mid-cycle is normal fleet rotation, and keying on its
     // last request discarded valid observations on every reload (red-team F3). The
@@ -7107,6 +8130,218 @@ export class AccountManager {
     return mergeCycles(local, remote);
   }
 
+  /** A shared quota needs every contributor: each local ledger name (a row, an alias, or a
+   *  mirror's pre-migration name), each linked pool, and the windows still open in any of
+   *  them. Reports only; placement keeps capacityHistory as it was. */
+  capacityReportHistory(a, window) {
+    const group = this.capacityGroupOf(a);
+    const length = WINDOW_MS_BY_KIND[window];
+    const localNames = new Set(this.accounts.filter(x => !x.remote).map(x => x.name));
+    const sources = [], held = [], seen = new Set();
+    let cutoff = -Infinity;
+    // Each window is this identity's ('mine'), provably another account's ('foreign': left
+    // out, it never shared this quota), or of unknown owner ('unknown': it may have, so
+    // an overlapping window elsewhere is withheld).
+    const add = (member, cycles, limit, owner, open) => {
+      if (Array.isArray(cycles)) {
+        // Either the ledger or the link can omit older windows. Apply a full
+        // source's boundary to all contributors, not just the laptop.
+        if (cycles.length >= limit) {
+          const keys = cycles.map(cycleKey).filter(Number.isFinite);
+          if (keys.length) cutoff = Math.max(cutoff, Math.min(...keys) - MERGE_TOLERANCE_MS);
+        }
+        const owned = [];
+        for (const c of cycles) {
+          const who = owner(c);
+          if (who === 'foreign') continue;
+          // A ledger window saved before refill stamps still carries its readings: mark
+          // the refill on the report's copy, so a merge never pairs two tanks.
+          if (who === 'mine') owned.push(member.remote ? c : { ...c, ...refillFields(c) });
+          // A window on the older token axis is use of the same quota that cannot be paired.
+          if (who !== 'mine' || c.axis !== 'all') held.push({ member, cycle: c, unproven: who !== 'mine' && c.axis === 'all' });
+        }
+        sources.push({ member, owned });
+      }
+      // A window still open in this source over the same span is use of that quota the
+      // report cannot see yet.
+      // A late first request leaves startedAt after the window began: the vendor's
+      // window start, when known, bounds the span so it never reaches into the next one.
+      const from = Number.isFinite(open?.windowStartedAt) ? open.windowStartedAt : open?.startedAt;
+      if (open?.tokensSoFar > 0 && Number.isFinite(from) && owner(open) !== 'foreign') {
+        held.push({ member, cycle: { startedAt: from, endedAt: from + length }, unproven: false });
+      }
+    };
+    for (const x of group) {
+      if (this.supersededMirror(x)) continue;
+      if (!x.remote) {
+        if (seen.has(x.name)) continue;
+        seen.add(x.name);
+        add(x, this.capacity.closedCycles(x.name, window), MAX_CYCLES_PER_WINDOW,
+          this._reportOwner(x, x.name), this.capacity.openCycle(x.name, window));
+        continue;
+      }
+      const proven = this.reportIdentityKnown(x);
+      add(x, x.remoteCycles?.[window], Math.min(MAX_CYCLES_PER_WINDOW, CAPACITY_EXPORT_LIMIT[window]),
+        c => c.owned === true && proven ? 'mine' : 'unknown', x.remoteOpen?.[window]);
+      // Placement also reads this ledger under a mirror's pre-migration name, left by the
+      // laptop account that moved to the pool. A name held now by another local account is
+      // that account's ledger, not this one's. Otherwise a window is this identity's only
+      // when its owner stamp, or the identity its name was bound to, is this mirror's own.
+      const old = x.remote.remoteName;
+      if (!old || localNames.has(old) || seen.has(old)) continue;
+      seen.add(old);
+      add({ legacy: old }, this.capacity.closedCycles(old, window), MAX_CYCLES_PER_WINDOW,
+        this._reportOwner(x, old), this.capacity.openCycle(old, window));
+    }
+    // The same window, or any span the two share beyond the merge tolerance.
+    const overlaps = (w, c) => Math.abs(cycleKey(w) - cycleKey(c)) <= MERGE_TOLERANCE_MS
+      || (w.startedAt < c.endedAt - MERGE_TOLERANCE_MS && c.startedAt < w.endedAt - MERGE_TOLERANCE_MS);
+    let local = [], remote = [], withheld = held.some(h => h.unproven);
+    for (const { member, owned } of sources) {
+      const usable = owned.filter(c => {
+        if (c.axis !== 'all') return true;
+        if (cycleKey(c) >= cutoff && !held.some(h => h.member !== member && overlaps(h.cycle, c))) return true;
+        withheld = true;
+        return false;
+      });
+      if (member.remote) remote = mergeCycles(remote, usable);
+      else local = mergeCycles(local, usable);
+    }
+    return { history: mergeCycles(local, remote), withheld, unproven: held.some(h => h.unproven) };
+  }
+
+  /** One read-only ownership rule for history, open windows and link exports.
+   *  A bare login can already belong to a workspace no longer in the account list. */
+  _reportOwner(x, name, { exporting = false } = {}) {
+    const provider = cacheProvider(x);
+    const id = this.capacityIdentity(x) || (!x.remote && x.type === 'apikey' && credentialFp(x.credential));
+    const uuid = x.remote ? x.remoteUuid : x.accountUuid;
+    const known = new Set();
+    let org;
+    if (x.type === 'oauth' && uuid) {
+      const orgs = this._capacityOrgs(provider, uuid, { report: true });
+      org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
+      const bare = `uuid:${uuid}`;
+      // The receiver sees only the row's explicit organization, not this pool's
+      // other aliases. Never certify a workspace using evidence absent on the wire.
+      if (exporting && !x.organizationUuid && (orgs.size || org)) return () => 'unknown';
+      // Usage saved without a workspace is never credited to one learned later: a name
+      // can pass between logins, and a single binding cannot tell them apart. It counts
+      // only while no workspace is known for this user anywhere here, and only under a
+      // name whose first holder was this workspace-less login.
+      if (!org && !orgs.size && this.capacity.identityOf(name) === JSON.stringify([provider, bare])) known.add(bare);
+      if (org) {
+        known.add(`${bare}:${org}`);
+        const native = nativeCodexOwnerIdentity({ provider: x.provider, codexAuth: 'native', accountUuid: uuid, codexAccountId: org });
+        if (native) known.add(native);
+      }
+    } else if (id) known.add(id);
+    const classify = stamp => {
+      if (!id || typeof stamp !== 'string') return 'unknown';
+      let pair;
+      try { pair = JSON.parse(stamp); } catch { return 'unknown'; }
+      if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => typeof v === 'string' && v)) return 'unknown';
+      const [family, key] = pair;
+      if (family !== provider) return 'foreign';
+      if (known.has(key)) return 'mine';
+      if (uuid && key.startsWith('unknown-organization:')) {
+        const user = key.slice('unknown-organization:'.length);
+        return user && user !== uuid ? 'foreign' : 'unknown';
+      }
+      if (uuid && key.startsWith('uuid:')) {
+        const parts = key.split(':');
+        if (parts.length > 3 || !parts[1]) return 'unknown';
+        if (parts[1] !== uuid || (org && parts[2] && parts[2] !== org)) return 'foreign';
+      }
+      return 'unknown';
+    };
+    return c => {
+      const primary = c.owner === undefined ? this.capacity.identityOf(name) : c.owner;
+      const owners = [primary, ...(c.otherOwners || [])].map(classify);
+      if (owners.every(who => who === 'foreign')) return 'foreign';
+      return owners.every(who => who === 'mine') ? 'mine' : 'unknown';
+    };
+  }
+
+  /** A mirror the link no longer reports because the same login's slot now arrives with a
+   *  workspace it lacked before (an upstream login that learned its workspace). That is one
+   *  account, so the earlier copy is superseded and a report reads only the enabled one; its
+   *  stale snapshot would otherwise outvote the verified copy until a restart. It requires
+   *  the same login: a slot name reused for ANOTHER login leaves the retired account's mirror
+   *  its own last snapshot, which still counts. A link that is down disables every mirror of
+   *  that link at once, so none counts as superseded then. */
+  supersededMirror(x) {
+    if (!x?.remote || x.enabled !== false || x.remoteOrganizationUuid) return false;
+    const id = this.capacityIdentity(x);
+    return Boolean(id) && this.accounts.some(y => y !== x && y.remote && y.enabled !== false
+      && y.remote.linkName === x.remote.linkName && y.remote.remoteName === x.remote.remoteName
+      && y.provider === x.provider && this.capacityGroupOf(y).includes(x) && this.capacityIdentity(y) !== id);
+  }
+
+  // Neither local nor linked metadata can identify a workspace by elimination.
+  reportIdentityKnown(x) {
+    if (x.type !== 'oauth') return true;
+    const user = x.remote ? x.remoteUuid : x.accountUuid;
+    const org = x.remote ? x.remoteOrganizationUuid : x.organizationUuid || x.codexAccountId;
+    return !user || !!org || this._capacityOrgs(cacheProvider(x), user, { report: true }).size === 0;
+  }
+
+  _capacityOrgs(provider, uuid, { report = false } = {}) {
+    return new Set(this.accounts.filter(a => cacheProvider(a) === provider && (a.remoteUuid || a.accountUuid) === uuid)
+      .map(a => a.remoteOrganizationUuid || a.organizationUuid || (report && !a.remote && a.codexAccountId)).filter(Boolean));
+  }
+
+  /** Whether every identity that added tokens to a window is this row's. A window from
+   *  before stamps belongs to the identity bound to its name (bound once, at the first
+   *  boot or accrual after this change). A name alone is never identity evidence. */
+  capacityOwnedBy(account, cycle, name = account.name) {
+    return this._reportOwner(account, name)(cycle) === 'mine';
+  }
+
+  /** History saved before owner stamps belongs to the account configured under each
+   *  name when it is first bound. A name reused for ANOTHER KIND of account before that
+   *  binding cannot take it; the same kind under the same name cannot be told apart. */
+  _bindCapacityIdentity({ pending = null } = {}) {
+    const holder = name => this.accounts.find(x => !x.remote && x.name === name);
+    // A record created from now on belongs to the account holding its name.
+    this.capacity.identityFor = name => {
+      const a = holder(name);
+      return a ? this._capacityBinding(a) : null;
+    };
+    for (const name of this.capacity.accounts()) {
+      const a = holder(name);
+      // The kind is recorded once per name, on the ledger, and survives a restart.
+      // A configured kind outranks the holder at the first boot after an upgrade.
+      const kind = this.capacity.kindExpectedFor(name) ?? pending?.get(name) ?? (a ? cacheProvider(a) : null);
+      if (kind) this.capacity.expectKind(name, kind);
+      // Only a holder of that kind may bind the name now. A record whose name nobody
+      // holds or expects stays unattributed for good, so a later account with that name
+      // cannot inherit its windows. A name held by an account whose identity is not
+      // known yet, by another kind of account, or only expected from the config, waits.
+      const fits = a && cacheProvider(a) === this.capacity.kindExpectedFor(name);
+      const identity = fits ? this._capacityBinding(a) : null;
+      this.capacity.bindIdentity(name, identity || (kind ? null : 'unattributed'));
+    }
+  }
+
+
+  bindWaitingCapacityName(name) {
+    if (this.capacity.identityOf(name) != null || !this.capacity.kindExpectedFor(name)) return;
+    const a = this.accounts.find(x => !x.remote && x.name === name);
+    if (a && cacheProvider(a) === this.capacity.kindExpectedFor(name)) {
+      this.capacity.bindIdentity(name, this._capacityBinding(a));
+    }
+  }
+
+  _capacityBinding(account) {
+    const id = nativeCodexOwnerIdentity(account) || accountIdentity(account)
+      || (account.type === 'apikey' && credentialFp(account.credential));
+    if (!id) return null;
+    // Record the actual login even when its workspace is ambiguous. Otherwise a
+    // later restore could fill a missing binding from an unrelated workspace.
+    return JSON.stringify([cacheProvider(account), id]);
+  }
+
   /** Where an account's measurements live: 'cloud' | 'laptop' | 'both' (ledgers with
    *  activity in the last 14 days, else where the live row routes). */
   capacityWhere(a, now = Date.now()) {
@@ -7118,8 +8353,6 @@ export class AccountManager {
       if (x.remote) {
         const rc = x.remoteCycles || {};
         if ([...(rc.ses || []), ...(rc.wk || [])].some(c => c.endedAt >= cutoff)) cloud = true;
-        const n = x.remote.remoteName || x.name;
-        if (this._ledgerActiveSince(n, cutoff)) laptop = true;
       } else if (this._ledgerActiveSince(x.name, cutoff)) laptop = true;
     }
     if (hasMirror) cloud = true;           // the live row routes through the cloud
@@ -7163,13 +8396,11 @@ export class AccountManager {
       const { primary, group, id } = g;
       const localRow = group.find(x => !x.remote);
       const withPrice = [primary, ...group].find(x => x && this.monthlyPriceFor(x) != null) || primary;
-      const withPlan = [primary, ...group].find(x => x && !x.remote && x.plan) || null;
       rows.push({
         index: primary.index, group: group.map(x => x.index), unresolved: !id,
         displayName: (localRow || primary).name.replace(/ ☁$/, ''),
         where: this.capacityWhere(primary),
         priceAccount: withPrice,
-        plan: withPlan ? sanitizePlan(withPlan.plan) : (localRow && isClaudeOAuthAccount(localRow) ? DEFAULT_CLAUDE_PLAN : null),
       });
     }
     return rows;
@@ -7191,23 +8422,24 @@ export class AccountManager {
     // window + day buckets (the 7d volume) are the real signals for such accounts.
     const windows = account.type === 'provider' && account.quota?.weeklyAbsent
       ? ['ses'] : ['ses', 'wk'];
-    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, account.remote ? false : this._localCacheKeys(account)[0]);
+    if (!account.remote) this.bindWaitingCapacityName(account.name);
+    // Placement may infer a cache bucket from another login. A measured window
+    // must use this login's own stamp, never that inferred workspace.
+    const cache = account.remote ? false : this._localCacheKeys(account)[0];
+    const owner = !account.remote && account.type === 'oauth' ? cacheOwnerKey(account) : cache;
+    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, cache, owner);
   }
 
-  _localCacheKeys(account) {
+  _localCacheKeys(account, { readOnly = false } = {}) {
     const key = cacheOwnerKey(account);
     if (account.type !== 'oauth' || !account.accountUuid || nativeCodexOwnerIdentity(account)) return [key];
     // The account/organization pair is often learned after the first request.
     // Scope the original observations once, only when one organization qualifies.
-    const orgs = new Set();
-    for (const a of this.accounts) {
-      if (cacheProvider(a) !== cacheProvider(account) || (a.remoteUuid || a.accountUuid) !== account.accountUuid) continue;
-      const org = a.remoteOrganizationUuid || a.organizationUuid;
-      if (org) orgs.add(org);
-    }
+    const orgs = this._capacityOrgs(cacheProvider(account), account.accountUuid);
     const bare = cacheOwnerKey({ ...account, organizationUuid: null });
     const single = orgs.size === 1 ? cacheOwnerKey({ ...account, organizationUuid: [...orgs][0] }) : null;
-    const assigned = this.capacity.assignCacheOwner(bare, single);
+    // A display read can project the same result without assigning the cache.
+    const assigned = readOnly ? (this.capacity.assignedCacheOwner(bare) || single) : this.capacity.assignCacheOwner(bare, single);
     const primary = account.organizationUuid ? key : single || (assigned
       ? JSON.stringify([cacheProvider(account), 'unknown-organization:' + account.accountUuid]) : bare);
     return assigned === primary ? [primary, bare] : [primary];
@@ -7222,7 +8454,7 @@ export class AccountManager {
       const stale = now - snapshot.asOf > STATUS_STALE_DOWN_MS;
       return account._remoteCacheOffline || stale ? { ...snapshot, offline: true } : snapshot;
     }
-    const observations = this._localCacheKeys(account).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
+    const observations = this._localCacheKeys(account, { readOnly: true }).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
     if (observations.length <= 1) return observations[0] || null;
     return { ...combineCacheWindows(observations), source: observations.at(-1).source };
   }
@@ -7240,7 +8472,7 @@ export class AccountManager {
     };
     for (const account of this.accounts) {
       if (account.remote) continue;
-      for (const key of this._localCacheKeys(account)) represented.add(key);
+      for (const key of this._localCacheKeys(account, { readOnly: true })) represented.add(key);
       add(cacheProvider(account), this._ownerCacheWindows(account, now));
     }
     // Keep unassigned organizations and removed accounts in the holder's total.
@@ -7456,6 +8688,7 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account) return;
     const retryAfter = clampRetryAfterSeconds(retryAfterSeconds);
+    this._observeClaudeRefusal(account, options);
 
     // Model-scoped rate-limit: a per-model weekly cap (e.g. Fable) rejected this
     // request while the account's UNIFIED quota is healthy. Record ONLY the scoped
@@ -7496,6 +8729,9 @@ export class AccountManager {
     // Parallel responses can arrive after this very window was reset. A stale
     // refusal must neither bench the reopened account nor replace a newer block.
     if (zai && sameZaiWindow(sessionDeadline, account.quota?.zaiSessionRedeemedUntil)) return;
+    // ADAPTIVE LIMIT: a "too many at once" refusal lowers this account's
+    // limit, once per burst. Read before the bench below, which the burst test looks at.
+    const limitRefusal = this._limitNoteRefusal(account, options);
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
@@ -7503,7 +8739,7 @@ export class AccountManager {
       // fewer leases as siblings finish, not evidence of a lower concurrency limit.
       // A different cooldown (403 or quota) does not identify a refusal burst.
       const sameBurst = account.providerCapBurstUntil > now && account.rateLimitedUntil > now;
-      const learnCap = zai && sessionDeadline == null && retryAfter < 30 * 60 && !sameBurst;
+      const learnCap = !this._limitsAdaptive() && zai && sessionDeadline == null && retryAfter < 30 * 60 && !sameBurst;
       if (account.status === 'throttled' && account.rateLimitedUntil > now) {
         benchSeconds = Math.max(retryAfter, Math.ceil((account.rateLimitedUntil - now) / 1000));
       } else {
@@ -7527,6 +8763,8 @@ export class AccountManager {
     if (zai && !(account.status === 'throttled' && account.rateLimitedUntil > Date.now())) account.zaiBench = null;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (benchSeconds * 1000);
+    // A counted refusal's bench marks its burst (the burst test of a caller with no lease).
+    if (limitRefusal) account.adaptiveLimit.burstUntil = account.rateLimitedUntil;
     // Same deadline, same block: a successful in-flight reset clears the burst.
     if (zai && !sameZaiWindow(sessionDeadline, account.zaiBench?.sessionDeadline)) {
       const previous = account.zaiBench;
@@ -7622,6 +8860,9 @@ export class AccountManager {
   markProvisionalUpstreamFailure(accountIndex, status, fingerprint, retryAfterSeconds = 10) {
     const account = this.accounts[accountIndex];
     if (!account) return;
+    // A 529 (or an explicit shared 429) is the provider's overload, never one account's
+    // depth: it cools the account as before and ends every deferred observation.
+    this._noteSharedPressure(Date.now());
     const retryAfter = Math.min(clampRetryAfterSeconds(retryAfterSeconds), 30);
     account.provisionalUpstreamUntil = Math.max(
       account.provisionalUpstreamUntil || 0,
@@ -7834,6 +9075,8 @@ export class AccountManager {
     if (!account || account.type !== 'oauth') return;
 
     const target = { ...account };
+    this._cancelPendingRefusal(account);
+    account.lastAdaptiveLeaseSeq = null;
     account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
     account.expiresAt = expiresAt;
@@ -7884,6 +9127,7 @@ export class AccountManager {
       capMode: _capMode(acctData.capMode, _sanitizeCap(acctData.capUtilization, acctData.name, true), acctData.name),
       capCeiling: _sanitizeCap(acctData.capCeiling, acctData.name, true),
       capRampStart: _sanitizeRampStart(acctData.capRampStart, acctData.name),
+      sessionThreshold: sessionThresholdOf(acctData),
       enabled: acctData.enabled !== false,
       refreshToken: acctData.refreshToken || null,
       expiresAt: acctData.expiresAt || null,
@@ -7915,6 +9159,11 @@ export class AccountManager {
       // is never "warming". Lets a just-added account draw load without a reload.
       addedAt: Date.now(),
     });
+    this.bindWaitingCapacityName(acctData.name);
+    if (this._savedLimits.has(acctData.name)) {
+      this._restoreLimit(this.accounts[index], this._savedLimits.get(acctData.name), Date.now());
+      this._savedLimits.delete(acctData.name);
+    }
     return index;
   }
 
@@ -7926,6 +9175,10 @@ export class AccountManager {
     const nextCredential = acctData.accessToken || acctData.authToken || acctData.apiKey || account.credential;
     const nextUpstream = acctData.upstream || account.upstream;
     const changed = nextCredential !== account.credential || nextUpstream !== account.upstream;
+    if (changed) {
+      this._cancelPendingRefusal(account);
+      account.lastAdaptiveLeaseSeq = null;
+    }
 
     account.type = acctData.type || account.type;
     account.provider = acctData.provider || account.provider;
@@ -7951,6 +9204,9 @@ export class AccountManager {
       account.capUtilization = _sanitizeCap(acctData.capUtilization, account.name);
       account.capMode = _capMode(acctData.capMode ?? account.capMode, account.capUtilization, account.name);
     }
+    // The account's own 5-hour pause point, by the same guard: config load and the restore
+    // path carry it (null = none); the header path omits it and never clears it.
+    if (acctData.sessionThreshold !== undefined) account.sessionThreshold = sessionThresholdOf(acctData);
     if (account.status === 'error' && changed) {
       account.status = 'active';
       account.lastError = null;
@@ -7958,6 +9214,7 @@ export class AccountManager {
       account.consecutiveFailures = 0;
       account.refreshDead = false;
     }
+    this.bindWaitingCapacityName(account.name);
     return idx;
   }
 
@@ -7992,6 +9249,8 @@ export class AccountManager {
         // the restart AND the next `cc all` header re-send (the upsert guard).
         capUtilization: a.capUtilization ?? null,
         capMode: a.capMode ?? null,
+        // And the account's own 5-hour pause point (null = the pool default).
+        sessionThreshold: a.sessionThreshold ?? null,
       }));
   }
 
@@ -8081,6 +9340,9 @@ export class AccountManager {
         // An explicitly-disabled provider in config stays benched across restarts —
         // a second GLM account you keep configured but off (a teammate's, a spare).
         enabled: entry.enabled !== false,
+        // Config is the source of truth for a config provider's own pause point: an entry
+        // without one (or with an invalid one) is set back to the pool default.
+        sessionThreshold: sessionThresholdOf(entry),
       });
       if (!entry.token) {
         const a = this.accounts.find(a => a.name === entry.name);
@@ -8107,6 +9369,8 @@ export class AccountManager {
         modelMap: a.modelMap,
         model: a.model,
         enabled: a.enabled !== false,
+        // Carried so adding ONE provider (which reloads this whole list) keeps the others'.
+        ...(a.sessionThreshold != null ? { sessionThreshold: a.sessionThreshold } : {}),
         ...(a.secretName ? { secretName: a.secretName } : {}),
       }));
   }
@@ -8134,6 +9398,7 @@ export class AccountManager {
     if (index < 0 || index >= this.accounts.length) return;
     const removed = this.accounts[index];
     if (removed.inFlight > 0) return false;
+    this._cancelPendingRefusal(removed);
     const removedName = removed.name;
     // A later account under the same name must start clean (finding 10). Mirrors
     // never claimed, so only local rows carry claim state.
@@ -8479,10 +9744,15 @@ export class AccountManager {
       { const cd = ra.cooldownUntil ? Date.parse(ra.cooldownUntil) : NaN; a.remoteCooldownUntil = Number.isFinite(cd) ? cd : null; }
       a.lastError = ra.lastError || null;
       a.rateLimitedUntil = ra.rateLimitedUntil ? Date.parse(ra.rateLimitedUntil) : null;
-      a.capUtilization = ra.capUtilization ?? null;
-      a.capMode = ra.capMode ?? a.capMode;
-      a.capCeiling = ra.capCeiling ?? a.capCeiling;
-      a.capRampStart = ra.capRampStart ?? a.capRampStart;
+      // The account's own limits as the cloud that owns it holds them, validated (design 4.3:
+      // a Mac holds no value of its own for a cloud account). A field an older cloud does not
+      // send (ceiling, ramp, pause point) stays unset, which is what it was before.
+      const owned = readCloudAccountLimits(ra);
+      a.capUtilization = owned.capUtilization;
+      a.capMode = owned.capMode;
+      a.capCeiling = owned.capCeiling;
+      a.capRampStart = owned.capRampStart;
+      a.sessionThreshold = owned.sessionThreshold;
       a.addedAt = null;                        // H3: mirrors never count as "warming"
       // B1/B2 (2026-11-10): one shared normalizeRemoteResets for the mirror row AND
       // the benched-twin overlay — an OLDER cloud omits `eligible`/new fields; a
@@ -8835,6 +10105,12 @@ export class AccountManager {
 
   getStatus() {
     const now = Date.now();
+    const pinOver = this.pinExpiresAt != null && now >= this.pinExpiresAt;
+    const ownership = new Map();
+    const owns = (a, c) => {
+      if (!ownership.has(a)) ownership.set(a, this._reportOwner(a, a.name, { exporting: true }));
+      return ownership.get(a)(c) === 'mine';
+    };
     return {
       // Owner-only means a linked pool never re-exports an upstream total.
       ownedProviderCache: this._ownedProviderCache(now),
@@ -8867,12 +10143,16 @@ export class AccountManager {
       efficiency: { last15m: this.efficiencyOverall('last15m', now), last1h: this.efficiencyOverall('last1h', now), last24h: this.efficiency24h(now) },
       clientOutcomes: { last15m: this.clientOutcomeSummary(15 * 60_000, now), last1h: this.clientOutcomeSummary(60 * 60_000, now) },
       switchThreshold: this.switchThreshold,
+      // 5-hour readings at dispatch and during replies on this pool's own accounts (design
+      // stage 6): counts per provider family over the last 24 h, no identifiers.
+      quotaObservations: this.quotaObservations.summary(now),
       // Every routing setting with where its value came from, so a linked Mac can show the
       // cloud's values as `cloud` instead of guessing (routing-settings stage 1).
       routingSettings: this.routingSettings(),
       routing: {
-        mode: this.routingMode,
-        preferredAccount: this.preferredAccountName,
+        mode: pinOver ? 'automatic' : this.routingMode,
+        preferredAccount: pinOver ? null : this.preferredAccountName,
+        ...(this.pinExpiresAt != null && !pinOver ? { pinExpiresAt: this.pinExpiresAt } : {}),
         crossProviderFallbackPolicy: this._crossProviderFallbackPolicy(),
       },
       accounts: this.accounts.map(a => ({
@@ -8920,7 +10200,8 @@ export class AccountManager {
         // exported without it read as a FULL lift on every mirror (finding 2).
         // The EVALUATED verdict (grace, refill proximity, dead/benched), never the
         // raw stored flag — a lift that capLiftActive would end must not reach mirrors.
-        capLift: (a.remote ? a.capLift?.active === true : this.capLiftActive(a, now))
+        // Read with peek: a status export ends no lift itself (the routing path does).
+        capLift: (a.remote ? a.capLift?.active === true : this.capLiftActive(a, now, { peek: true }))
           ? { active: true, since: a.capLift.since ?? null, mode: a.capLift.mode ?? null,
               ceiling: a.remote ? (a.capLift.ceiling ?? null) : this._capLiftCeiling(a, 'wk', now) }
           : { active: false },
@@ -8943,22 +10224,36 @@ export class AccountManager {
         // shows what its cloud reported (null from an older cloud — shown as "–").
         perPerson: a.remote ? (a.remoteAssignment || null) : (perPersonFamily(a) || this.perPerson.assignmentOf(a.name)?.manual ? this.perPerson.accountStatus(a, now) : null),
         // Share bounded cycle observations for merging both workers’ history.
+        // `owned` tells a linked report whether this identity earned each stamped
+        // window. Owner keys stay here, and placement ignores the flag.
         cycles: a.remote ? null : {
-          wk: this.capacity?.exportCycles(a.name, 'wk', 12) || [],
-          ses: this.capacity?.exportCycles(a.name, 'ses', 60) || [],
+          wk: this.capacity?.exportCycles(a.name, 'wk', CAPACITY_EXPORT_LIMIT.wk, c => owns(a, c)) || [],
+          ses: this.capacity?.exportCycles(a.name, 'ses', CAPACITY_EXPORT_LIMIT.ses, c => owns(a, c)) || [],
         },
         // D3 (audit 2026-11-18): the OPEN window rides beside the closed ones so a
         // linked pool can show a LIVE Current for mirror rows — closed-only export
         // meant every cloud row could never show the running week.
         open: a.remote ? null : {
-          wk: this.capacity?.exportOpenCycle(a.name, 'wk') || null,
-          ses: this.capacity?.exportOpenCycle(a.name, 'ses') || null,
+          wk: this.capacity?.exportOpenCycle(a.name, 'wk', c => owns(a, c)) || null,
+          ses: this.capacity?.exportOpenCycle(a.name, 'ses', c => owns(a, c)) || null,
         },
         upstream: a.upstream,
         profiles: a.profiles,
         priority: a.priority,
         capUtilization: a.capUtilization ?? null,
         capMode: a.capMode ?? null,
+        // The rest of the account's own limit, so a linked pool reads it instead of its own
+        // (design 4.3). `pausePoint` is the 5-hour point in force before any cap, and its
+        // source: 'account' (its own value), 'cloud' (a mirror on its cloud's cutoff) or
+        // 'pool' (this pool's install value; routingSettings.pausePoint says default/local).
+        capCeiling: a.capCeiling ?? null,
+        capRampStart: a.capRampStart ?? null,
+        sessionThreshold: a.sessionThreshold ?? null,
+        pausePoint: {
+          value: this._pausePointFor(a),
+          source: a.sessionThreshold != null ? 'account'
+            : a.remote && a.type !== 'provider' && this._cloudLimits(a.remote.link)?.pausePoint != null ? 'cloud' : 'pool',
+        },
         runtime: a.runtime,
         status: a.status,
         refreshDead: Boolean(a.refreshDead),
@@ -8978,10 +10273,12 @@ export class AccountManager {
           last1h: { ...this._loadSummary(a, 60 * 60 * 1000, now), efficiency: this.rowEfficiencySummary(a, 'last1h', now) },
         },
         // The cloud's pin limit for this row (linked pools skip it one short of this).
-        // The depth a NEW pinned request is refused at. A learned provider cap lowers it,
-        // so a pool linked to this one ranks the row "one short" while it is eased back in.
+        // The depth a NEW pinned request is refused at: the account's adaptive limit (or,
+        // with routing.limits off, 2x the soft target lowered by a learned z.ai cap), so a
+        // pool linked to this one ranks the row "one short" of what it can carry now.
         pinBusyAt: a.remote ? null : this.pinDepthLimit(a, now),
         providerCap: this._effectiveProviderCap(a, now),
+        limit: this.limitStatus(a, now),
         // A cloud row's cache figures as the SERVING pool exported them (team-wide on
         // that account); null on an older cloud or a local row.
         accountCache: a.remote ? null : this._ownerCacheWindows(a, now),
@@ -9003,10 +10300,12 @@ export class AccountManager {
         wallHolding: a.remote ? false : this.isHoldingWall(a, now),
         outsideUsage: a.outsideUsage ? { ...a.outsideUsage } : null,
         weekly: {
-          state: this._weeklyState(a),
-          rawState: this._weeklyRawState(a),
+          // Expired windows are cleared here as before; only the cap lift is read without
+          // being ended (peek), so `maxpool status` and a linked poll never end a lift.
+          state: (this._clearExpiredQuotas(a), this._weeklyState(a, now, { peek: true })),
+          rawState: this._weeklyTier(a, now),
           effectiveUsage: this._effectiveWeeklyUsage(a),
-          paceState: this._weeklyPaceState(a),
+          paceState: this._weeklyPaceState(a, now, { peek: true }),
         },
         usage: { ...a.usage },
         rateLimitedUntil: a.rateLimitedUntil

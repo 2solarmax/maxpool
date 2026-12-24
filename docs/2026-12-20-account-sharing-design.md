@@ -1,6 +1,6 @@
 # Account sharing between people: design
 
-**Status:** decided 2026-12-20; implementation on `feat/account-sharing-policy`.
+**Status:** decided 2026-12-20. No policy is set by default.
 **Owner decision:** "Allow last resort". All four policies are selectable, not competing
 designs. A separate lasting per-account assignment is editable in the terminal. Nothing is
 hard-coded to one team.

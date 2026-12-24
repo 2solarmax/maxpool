@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { TUI, __tuiTest } from '../src/tui.js';
+import { press, screen } from './helpers/routing-screen.js';
 
 const { strip } = __tuiTest;
 const acct = (n, type = 'oauth', extra = {}) => ({ name: n, type, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000, accountUuid: `U-${n}`, ...extra });
@@ -152,7 +153,9 @@ test('D: miss is shown per provider, never a blended cross-tokenizer sum', () =>
   // Enough volume that neither side is lowVolume (the line renders numbers).
   for (let i = 0; i < 30; i++) served(m, m.accounts[0], { in: 500, cr: 100_000, cc: 1500, out: 10 });
   for (let i = 0; i < 30; i++) served(m, m.accounts[1], { in: 300, cr: 100_000, cc: 0, out: 10 });
-  const line = tui(m)._renderRoutingDetail().map(strip).find(row => row.includes('Cache misses'));
+  const t = tui(m);
+  press(t, 'm');
+  const line = screen(t).split('\n').find(row => row.includes('Cache misses'));
   assert.doesNotMatch(line, /(?:^|· )miss \d+k tok/, `no blended miss figure: ${line}`);
   assert.match(line, /Claude 60k tok/, line);
   assert.match(line, /GLM 9k tok/, line);

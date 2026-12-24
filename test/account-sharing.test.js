@@ -9,7 +9,8 @@ import { pool, claude, glm, ri, turn, byName, hold } from './affinity-fixture.js
 import { AccountManager } from '../src/account-manager.js';
 import { sanitizePerPersonConfig } from '../src/per-person-routing.js';
 import { applySettingsChange } from '../src/config.js';
-import { SHARING_POLICIES, nextSharingPolicy, sharingPolicyOf } from '../src/account-sharing.js';
+import { SHARING_CHOICES, SHARING_POLICIES, SHARING_SHORT, sharingPolicyOf } from '../src/account-sharing.js';
+import { editTable } from '../src/move-table.js';
 import { TUI, __tuiTest } from '../src/tui.js';
 import http from 'node:http';
 import { createProxyServer } from '../src/server.js';
@@ -28,8 +29,9 @@ test('a policy is read only from its known names; none set keeps the earlier rul
   assert.equal(sharingPolicyOf(undefined), null);
   assert.equal(sanitizePerPersonConfig({}).policy, null);
   assert.equal(sanitizePerPersonConfig({ policy: 'exclusive' }).policy, 'exclusive');
-  assert.deepEqual(SHARING_POLICIES.map(nextSharingPolicy), ['exclusive', 'last-resort', 'balance', 'fixed']);
-  assert.equal(nextSharingPolicy(null), 'fixed', 'from the earlier rules the cycle starts at the first policy');
+  assert.equal(sharingPolicyOf({ policy: null }), null, 'a policy taken back reads as none');
+  assert.deepEqual(SHARING_CHOICES.map(c => c.id), [null, ...SHARING_POLICIES], 'the list offers every policy, and none');
+  assert.ok(SHARING_POLICIES.every(id => SHARING_SHORT[id]), 'every policy has its short name');
   const { m } = pool([claude('a1')], P('exclusive', { enabled: false }));
   assert.equal(m.perPerson.policy(), 'balance', 'with the switch off a policy shares everything');
 });
@@ -434,42 +436,74 @@ function wired(perPerson, clients = []) {
   return { tui, config, m };
 }
 
-test('x on the routing screen cycles the sharing policy, saves only that, and routing follows', async () => {
+/** Open the routing screen, open the sharing list and set the choice `steps` rows down from
+ *  the one in force (negative: up). */
+async function choose(tui, steps) {
+  if (tui.mode !== 'routingPanel') { tui.mode = 'normal'; tui._key('m'); }
+  tui._key('x');
+  for (let i = 0; i < Math.abs(steps); i++) tui._key(steps > 0 ? 'down' : 'up');
+  tui._key('enter');
+  await tick(); await tick();
+}
+
+test('x on the routing screen lists the policies, saves only the one chosen, and routing follows', async () => {
   const { tui, config, m } = wired({ enabled: true });
   const saved = [];
   tui.saveConfig = async (_c, _change, patch) => { saved.push(patch); };
-  tui.mode = 'routing';
-  assert.match(frameAt(tui, 80).join('\n'), /x Account sharing\s+Earlier per-person rules/);
-  for (const expected of ['fixed', 'exclusive', 'last-resort', 'balance', 'fixed']) {
-    tui._key('x');
-    await tick();
+  tui._key('m');
+  const row = () => frameAt(tui, 80).find(l => /^ e Per-person routing/.test(l)) || '';
+  assert.match(row(), /x Sharing no policy/);
+  tui._key('x');
+  const list = frameAt(tui, 80).join('\n');
+  for (const label of ['No policy  (in force)', 'Fixed assignments', 'One person at a time', 'Share as last resort', 'Balance across everyone']) assert.ok(list.includes(label), `${label}\n${list}`);
+  tui._key('down'); tui._key('down');
+  assert.equal(m.perPerson.policy(), null, 'moving through the list changes nothing');
+  tui._key('esc');
+  assert.equal(saved.length, 0, 'and Esc saves nothing');
+  for (const [expected, short] of [['fixed', 'fixed'], ['exclusive', 'one at a time'], ['last-resort', 'last resort'], ['balance', 'balance']]) {
+    await choose(tui, 1);
     assert.equal(m.perPerson.policy(), expected);
+    assert.ok(row().includes(`x Sharing ${short}`), row());
+    assert.ok(__tuiTest.cellWidth(row()) <= 80, 'the row fits 80 columns');
   }
   assert.deepEqual(saved[0], { perPerson: { policy: 'fixed' } }, 'one field, nothing else');
-  assert.equal(config.routing.perPerson.policy, 'fixed');
-  const line = frameAt(tui, 80).find(l => l.includes('x Account sharing')) || '';
-  assert.match(line, /x Account sharing\s+Fixed assignments/);
-  assert.ok(__tuiTest.cellWidth(line) <= 80, 'the line fits 80 columns');
+  assert.equal(config.routing.perPerson.policy, 'balance');
+  await choose(tui, -4);
+  assert.equal(m.perPerson.policy(), null, 'No policy is the way back');
+  assert.deepEqual(saved.at(-1), { perPerson: { policy: null } }, 'the switch is left as it is');
+  const before = saved.length;
+  await choose(tui, 0);
+  assert.equal(saved.length, before, 'choosing the one in force saves nothing');
 });
 
 test('choosing a policy while per-person routing is off turns it on, in the same save', async () => {
   const { tui, m } = wired({ enabled: false });
   const saved = [];
   tui.saveConfig = async (_c, _change, patch) => { saved.push(patch); };
-  tui.mode = 'routing';
-  tui._key('x');
-  await tick();
+  await choose(tui, 1);
   assert.deepEqual(saved, [{ perPerson: { policy: 'fixed', enabled: true } }]);
   assert.equal(m.perPerson.policy(), 'fixed');
 });
 
-test('a failed save leaves the policy as it was', async () => {
+test('a failed save leaves the policy as it was and says so', async () => {
   const { tui, m } = wired({ enabled: true, policy: 'exclusive' });
   tui.saveConfig = async () => { throw new Error('disk full'); };
-  tui.mode = 'routing';
-  tui._key('x');
-  await tick();
+  await choose(tui, 1);
   assert.equal(m.perPerson.policy(), 'exclusive');
+  assert.match(frameAt(tui, 80).join('\n'), /Could not save: disk full/);
+});
+
+test('last resort keeps the whole request when an edited move-over table is in force', () => {
+  // The table reads a copy of the request ({ ...ri }); a pinned chat of another provider is
+  // where that copy is taken, so a view that lost its fields there would lose the person.
+  const { m } = pool([claude('c1'), glm('g1')], P('last-resort'));
+  m.scheduler.moveTable = editTable(m.scheduler, 'claude', 'zai', 'when-out');
+  const seen = [];
+  const inner = m._matchesRequest.bind(m);
+  m._matchesRequest = (account, profile, r, o) => { if (r._ppNoOverlap) seen.push(r.caller); return inner(account, profile, r, o); };
+  m.getActiveAccount({ ...ri('p', 'mt1'), homeProvider: 'claude', pinAccount: 'g1' });
+  assert.ok(seen.length > 0, 'the no-overlap pass ran');
+  assert.ok(seen.every(c => c === 'p'), `every check saw the caller: ${seen}`);
 });
 
 test('o assigns an account to one person, refuses unknown names, and blank makes it automatic', async () => {

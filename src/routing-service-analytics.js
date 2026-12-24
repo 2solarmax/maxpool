@@ -31,17 +31,26 @@ const hourOf = t => Math.floor(t / HOUR) * HOUR;
 const minuteOf = t => Math.floor(t / MINUTE) * MINUTE;
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 
-function empty() {
-  return { ...Object.fromEntries([...COUNTERS, ...PEAKS].map(key => [key, 0])), waits: Array(WAIT_BOUNDS.length + 1).fill(0) };
-}
-
+// Keep the v1 positional prefix fixed. Negative histogram keys are sparse extensions
+// ignored by old readers. Old rows have totals but no known reason for those waits.
 const STORED_FIELDS = [...COUNTERS, ...PEAKS];
+const WAIT_COUNTS = ['stickyWaited', 'capacityWaited'];
+const WAIT_PEAKS = ['stickyLongestMs', 'capacityLongestMs'];
+const WAIT_FIELDS = [...WAIT_COUNTS, ...WAIT_PEAKS, 'networkWaited'];
+const ALL_COUNTERS = [...COUNTERS, ...WAIT_COUNTS, 'networkWaited'];
+const ALL_PEAKS = [...PEAKS, ...WAIT_PEAKS];
+const histogram = () => Array(WAIT_BOUNDS.length + 1).fill(0);
+
+function empty() {
+  return { ...Object.fromEntries([...STORED_FIELDS, ...WAIT_FIELDS].map(key => [key, 0])), waits: histogram() };
+}
 
 // Positional rows avoid repeating metric names for every account-hour. The
 // sparse tail stores only nonzero histogram cells as (index, frequency) pairs.
 function pack(stats) {
   const row = STORED_FIELDS.map(key => stats[key]);
   stats.waits.forEach((n, i) => { if (n) row.push(i, n); });
+  WAIT_FIELDS.forEach((key, i) => { if (stats[key]) row.push(-1 - i, stats[key]); });
   return row;
 }
 
@@ -51,36 +60,42 @@ function unpack(row) {
   for (const [i, key] of STORED_FIELDS.entries()) stats[key] = count(row[i]);
   for (let i = STORED_FIELDS.length; i + 1 < row.length; i += 2) {
     const bin = row[i];
-    if (Number.isInteger(bin) && bin >= 0 && bin < stats.waits.length) stats.waits[bin] = count(row[i + 1]);
+    if (!Number.isInteger(bin)) continue;
+    if (bin >= 0 && bin < stats.waits.length) stats.waits[bin] = count(row[i + 1]);
+    else if (bin < 0 && -bin <= WAIT_FIELDS.length) stats[WAIT_FIELDS[-1 - bin]] = count(row[i + 1]);
   }
   return stats;
 }
 
 function combine(target, source, baseline) {
   if (!source) return;
-  for (const key of COUNTERS) target[key] += Math.max(0, count(source[key]) - count(baseline?.[key]));
-  for (const key of PEAKS) target[key] = Math.max(target[key], count(source[key]));
+  for (const key of ALL_COUNTERS) target[key] += Math.max(0, count(source[key]) - count(baseline?.[key]));
+  for (const key of ALL_PEAKS) target[key] = Math.max(target[key], count(source[key]));
   for (let i = 0; i < target.waits.length; i++) {
     target.waits[i] += Math.max(0, count(source.waits?.[i]) - count(baseline?.waits?.[i]));
   }
 }
 
-function summarize(stats) {
-  const { waits, longestWaitMs, ...result } = stats;
-  function quantile(p, queuedOnly = false) {
-    let rank = Math.ceil((queuedOnly ? stats.queuedRequests : stats.requests) * p);
-    if (!rank) return null;
-    // Every unqueued request has a zero wait. Removing precisely those zeroes
-    // yields the conditional histogram without storing a second copy.
-    if (queuedOnly) rank += stats.requests - stats.queuedRequests;
-    const index = waits.findIndex(n => (rank -= n) <= 0);
-    return Math.min(WAIT_BOUNDS[index] ?? longestWaitMs, longestWaitMs);
-  }
-  // Waits at or below the floor are balancing, not pressure: the share headline counts only the
-  // lasting ones, so one 1 ms wait cannot call a low-volume window tight.
+function quantile(waits, longest, size, p, skip = 0) {
+  if (!size) return null;
+  let rank = Math.ceil(size * p) + skip;
+  const index = waits.findIndex(n => (rank -= n) <= 0);
+  return Math.min(WAIT_BOUNDS[index] ?? longest, longest);
+}
+
+function notableWaits(waits) {
   let notable = 0;
   for (let i = TRIVIAL_WAIT_BINS; i < waits.length; i++) notable += waits[i];
-  return { ...result, notableWaits: notable, waitP90Ms: quantile(0.90), waitP95Ms: quantile(0.95), queuedWaitP95Ms: quantile(0.95, true) };
+  return notable;
+}
+
+function summarize(stats) {
+  const { waits, longestWaitMs, ...result } = stats;
+  const { requests, queuedRequests, stickyWaited } = stats;
+  return { ...result, stickyWaitedShare: requests ? stickyWaited / requests : 0, notableWaits: notableWaits(waits),
+    waitP90Ms: quantile(waits, longestWaitMs, requests, 0.90), waitP95Ms: quantile(waits, longestWaitMs, requests, 0.95),
+    // Unqueued requests all have zero wait. Skip exactly those zeroes.
+    queuedWaitP95Ms: quantile(waits, longestWaitMs, queuedRequests, 0.95, requests - queuedRequests) };
 }
 
 function accountStats(bucket, name) {
@@ -178,7 +193,8 @@ export class RoutingServiceAnalytics {
     let account = null, serving = false, waitingSince = null, waitMs = 0, waited = false, ended = false, firstWaitAt = null, routedAt = null;
     // The per-account peak this trace's latest route() raised, so a reroute can take it back.
     let routePeak = null;
-    const waiterKey = {};
+    // Once a real queue hold occurs the whole request counts as capacity, in either order.
+    const waiterKey = { stickyOnly: true, network: false };
     const leave = () => {
       if (!serving) return;
       serving = false;
@@ -248,9 +264,12 @@ export class RoutingServiceAnalytics {
         stats.peakServing = Math.max(stats.peakServing, this.servingAccounts.get(name));
         routePeak = { stats, name, before, set: stats.peakServing };
       },
-      wait: () => {
+      wait: ({ sticky = false, network = false } = {}) => {
         if (ended || waitingSince !== null) return;
         leave();
+        waiterKey.stickyOnly &&= sticky;
+        // A hold's reason is reporting only: it never changes which band a wait can reach.
+        waiterKey.network ||= network;
         waited = true;
         waitingSince = this.now();
         if (firstWaitAt !== null && routedAt !== null && waitingSince - routedAt > HOLD_CONTINUITY_MS) firstWaitAt = null;
@@ -274,6 +293,7 @@ export class RoutingServiceAnalytics {
         const waitBin = index < 0 ? WAIT_BOUNDS.length : index;
         const recent = peer ? null : this._minute(now);
         if (recent && waited && outcome === 'capacityDenied') recent.refusedAfterWait++;
+        if (recent && waited && !waiterKey.stickyOnly) recent.capacityWaits[waitBin]++;
         for (const stats of [peer ? null : bucket.total, accountStats(bucket, account), recent]) {
           if (!stats) continue;
           stats.requests++;
@@ -291,7 +311,17 @@ export class RoutingServiceAnalytics {
           }
           stats.cachedInputTokens += cached;
           stats.inputTokens += input;
-          if (waited) stats.queuedRequests++;
+          if (waited) {
+            stats.queuedRequests++;
+            if (waiterKey.network) stats.networkWaited++;
+            if (waiterKey.stickyOnly) {
+              stats.stickyWaited++;
+              stats.stickyLongestMs = Math.max(stats.stickyLongestMs, waitMs);
+            } else {
+              stats.capacityWaited++;
+              stats.capacityLongestMs = Math.max(stats.capacityLongestMs, waitMs);
+            }
+          }
           stats.waits[waitBin]++;
           stats.longestWaitMs = Math.max(stats.longestWaitMs, waitMs);
         }
@@ -302,7 +332,8 @@ export class RoutingServiceAnalytics {
   _minute(now) {
     const minute = minuteOf(now);
     for (const m of this.recentMinutes.keys()) if (m <= minute - RECENT_KEEP * MINUTE) this.recentMinutes.delete(m);
-    if (!this.recentMinutes.has(minute)) this.recentMinutes.set(minute, { ...empty(), refusedAfterWait: 0 });
+    // Only the live verdict needs the distribution of capacity waits, not every stored account-hour.
+    if (!this.recentMinutes.has(minute)) this.recentMinutes.set(minute, { ...empty(), refusedAfterWait: 0, capacityWaits: histogram() });
     return this.recentMinutes.get(minute);
   }
 
@@ -310,7 +341,7 @@ export class RoutingServiceAnalytics {
   // forwarded hop is never a second arrival, and `pending` is requests held by the router right now.
   recent(windowMs = RECENT_WINDOW, now = this.now()) {
     this.observe(now);
-    const total = empty();
+    const total = empty(), capacityWaits = histogram();
     let refusedAfterWait = 0;
     // Whole minutes only: the minute holding the cutoff is kept, so nothing from the last windowMs is
     // dropped and the oldest figures can be up to a minute older than the label.
@@ -319,11 +350,21 @@ export class RoutingServiceAnalytics {
       if (minute < from || minute > now) continue;
       combine(total, row);
       refusedAfterWait += row.refusedAfterWait;
+      for (let i = 0; i < capacityWaits.length; i++) capacityWaits[i] += row.capacityWaits[i];
     }
-    const waiting = [...this.waiters.values()];
-    const oldestWaitMs = waiting.length ? Math.max(0, now - Math.min(...waiting)) : 0;
-    const summary = summarize(total);
-    const result = { ...summary, longestWaitMs: total.longestWaitMs, refusedAfterWait, pending: waiting.length, oldestWaitMs, windowMs,
+    let stickyPending = 0, stickyOldestMs = 0, capacityOldestMs = 0, networkPending = 0;
+    for (const [key, since] of this.waiters) {
+      if (key.network) networkPending++;
+      if (key.stickyOnly) {
+        stickyPending++;
+        stickyOldestMs = Math.max(stickyOldestMs, now - since);
+      } else capacityOldestMs = Math.max(capacityOldestMs, now - since);
+    }
+    const result = { ...summarize(total), longestWaitMs: total.longestWaitMs, refusedAfterWait, windowMs,
+      pending: this.waiters.size, oldestWaitMs: Math.max(stickyOldestMs, capacityOldestMs),
+      stickyPending, stickyOldestMs, capacityPending: this.waiters.size - stickyPending, capacityOldestMs, networkPending,
+      capacityNotableWaits: notableWaits(capacityWaits),
+      capacityWaitP95Ms: quantile(capacityWaits, total.capacityLongestMs, total.capacityWaited, 0.95),
       observedMs: Math.max(0, Math.min(windowMs, now - this.started)) };
     return { ...result, state: capacityState(result) };
   }
@@ -490,13 +531,20 @@ export function capacityState(m) {
   const b = CAPACITY_BANDS;
   if (!m || !Number.isFinite(m.requests)) return 'unknown';
   const enough = m.requests >= b.minRequests;
-  const notable = count(m.notableWaits);
+  // Older summaries have only the combined figures. Never let a slow own-account
+  // wait set the capacity percentile, or mask an older/younger queue hold.
+  const notable = count(m.capacityNotableWaits ?? m.notableWaits);
   const lasting = notable >= b.minWaited;
+  const oldest = m.capacityOldestMs ?? m.oldestWaitMs;
+  const p95 = m.capacityWaited === 0 ? 0 : (m.capacityWaitP95Ms ?? m.queuedWaitP95Ms ?? 0);
   const waitedShare = m.requests ? notable / m.requests : 0;
   const denied = m.requests ? m.capacityDenied / m.requests : 0;
-  if (m.oldestWaitMs >= b.shortOldestMs || (enough && lasting && (waitedShare >= b.shortWaitedShare || denied >= b.shortDeniedShare))) return 'short';
-  if (m.capacityDenied > 0 || (m.pending > 0 && m.oldestWaitMs >= b.tightOldestMs)
-    || (enough && lasting && (waitedShare >= b.tightWaitedShare || (m.queuedWaitP95Ms ?? 0) > b.tightQueuedP95Ms))) return 'tight';
+  // Refusals remain direct evidence, with the original volume gate for their share. The lasting
+  // waits behind that gate are capacity-only too: a sticky-only wait never pushes past "tight".
+  if (oldest >= b.shortOldestMs || (enough && lasting && waitedShare >= b.shortWaitedShare)
+    || (enough && count(m.capacityNotableWaits) >= b.minWaited && denied >= b.shortDeniedShare)) return 'short';
+  if (m.capacityDenied > 0 || ((m.capacityPending ?? m.pending) > 0 && oldest >= b.tightOldestMs)
+    || (enough && lasting && (waitedShare >= b.tightWaitedShare || p95 > b.tightQueuedP95Ms))) return 'tight';
   return enough ? 'ok' : 'quiet';
 }
 
@@ -517,20 +565,52 @@ export function capacityDenial(plan) {
 
 // One reference survives retry copies of requestInfo. Wire evidence wins over
 // HTTP 200, which is also used for error frames on an already-open stream.
+// A terminal envelope alone (an empty answer, a refusal, or a token count)
+// cannot prove that the account served model work. Keep only booleans per hop.
+function answerBlock(block) {
+  return Boolean(block?.text?.length) || block?.type === 'tool_use' || block?.type === 'function_call';
+}
+
+// Read Responses evidence before translation can turn refusal deltas into text.
+export function noteResponsesEvidence(trace, event) {
+  if (!trace || !event) return;
+  const response = event.response;
+  if (event.type === 'response.refusal.delta' || event.type === 'response.refusal.done'
+    || event.part?.type === 'refusal' || response?.error || response?.status === 'failed'
+    || response?.status === 'incomplete') trace.rejected = true;
+  if (event.type === 'response.output_text.delta' && event.delta?.length) trace.answer = true;
+  const output = Array.isArray(response?.output) ? response.output : [];
+  for (const item of event.item ? [event.item] : output) {
+    if (item?.type === 'function_call') trace.answer = true;
+    if (!Array.isArray(item?.content)) continue;
+    if (item.content.some(part => part?.type === 'refusal')) trace.rejected = true;
+    if (item.content.some(answerBlock)) trace.answer = true;
+  }
+}
+
 export function noteMessageEvent(info, data) {
   const trace = info?._service;
   if (!trace || !data) return;
-  if (data.type === 'message_delta' && data.delta?.stop_reason === 'max_tokens') trace.limited = true;
-  if (data.type === 'error') trace.terminal = 'failed';
+  const reason = data.delta?.stop_reason ?? data.stop_reason ?? data.message?.stop_reason;
+  if (reason === 'max_tokens' || reason === 'model_context_window_exceeded') trace.limited = true;
+  if (data.type === 'error' || data.error || reason === 'refusal') {
+    trace.rejected = true;
+    trace.terminal = 'failed';
+  }
+  if (answerBlock(data.content_block) || answerBlock(data.delta)) trace.answer = true;
   if (data.type === 'message_stop' && !trace.terminal) trace.terminal = trace.limited ? 'incomplete' : 'completed';
 }
 
 export function noteMessageBody(info, message) {
   if (!info?._service) return;
   const trace = info._service;
-  if (message?.type === 'error' || message?.error) trace.terminal = 'failed';
+  if (message?.type === 'error' || message?.error || message?.stop_reason === 'refusal') {
+    trace.rejected = true;
+    trace.terminal = 'failed';
+  }
   else if (message?.type === 'message' && typeof message.stop_reason === 'string') {
-    trace.terminal = message.stop_reason === 'max_tokens' ? 'incomplete' : 'completed';
+    trace.answer = Array.isArray(message.content) && message.content.some(answerBlock);
+    trace.terminal = ['max_tokens', 'model_context_window_exceeded'].includes(message.stop_reason) ? 'incomplete' : 'completed';
   }
 }
 

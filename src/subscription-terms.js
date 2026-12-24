@@ -5,6 +5,11 @@ import { isAbsolute } from 'node:path';
 import { credentialFp } from './pool-link.js';
 
 const observed = new WeakMap();
+// A renewal amount that is not what was paid for the current period. The mark is a
+// property of the row rather than a key of it: it is not a fact of the term, so rows
+// still compare equal to plain ones and it never travels with serialized data. A report
+// that merges rows carries it on.
+export const isRenewalQuote = term => term?.renewalQuote === true;
 const files = new Map();
 const MAX_BYTES = 2 * 1024 * 1024;
 const REFRESH_MS = 30_000;
@@ -58,7 +63,9 @@ function terms(sub) {
     if (status !== 'EXPIRED' || !endsOn || endsOn >= new Date().toISOString().slice(0, 10)) return null;
     return { price: null, currency: null, cadence: null, nextRenewal: null, endsOn };
   }
-  return endsOn ? { price, currency, cadence, nextRenewal, endsOn } : { price, currency, cadence, nextRenewal };
+  const row = { price, currency, cadence, nextRenewal, ...(endsOn ? { endsOn } : {}) };
+  if (price != null && price !== amount(sub.price)) Object.defineProperty(row, 'renewalQuote', { value: true });
+  return row;
 }
 
 // Preserve undated companions so that one stopped plan cannot hide an unknown
@@ -134,7 +141,7 @@ export function rememberZaiTerms(account, subscriptions) {
 
 /** One row per current subscription, or known past ends if none remain. Link-scoped registry entries are explicitly
  * configured on the viewing machine. A remote's self-reported plan is never read. */
-export function subscriptionTermsFor(config, account) {
+export function subscriptionTermsFor(config, account, { allSources = false } = {}) {
   if (!account) return [];
   const pool = account.remote ? account.remote.linkName : null;
   if (account.remote && !pool) return [];
@@ -144,10 +151,15 @@ export function subscriptionTermsFor(config, account) {
   const today = new Date().toISOString().slice(0, 10);
   let past = [];
   let uncertain = null;
+  // With `allSources`, every source that carries a row is reported instead of the
+  // first current one, so a caller can reconcile a registry row with the account's
+  // own plan. The default form is unchanged.
+  const found = [];
   // Only current details can win outright. Remember incomplete sources for
   // analytics, but keep looking for a definite charge before returning them.
   function select(rows) {
     if (!rows?.length) return null;
+    found.push(rows);
     const current = currentRows(rows, today);
     if (current.some(hasDetails)) return rows;
     if (current.length) uncertain ??= rows.some(hasDetails) ? rows : [];
@@ -160,19 +172,25 @@ export function subscriptionTermsFor(config, account) {
     for (const source of sources) {
       if ((source?.pool ?? null) !== pool || typeof source?.file !== 'string' || !isAbsolute(source.file)) continue;
       const selected = select(registry(source.file).get(key));
-      if (selected) return selected;
+      if (selected && !allSources) return selected;
     }
   }
-  if (account.remote) return uncertain ?? past;
+  if (account.remote) return allSources ? found : uncertain ?? past;
   const live = observed.get(account);
   if (live && live.fingerprint === credentialFp(account.credential)) {
     const selected = select(live.rows);
-    if (selected) return selected;
+    if (selected && !allSources) return selected;
   }
   // This is a plan explicitly entered for the local account. Never turn a
   // provider default or a monthly-normalized capacity estimate into invoice facts.
   const plan = account.plan;
-  if (!plan) return uncertain ?? past;
+  if (!plan) return allSources ? found : uncertain ?? past;
   const row = terms({ price: plan.priceUsd, currency: 'USD', cycle: plan.cadence });
+  if (row && Number.isFinite(plan.billingMonths) && plan.billingMonths > 0) {
+    const cadence = { 1: 'monthly', 3: 'quarterly', 12: 'annual' }[plan.billingMonths];
+    row.cadence = cadence ?? null;
+    if (!cadence) row.billingMonths = plan.billingMonths;
+  }
+  if (allSources) return row && hasDetails(row) ? [...found, [row]] : found;
   return row && hasDetails(row) ? [row] : uncertain ?? past;
 }

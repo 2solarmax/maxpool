@@ -44,7 +44,10 @@ Five named modes replace the old opaque `crossProviderFallbackPolicy`:
 | `prefer-kimi` | Kimi first; others overflow. |
 | `sticky` | Session stays on the account it started on. The only mode where the per-provider `claudeFallback` knob matters. |
 
-TUI: `f` or `m` cycles modes on the routing screen. The `cross-provider: …` header
+TUI: `m` on the normal screen opens the routing screen; `f` does nothing there. On the
+routing screen `m` or `f` opens the list of these modes: up/down chooses, Enter applies (it asks
+y/n first when the mode would replace an edited table or a new install's default table), Esc goes
+back. Nothing cycles modes. The `cross-provider: …` header
 fragment only renders under `sticky` (it's inert under other modes).
 
 ## ⚡ Prime directives — read/update the project memory

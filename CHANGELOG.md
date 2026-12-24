@@ -5,7 +5,199 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.161] - 2026-12-23
+
+### Fixed
+
+- Requests only Claude serves go to a Claude account
+- The connector list still waits out a brief connection drop
+
+## [1.24.160] - 2026-12-23
+
+### Fixed
+
+- A busy Claude peer's room is read from its own replies
+
+## [1.24.159] - 2026-12-23
+
+### Changed
+
+- Cover a hotspot that gets its address two polls late
+- The cloud line names the cloud's own pause point
+- The second cloud's line names its pause point first, too
+
+### Documentation
+
+- Separate two decision entries
+
+### Fixed
+
+- Go back to Wi-Fi when the fallback hotspot has no internet
+- Retry Wi-Fi from a hotspot that has no internet
+- Keep looking for Wi-Fi while the dead hotspot is held off
+- Do not take a slow Mac for a lost Wi-Fi
+- Keep a hotspot that has worked through a short gap
+- Leave a hotspot picked after the return alone
+- Keep every routing control on a short terminal; remove the old routing screen
+- The cloud's pause point is never cut short; header rows give way before a control
+
+## [1.24.158] - 2026-12-22
+
+### Changed
+
+- The drain-first price starts at the critical band
+
+### Fixed
+
+- GLM accounts use their whole weekly quota
+
+## [1.24.157] - 2026-12-22
+
+### Changed
+
+- The restore and source-tag tests drive the panel the way a person does
+- The source-tag test leaves the per-person switch to the pool's own tests
+- The recorded set says nothing about Claude→ChatGPT; the cloud-table test names its preconditions
+- The cloud-table test marks its row as a mirror the way the link does
+- The scope-sentence check reads the wrapped frame with single spaces
+- Drop three names the linter found unused
+- The scope-line test follows the sentence's new first words
+- The scope-line position check follows the sentence's new opening words
+- Drop a binding the linter found unused
+
+### Fixed
+
+- A saved table acts only where its cells were edited; council and second review findings fixed
+- The routing panel's scope line, mode label, header fragment and peak tags; tests follow the panel
+- A new install's default table is told apart from an edit everywhere, the cloud's reported table is applied, status prints the table
+- A stray bracket kept every module that imports the settings from loading
+- The status keeps a hand-set key's source, a cloud's edited table reaches its rows, and the drawn table is checked against the router's recorded decisions
+- A pool reports custom exactly when its router applies an edited table, so a new-install cloud's table reaches its rows on a linked Mac; the screen says what governs cloud rows
+- Every cell of a cloud's custom table is the rule for its rows on a linked Mac; the older-cloud notice, preset confirmation and 80-column rows restored
+- The wrapped scope sentence is dimmed once, so no escape code is nested
+- The screen names what really holds a cloud's rows back (this Mac's earlier key, never the cloud's inert ones); status prints the cells whenever it says custom
+- The cloud notice follows the router's own rules: a custom cloud's cell, this Mac's earlier key only in the one-account mode, an older cloud's own key; no key it cannot change is offered
+- The scope sentence fits two lines, so the controls stay on an 80x24 screen
+
+## [1.24.156] - 2026-12-21
+
+### Changed
+
+- Stage 2b editable move-over table, owned limits and order switches (unverified)
+- Fix the first rented run's 14 failures (tests and one measurement bug)
+- Fix the ordered-choice and preset-menu tests
+- Fix the review's verified findings (router, terminal, owned limits, measurement)
+- Drop an unused binding the linter refused
+
+### Fixed
+
+- The routing panel's legend and hint fit 80 columns whole
+- Count a Claude account with no five-hour window as having room by its weekly usage
+
+## [1.24.155] - 2026-12-21
+
+### Fixed
+
+- Serve a full GLM row's pinned request on a sibling instead of refusing it busy
+
+## [1.24.154] - 2026-12-21
+
+### Changed
+
+- A Claude row Anthropic reports no five-hour window for is not unchecked
+
+### Fixed
+
+- Show a Claude row Anthropic reports no five-hour window for as active, not unchecked
+- Keep the five-hour change display-only; reset holds stay as they were
+
+## [1.24.153] - 2026-12-21
+
+### Changed
+
+- Build the mirror and plan fixtures the tests describe
+- Read the renewal-quote registry files as a local account does
+- Exercise the merged renewal-quote row, and keep one mark
+
+### Fixed
+
+- Report every term source for linked rows and plans without one
+- Supersede a stale mirror only for the same login
+- Never assemble a plan price from incomplete rows
+- Keep a renewal-quote mark through merged plan rows
+- Let the amounts alone decide whether plan terms conflict
+- Compare every plan row across the accounts of a row
+
+## [1.24.152] - 2026-12-20
+
+### Changed
+
+- Check recovery of a reduced account at the next request depth
+
+### Fixed
+
+- Keep workspace-less usage out of learned workspaces
+- Keep report fixes off the routing path
+- Headroom shows waits for a chat own account separately from waits for capacity
+- Require a successful extra request before raising a reduced account limit
+- Let a queued request run a due recovery trial without skipping the queue
+
+## [1.24.151] - 2026-12-20
+
+### Added
+
+- One adaptive limit rule for every account family, Claude included
+
+### Changed
+
+- Cover saved-network join retries, bench length and join targets
+
+### Fixed
+
+- Join saved Wi-Fi through CoreWLAN and retry refused joins
+- Retry a CoreWLAN join error too; leave the phone join's rule as it was
+- Rescan before each join retry, name why a retry stopped, and fix the join checks
+- Fall back to networksetup when the direct join is refused; fix the late-join branch and the CI path
+- Hand a timed-out join to the trial; judge a two-route answer by its last route
+- Keep the no-internet backoff, judge timed-out joins after the trial, and fall back by name on any direct error
+- Join directly only an access point with the saved network's security; judge a timed-out join by whether the Mac reached it
+- Count a late or timed-out join as reached only on the saved network with its security
+- Reset a saved network's cooldown only on that network, and bound the timed-out join's trial
+- Judge trials verdict-first, never join over a newer choice, and slow repeat refusals
+- Keep refusals when the link changes, bench joins that do not hold, judge reached slow joins
+- Return to the phone only from a proven link, keep refusals across rescans, strictest saved profile decides
+- An unnamed associated link is never taken for the target after a join
+- A later join owns the way back to the phone; prove the return link before each dial
+- Judge phone links by their own name, and owe the way back only after a lost link
+- A network the Mac is already on is not Maxbar's join; owe a return from a network only when proven
+- A late success keeps its trial but not the way back; an outage search stops when the link recovers
+- A target seen before the fallback keeps the refusal; a phone is replaced only while its name holds
+- A timed-out join seen on the target keeps its own trial
+- Full-scan fallback for the direct route; bench a target lost to another phone; start a reached timeout trial at once
+- Full scan when no directed hit qualifies; VPN guard and clock restart for reached timeout trials
+- Keep operator safety caps, a takeover keeps the newer cut, and unique fixture sessions
+- Confirm isolated Claude throttling before learning and enforce trial backoff across restarts
+
+## [1.24.150] - 2026-12-20
+
+### Changed
+
+- One refusal burst is one cut, and an idle cloud row at a limit of 1 takes new work
+- A bench from another cause is not the same burst, and a burst does not renew the limit
+- A new burst after the first bench has run out lowers the limit again
+
+### Fixed
+
+- A refusal burst no longer steps a GLM row down to one request, and an idle row at a limit of 1 is not skipped
+- Only refusals from the burst that taught the limit keep it
+- The burst tag is the bench the teaching refusal leaves, not the bench it found
+- Keep expired limits out of linked placement and test independent cooldowns on one clock
+
 ## [1.24.149] - 2026-12-20
+
+### Added
+
+- One adaptive per-account limit for z.ai, Kimi and Codex
 
 ### Changed
 
@@ -19,14 +211,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Sync the capacity draft with main and keep both decision records
+- Pin the merged refill window, the narrow-row check and typed provider fixtures
 - A GLM row that refused a request is eased back in, not stampeded
 - A body too large to replay is still held while it waits for capacity
 - Queued requests take a reopened GLM row one slot at a time
 - The large-body hold on a plain account's short refusal
 - The bounded network hold gets a limit that outlasts its own 45 seconds
 
+### Documentation
+
+- Say that only the merged refill week is withheld
+
 ### Fixed
 
+- Keep provider history on a cold start and the price column on narrow terminals
+- Wait for a provider identity that was not known at boot
+- Bind waiting capacity history only to a holder of the same provider kind
+- Withhold the estimate of a merged laptop-and-cloud week that spans a refill
+- Withhold a shared week whose other half is unproven and keep the expected provider kind across restarts
+- Explain a blank current figure and the plan placeholders in the capacity legend
+- Exclude incomplete shared windows and mark withheld capacity history
+- Withhold capacity weeks any pool, axis or open window shares, and price aliases in any order
+- Read a moved account history only by its owner, and keep the price basis beside the price
+- Treat an unresolved account owner as unknown, never as another account
+- Keep capacity reads separate from workspace assignment and reconcile partial plan records
+- Persist workspace assignments and reconcile linked subscription terms
+- Keep pre-workspace history with the login that saved it
+- Keep inferred cache workspaces out of usage and prices
 - Ease a GLM row back in after a refusal, hold large bodies, and name the busy side
 - Bound a reopened GLM row before and after a refusal, and log the provider's refusal code
 - Keep the learned GLM limit conservative, and hold an un-replayable body only while an account can free
@@ -55,8 +267,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.24.146] - 2026-12-18
 
+### Changed
+
+- Keep both release notes after merging main
+
 ### Fixed
 
+- Keep capacity history labels tied to the correct account
 - Add opt-in Wi-Fi discovery and distinguish unavailable network names
 - Preserve failed-network cooldowns and report inconclusive scans
 - Never infer the current Wi-Fi name from channel or signal strength
@@ -71,6 +288,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reconcile capacity notes with the latest release
+- Pin linked reports to the exported refill reading
 - Reproduce a Codex stream error on a pinned cloud turn
 - Check negotiated search safety and single-pin recovery across linked workers
 - Exercise timeout retry and cloud-local recovery across the replay boundary
@@ -81,6 +300,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prove window ownership before linked reports use it
+- Bind legacy capacity to its first identity and reject stale or unpaired readings
+- Keep placement exports unchanged and bind legacy history to the account
+- Read a shared ledger name once and keep organizations apart in legacy history
+- Carry the refill reading in a report-only export field
 - Let a linked pool move a Codex 502 that came before any output
 - Allow one safe move per linked Codex 502 and keep the client alive through it
 - Keep linked Codex recovery to one alternate and avoid replaying hosted searches
@@ -94,6 +318,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pin capacity history, projected windows and private billing on the terminal page
 - Hold a five-hour GLM reset for a refused session, pending the fix
 - Exercise GLM fallback and a nearly full window before card expiry
 - Check reset history changes and throttles during redemption
@@ -104,6 +329,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report measured window capacity and period-adjusted subscription costs
+- Keep endpoint estimates on long windows with modest usage
+- Report only identity-matched measurements and verified billing periods
+- Restart paired capacity readings after small refills
+- Ignore one-point rounding when finding refill breaks
+- Keep reused names, shared windows and default prices out of measured costs
+- Keep a learned organization and an in-flight window with their account
 - Separate tunnel outages from Wi-Fi loss and rediscover saved networks
 - Recheck automatic joins and respect active split VPNs
 - Hold on incomplete VPN reads and serialize manual takeover

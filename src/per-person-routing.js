@@ -144,14 +144,20 @@ export function perPersonForDisk(disk, memory, applied) {
 
 /** routing for the disk from a TUI save: the pin (mode, preferred account) from memory as
  *  before, and routing.perPerson from the DISK, with a toggle merged in when this save
- *  carries one. The key is written only when the disk has it. */
+ *  carries one. The key is written only when the disk has it. routing.limits (adaptive
+ *  per-account limits, its 'off' switch included) is hand-edited on disk only and is kept
+ *  exactly as the disk has it: a save never drops or rewrites it. */
 export function routingForDisk(diskRouting, memoryRouting, appliedSwitch) {
-  const current = diskRouting && typeof diskRouting === 'object' ? diskRouting.perPerson : undefined;
+  const disk = diskRouting && typeof diskRouting === 'object' ? diskRouting : {};
+  const current = disk.perPerson;
   const block = perPersonForDisk(current, memoryRouting?.perPerson, appliedSwitch) ?? current;
+  const pin = memoryRouting?.mode === 'preferred' ? memoryRouting?.pinExpiresAt : undefined;
   return {
     mode: memoryRouting?.mode || 'automatic',
     preferredAccount: memoryRouting?.preferredAccount || null,
+    ...(pin != null ? { pinExpiresAt: pin } : {}),
     ...(block !== undefined ? { perPerson: block } : {}),
+    ...(disk.limits !== undefined ? { limits: disk.limits } : {}),
   };
 }
 
@@ -196,7 +202,12 @@ export function routingFromDisk(diskRouting, memoryRouting, switchState) {
   return {
     mode: onDisk.mode || 'automatic',
     preferredAccount: onDisk.preferredAccount || null,
+    // The pin's end (design 6) rides with the pin: absent means a pin with no end, as before.
+    ...(onDisk.pinExpiresAt != null ? { pinExpiresAt: onDisk.pinExpiresAt } : {}),
     ...(block !== undefined ? { perPerson: block } : {}),
+    // routing.limits follows the disk, presence and absence alike (hand-edited only): the
+    // 'off' switch and every bound apply within one sync and stay applied.
+    ...(onDisk.limits !== undefined ? { limits: onDisk.limits } : {}),
   };
 }
 

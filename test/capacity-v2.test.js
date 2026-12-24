@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { CapacityLedger, mergeCycles, tankStatsFromCycles, segmentSlopes } from '../src/capacity-ledger.js';
 import { AccountManager, sanitizePlan, planMonthlyUSD } from '../src/account-manager.js';
 import { PoolLink } from '../src/pool-link.js';
+import { capacityBilling } from '../src/capacity-report.js';
 import { TUI } from '../src/tui.js';
 
 const FIVE_H = 5 * 3600_000, SEVEN_D = 7 * 86400_000;
@@ -163,7 +164,7 @@ test('V10: plan config → monthly price; Anthropic with no plan defaults to mon
   assert.equal(am.monthlyPriceFor(am.accounts[0]), 250, 'configured plan overrides the default');
   const codex = new AccountManager([{ name: 'c', type: 'oauth', provider: 'codex', accessToken: 't' }], 0.9);
   assert.equal(codex.monthlyPriceFor(codex.accounts[0]), null, 'Codex has no implicit Claude subscription price');
-  assert.equal(codex.capacityRows([0])[0].plan, null);
+  assert.deepEqual(capacityBilling({}, codex, codex.capacityRows([0])[0]), { plan: '--' }, 'Codex has no implicit plan');
   const g = new AccountManager([{ name: 'g', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'] }], 0.9);
   assert.equal(g.monthlyPriceFor(g.accounts[0]), null, 'no default for GLM');
   g.accounts[0].plan = sanitizePlan({ tier: 'GLM Coding Max', cadence: 'quarterly', priceUsd: 403.2, billingMonths: 3 });
@@ -187,7 +188,7 @@ function twoPoolAM() {
   link.status = { accounts: [
     { name: 'mk@gomokka', type: 'oauth', accountUuid: 'U1', enabled: true, status: 'active', inFlight: 0, quota: {},
       plan: { tier: 'Max 20x', cadence: 'monthly', priceUsd: 200, billingMonths: 1 },
-      cycles: { wk: [{ startedAt: Date.now() - 8 * 86400_000, endedAt: Date.now() - 86400_000, resetAt: Date.now() - 86400_000, tokens: 5e6, finalUtilization: 1.0, complete: true, axis: 'all' }], ses: [] },
+      cycles: { wk: [{ startedAt: Date.now() - 8 * 86400_000, endedAt: Date.now() - 86400_000, resetAt: Date.now() - 86400_000, tokens: 5e6, finalUtilization: 1.0, complete: true, axis: 'all', owned: true }], ses: [] },
       },
   ] };
   link.identities = new Map([['uuid:U1', { name: 'mk@gomokka', provider: 'anthropic', type: 'oauth' }]]);

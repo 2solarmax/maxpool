@@ -16,11 +16,97 @@
 
 ---
 
-## 2026-12-20 — selectable account sharing (development branch)
+## 2026-12-20 — selectable account sharing
 
 The account sharing policy controls how automatic rows are allocated between callers.
 A terminal assignment is independent of the selected policy. Keep the existing routing
 behavior until a policy or assignment is explicitly selected. See README for the controls.
+
+## 2026-12-20 — capacity history labels, boot order and narrow terminals
+
+Stamp usage with the login's own identity, not the workspace inferred for
+cache placement. Usage saved before a workspace is known is never credited to
+one learned later: a display name can pass between logins, and one binding
+per name cannot tell them apart. Such usage counts only while no workspace is
+known for that user anywhere here (2026-12-20; supersedes the same-login
+qualification tried earlier that day). The cost is fewer kept weeks for an
+account whose workspace was learned after its first use. Keep unqualified usage
+and prices out of a known workspace's report, whether the source is local or
+linked. A moved ledger retains its name binding.
+
+A link row that names no workspace proves ownership only where this pool knows
+no workspace for that user; otherwise its windows are withheld and its plan
+entry does not price the row. A sender never exports a claim that depends on a
+workspace missing from the link row. Reconcile proven link-scoped plan entries
+before local ones; an incomplete link entry falls back to a compatible local
+term. Compare only populated billing fields, and price only from one complete
+term. The primary mirror is not a billing preference. Reading capacity or
+exporting ownership writes nothing.
+
+An upstream login that learns its workspace between polls is still one account.
+The viewer still mirrors both snapshots (mirrors feed routing, which this leaves
+alone), but a report reads only the enabled copy and skips the disabled one it
+superseded, whose stale snapshot would otherwise outvote the verified copy until
+restart. Supersession needs the same login: a slot name reused for another login
+leaves the first account's mirror its own last snapshot, which still counts. A
+link that is down disables every mirror at once, so none counts as superseded.
+The row's live reading comes from whichever member can prove its window, not
+the one the display order put first; a member with unproven use of the same
+window still withholds the estimate. One member's plan is read from every
+source: a registry row that carries only the billing period does not hide a
+complete plan entered for the account, and a differing fact stays a conflict.
+Two incomplete sources that agree are one plan shown with a question mark, not a
+conflict. The amounts decide everywhere, on one account and across a laptop
+account and its mirror: equal amounts are one plan (labelled renews when a
+complete renewal quote supplies the price), different amounts are Multiple
+plans. Accounts of one row are compared on every current row each states,
+under the same rule as the rows of one account, so an amount recorded only in
+an incomplete row is not hidden by another account's plan. Whether an amount is the next renewal or the price paid describes that
+amount and is not a second plan by itself. A renewal quote with no currency is
+incomplete, so it falls back to the plan or linked term instead of conflicting
+with it (2026-12-21).
+
+Use the same account group for estimates and missing-history labels. A local
+namesake is not evidence that a linked account has unverified history.
+A worker restores its capacity ledger after every account source has loaded,
+so weeks saved before identity stamps stay with the provider that measured them.
+A name held by an account whose identity is not known yet, or by a configured
+provider that did not load, keeps its history waiting; it is bound when a holder
+of the same provider kind learns its identity. The kind expected for a name is
+saved with the ledger, so another kind of account under that name never takes it,
+before or after a restart. A replacement of the same kind cannot be told apart
+from a key rotation.
+One week used by several pools is one shared quota. The report reads every
+contributor: each local ledger name, each linked pool, and a ledger left under a
+mirror's pre-migration name. Each window there is this identity's (its owner stamp
+matches this row), another account's (a different user, or two known different
+organizations: it never shared this quota, so it counts for nothing), or of unknown
+owner. An owner that cannot be resolved, such as a login without an organization or
+an api-key account, is unknown, never another account's. When another
+contributor's part is not proven, is on the older token axis, is still an open window
+(bounded by its known window start), or a full source may have dropped older weeks, the
+report withholds those weeks across all sources. Counting part of
+the tokens would read a smaller tank and a higher cost per token. N carries † when
+history is withheld. A ledger window saved before refill stamps is marked from its
+own readings, so a merge never pairs two tanks. Routing still reads its own ledger.
+A plan recorded under any local alias of an identity prices the row, whatever the
+table order; a current term beats an ended one. Two aliases with different current
+terms read Multiple plans rather than a price chosen by order. A projected 5h-only
+figure carries no live percentage, and Med-3, the basis of the price, stays beside it
+on narrow screens.
+A linked window ends at its quota reset even when it started late. The first
+reading after a small refill is kept on the cycle, because sample thinning can
+drop it and pair two tanks. One placement change follows from it: a laptop-and-cloud
+week that spans a refill on either side is marked as a refill when merged, so the
+router no longer divides summed tokens by a post-refill quota (it read 2.2× the
+tank); that merged week has no estimate in either view. A local refill week is still
+measured from its readings after the refill. A fall of two points is always read as a
+refill, because a stray late reading and a small refill look the same in tokens and
+quota. This can withhold a window or shorten the measured span, making rounding
+matter more in either direction. The frequency of late readings is unknown.
+At 80 columns the price column outlives the summary
+columns, every legend line fits, and the legend names each marker, the first-week
+date and the 5h projection in both views.
 
 ## 2026-12-18 — unreadable images in a replayed transcript
 
@@ -38,6 +124,31 @@ session (its session header, else its affinity hash) is then latched in memory, 
 the first send; a restart costs one rejected send before it latches again. The attempt is released neutral only when
 a damaged image was found; otherwise the 400 surfaces unchanged with a log line. The z.ai wording is matched from one
 measured session; damaged `document` blocks are not covered.
+
+## 2026-12-17 — terminal capacity estimates and subscription periods
+
+Use the full observed token/quota change rather than the median of unequal steps.
+Keep the recent median for cost, show first-window pricing as live, and project
+5h-only plans at 168/5 in every weekly column. Use the operator's own terms in
+their currency. Never attach a namesake's history across identities. Reporting
+is separate from placement; no ledger migration or commercial data on the link.
+Only identity-matched local rows contribute history. A linked live window needs
+the exported disabled and refill flags; older pools show only their %. Weekly
+plans no longer price from 5h × 5.5. Provider amounts need currency and period.
+Local windows record each identity that adds tokens; a handoff or folded tail keeps
+the union, and an unknown contributor makes the window unproven. History from before
+stamps belongs to the account (not its key form) holding its name at the first boot
+after this change; names nobody holds then stay unattributed. A name reused before
+that boot cannot be detected. A window open at upgrade stays unproven.
+Linked windows carry an owned flag computed on their own pool, never owner keys;
+reports skip flagless history from older pools, and snapshots and quota readings
+past their reset.
+Exports add report-only refill fields; placement samples and flags are unchanged, with one exception: a
+laptop-and-cloud week that spans a refill is withheld from placement's median too, instead of dividing summed
+tokens by the post-refill quota. Live estimates use the tokens
+recorded with the latest reading. Current stays blank while another pool's window
+for that account is active. Default Claude prices are est; renewal amounts that differ
+from the paid amount are marked renews.
 
 ## 2026-12-17 — one move after a linked Codex 502
 
@@ -140,13 +251,19 @@ Status marks each row `perPerson.linkUsable` for the polling key's person; the M
 row marked false. The operator's preferred row or a forced retry goes as that one row. An
 error reply without the capability header leaves the protocol on; a success without it
 turns it off. A warm pick
-stays a plain pin (so the busy wait works) unless the chat is going home. An old Mac's bare
+stays a plain pin (so the busy wait works) unless the chat is going home. A warm GLM pick
+whose row is full uses the set instead (z.ai has no busy wait and one shared cache), and
+the Mac offers every GLM sibling whatever its own busy view says (its depth is a 30 s
+snapshot; the cloud skips a full row). An old Mac's bare
 pin is served as today and counted as a "legacy pin"; a new Mac toward an old cloud sends
 only the pin, so either side can be released first or rolled back.
 Observability: one `[Maxpool] served person=… account=… family=… placement=…` line per
 served request (no prompt text, no session ids); status carries each account's assignment,
 who it served in the last 10 minutes and distinct people per 10 min / 5 h / 7 d, plus
-7-day counts of borrowed turns, return-home moves and legacy pins.
+7-day counts of borrowed turns, return-home moves and legacy pins. A pinned refusal that
+moves the request ends its "attempt failed" line with `[offered=N warm=0|1 depth=I/L]`:
+the rows offered, whether the pick was the warm holder, and the depth the cloud reported
+(no names).
 Terminal view: the accounts table adds four fixed-width columns between the reset cells and
 the quota bars, in the Final Copy words: "Assigned to" (name, plus "only" when exclusive),
 "Used by" (people served in the last 10 minutes, "(borrowed)" after anyone who is not the
@@ -242,6 +359,43 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 ---
 
 ## Decisions
+
+### 2026-12-23 · #23 — Maxbar mutes sound at night
+
+Notifications kept waking people beside an awake Mac. Maxbar can now mute every output between two times of day and restore only what it muted. It mutes when the night starts and when the screen is locked; between those, a hand unmute or newly connected headphones are left alone. Muting is off by default. What Maxbar has to restore is saved before anything is muted, so a restart does not lose it.
+
+### 2026-12-23 · #22 — Requests only Claude can answer go to a Claude account
+Owner decision. Claude Code asks for its connector list (`GET /v1/mcp_servers`), and the pool spread that request like chat traffic, so GLM accounts answered 404 and the session could miss its connectors. Every `/v1` path outside `/v1/messages` and `/v1/models` now goes to a Claude account when one can take it (`preferClaudeEndpoint`). With none available it routes as before. If no Claude account then answers, it waits at most the short `count_tokens` limit (8 s) for one, and not at all for a network failure (a linked pool's 503 included) that comes after that long, such as an account that never replied. The request claims no account for its person and never binds a chat, nor touches one whose home or current account is another provider's: a GLM chat waiting out peak hours on Claude still goes home. A pin, a named provider and the terminal's profile still win, so a GLM-only terminal is unchanged. Either end of a link applies it to the requests it places.
+
+### 2026-12-23 · #21 — A busy Claude peer's room is read from its own replies
+
+The reset hold trusted only the background usage check (5 minutes or newer). That endpoint is rate-limited per address, so checks can fall 7–8 minutes apart, and peers that were serving with plenty of weekly room stopped counting: a held reset was then spent. A Claude reply carries the same weekly number, so it now counts as the reading (`quota.weeklyHeaderAt`, same 5 minutes). An account with a five-hour window needs that number from a reply too. The last check must still be under 30 minutes old, because only the check reads the per-model limits. Two roomy accounts per held wall, and every other hold rule, are unchanged.
+
+### 2026-12-23 · #20 — Maxbar goes back from a hotspot with no internet
+
+On 2026-12-21 and again on 2026-12-22 Maxbar moved a Mac from its Wi-Fi to the hotspot after four failed checks. The hotspot had no internet each time, and the Wi-Fi's 10-minute retry delay then kept the Mac on the dead hotspot until it was switched back by hand. The rule dates from 2026-11-19, so this is not a regression. The failed checks were probably not a network outage: on 2026-12-23, with the Mac at a load average above 300, opening any connection took from a fraction of a second to over 5 (up to 1.8 s to the router itself), while pings and DNS answered at once, and each of the two web checks gave up after 5 s. Now both sites are asked together with 10 s each, and a check where no page arrives but the internet answers a ping does not count towards the eight failed checks a connected Wi-Fi now needs before Maxbar leaves it, only towards a limit of 24 in all; the hotspot and no-link thresholds (four and two) are unchanged. When Maxbar moves the Mac from a connected saved Wi-Fi that failed those checks to a hotspot that fails its first two, it looks for Wi-Fi at once. As long as that hotspot has not worked, a saved Wi-Fi waiting only because it had no internet is tried again; one whose join was refused or failed waits its pause. Once the Mac is on a Wi-Fi reached that way, other saved Wi-Fi is still looked for, but the hotspot is not dialed for 10 minutes from there unless internet returns or the user steps in (lid opened, hotspot renamed or joined by hand, Auto-join off); with no link, or on another network, the ordinary rules apply. A hotspot that has worked since (a short gap must not swap it for a Wi-Fi known to be dead), a hotspot chosen with Join hotspot now or picked after the return, another phone, Auto-join off and Location access off keep the ordinary rules. A no-internet failure never shortens a retry delay that is running; a refusal replaces it with its own short one. `tools/maxbar/test_watchdog.py` replays the real poll, search and dial code against a scripted radio.
+
+### 2026-12-23 · #19 — GLM uses its whole weekly quota
+
+Owner decision. At `weeklyCriticalThreshold` (95%) an account becomes last resort, and a link stops offering it beside a pick. For GLM that left accounts idle until their weekly reset while requests moved to Claude or Codex, and unused weekly quota is lost at the reset. A z.ai account with a weekly reading now stays `reserve` from 85% up to 100% (`_spendsWholeWeek`): behind healthier GLM accounts, and still "GLM has room" for the move-over table, so a When out cell does not open for it. It never turns `critical`, not even in the pre-reset window: that tier drops chat bindings and counts GLM as out. Its price falls to the drain-first one as the reset nears (`_reserveCost`). Where the routing mode lets a chat choose Claude freely, it still may, exactly as for an account at 85-95%. At 100% it is `exhausted`, and usage caps still win. Kimi, Claude and Codex keep the last-resort band, and so does a z.ai plan with no weekly window. Both pools need the release: the Mac decides what it offers, the cloud what it serves.
+
+### 2026-12-21 · #18 — A Claude peer with no five-hour window has room by its weekly
+
+The reset hold (keep a banked weekly reset while two other accounts have room) counted a Claude peer only with a five-hour reading. Since Anthropic stopped sending that window, no Claude peer counted and every reset was spent at the weekly wall. A peer whose quota says `fiveHourAbsent` and holds no 5h reading is now judged by its weekly room, as a Codex peer with no five-hour window already was. Every other hold rule is unchanged.
+
+### 2026-12-21 · #17 — Claude rows Anthropic reports no five-hour window for
+
+Since 2026-12-20, Anthropic's answers for the pool's Claude accounts carry the weekly window and no five-hour window: no `-5h-` header on live responses, and no `session` entry in the usage read. Record that as positive knowledge (`quota.fiveHourAbsent`), the twin of `weeklyAbsent`. A 5h reading or a five-hour refusal clears it. A window name this build does not know leaves it as it was, and is logged once by name. The row reads `active` with `Ses none`. "Unchecked", and its note, stay only on a row with no usable answer. Routing and reset decisions are unchanged. Window names (never values) are kept in the status for checking.
+
+### 2026-12-20 · #16 — Separate own-account waits from capacity waits
+
+Headroom still reports every router wait, but a request waiting only for its own account is not evidence of a shortage. Use queue waits for the waited share, slowest 5%, live hold age and minimum lasting waits for the refusal share. A request held for both reasons counts once as a queue wait. Any refusal still makes headroom at least tight. Network recovery holds are described as queue waits, not waits for free accounts. Only workers that advertise reason accounting show the own-account explanation. Routing is unchanged.
+
+### 2026-12-20 · #15 — Adaptive admission for Claude, Codex, GLM and Kimi
+
+Measure simultaneous requests on the serving worker. One burst of account-level throttling lowers the working limit once. Quota resets, provider cooldowns and hard ceilings still apply. For Claude, wait 30 seconds before learning from a short 429 with both quota windows healthy. Require another Claude account to complete an answer and discard the observation on conflicting evidence. The request itself does not wait for classification. A 529 never teaches an individual limit.
+
+Keep serving at the reduced limit until a real request completes at the next depth. If no eligible route has room, the serving worker can admit one extra request per family, including a linked pin to its nominated account during recovery. Trials are due after 30–40 minutes, or after 15 clean minutes when completed answers have used the working depth. A refused extra request keeps the working limit and spaces retries at 1, 2, then 4 hours; this survives restart. The ordinary one-hour gate does not override recovery. `routing.limits.mode: "off"` retains the previous routing behavior.
 
 ### 2026-12-17 · #14 — Make Wi-Fi name access explicit
 

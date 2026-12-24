@@ -29,16 +29,22 @@ export const SHARING_HINTS = Object.freeze({
   balance: 'no per-person preference',
 });
 
+/** The same names for the routing screen's control row, which must fit 80 columns. */
+export const SHARING_SHORT = Object.freeze({
+  fixed: 'fixed', exclusive: 'one at a time', 'last-resort': 'last resort', balance: 'balance',
+});
+
+/** What the screen and the command offer, `null` first: no policy, the per-person rules from
+ *  before policies existed. It is the way back from any policy. */
+export const SHARING_CHOICES = Object.freeze([
+  Object.freeze({ id: null, label: 'No policy', hint: 'own accounts first, a teammate\'s when full (the e switch)' }),
+  ...SHARING_POLICIES.map(id => Object.freeze({ id, label: SHARING_LABELS[id], hint: SHARING_HINTS[id] })),
+]);
+
 /** The policy a routing.perPerson block names, or null (none set: the earlier behaviour). */
 export function sharingPolicyOf(block) {
   const p = block && typeof block === 'object' && !Array.isArray(block) ? block.policy : undefined;
   return typeof p === 'string' && SHARING_POLICIES.includes(p) ? p : null;
-}
-
-/** The policy after `current` in the terminal's cycle. */
-export function nextSharingPolicy(current) {
-  const i = SHARING_POLICIES.indexOf(current);
-  return SHARING_POLICIES[(i + 1) % SHARING_POLICIES.length];
 }
 
 /** Policies where accounts move between people on demand (no daily shares). */

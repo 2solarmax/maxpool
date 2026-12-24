@@ -1,7 +1,7 @@
 name: Maxbar
 
 # Maxbar is Swift and only builds on macOS, so ci.yml (ubuntu, Node) never
-# compiles it. This workflow runs the Wi-Fi exclusion checks and the app build
+# compiles it. This workflow runs the Wi-Fi and night mute checks and the app build
 # (ad-hoc signed by build.sh, no signing identity needed). Path-filtered on
 # purpose: it is NOT a required check, so skipping it cannot block a merge.
 # maxpool is public, so the standard macOS runner bills nothing; never
@@ -26,13 +26,68 @@ concurrency:
 jobs:
   maxbar:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Wi-Fi exclusion checks
         run: bash tools/maxbar/test_wifi_exclusions.sh
+      - name: Night mute checks, and proof that they can fail (mutation)
+        run: |
+          bash tools/maxbar/test_night_mute.sh
+          # Each mutant changes one line and must fail the check named next to it.
+          run_mutant() {
+            local name="$1" old="$2" new="$3" expect="$4" out
+            local dir="$RUNNER_TEMP/night-$name"
+            mkdir -p "$dir"
+            python3 - tools/maxbar/NightMute.swift "$dir/NightMute.swift" "$old" "$new" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          if src.count(sys.argv[3]) != 1:
+              sys.exit("mutation did not apply exactly once: update the pattern in maxbar.yml")
+          pathlib.Path(sys.argv[2]).write_text(src.replace(sys.argv[3], sys.argv[4]), encoding="utf-8")
+          PY
+            if out=$(bash tools/maxbar/test_night_mute.sh "$dir/NightMute.swift" 2>&1); then
+              echo "$out"; echo "mutant '$name' survived: the checks cannot fail"; exit 1
+            fi
+            echo "$out" | grep -q "^FAIL .*$expect" || { echo "$out"; echo "mutant '$name' did not fail its check (compile error?)"; exit 1; }
+            echo "mutant '$name' killed"
+          }
+          run_mutant midnight 'minute >= from || minute < until' 'minute >= from && minute < until' \
+            'night runs past midnight'
+          run_mutant fights-the-user '} else if handled.contains(output.uid) {' \
+            '} else if false {' \
+            'sound turned back on at night stays on'
+          run_mutant unmute-after-lock 'if output.muted {' \
+            'if output.muted { continue }; if output.muted {' \
+            'after a lock and unlock, the first unmute by hand holds'
+          run_mutant lock-ignored '(locked && !wasLocked)' \
+            'false' \
+            'locking the screen mutes it again'
+          run_mutant relocks '(locked && !wasLocked)' \
+            'locked' \
+            'a screen that stays locked does not mute it again'
+          run_mutant cuts-headphones 'sweep || locked || owed.contains(output.uid)' \
+            'true' \
+            'headphones connected while the Mac is in use keep their sound'
+          run_mutant locked-newcomer 'sweep || locked || owed.contains(output.uid)' \
+            'sweep || owed.contains(output.uid)' \
+            'an output that appears while the screen is locked is muted'
+          run_mutant returned-output 'handled.intersection(outputs.map(\.uid))' \
+            'handled' \
+            'a muted output that drops out and returns with sound is muted again'
+          run_mutant restores-a-hand-mute 'owed.contains($0.uid) && set($0.uid, false)' \
+            'set($0.uid, false)' \
+            'sound muted by hand before the night stays muted'
+          run_mutant takeover-restored 'owed.remove(output.uid)   // turned' \
+            '// turned' \
+            'sound taken over by hand'
+          run_mutant saved-too-late '        save(owed)' \
+            '        _ = owed' \
+            'what Maxbar must restore is saved before it is muted'
+      - name: Watchdog decisions (replayed with synthetic links)
+        run: python3 tools/maxbar/test_watchdog.py
       - name: Checks fail on a broken matcher (mutation)
         run: |
           # Prove the checks can fail: a copy whose filter lets everything through must die.
@@ -50,6 +105,450 @@ jobs:
           fi
           echo "$out" | grep -q '^FAIL ' || { echo "$out"; echo "mutant died without a failed check (compile error?)"; exit 1; }
           echo "mutant killed by a failed check"
+      - name: Saved-network join retry fails on a broken bound (mutation)
+        run: |
+          # Prove the new join checks can fail. Each mutant changes one line of the
+          # retry logic and must fail the check named next to it. Naming the check
+          # keeps a compile error or an unrelated failure from passing as a kill.
+          run_mutant() {
+            local name="$1" file="$2" old="$3" new="$4" expect="$5"
+            local dir="$RUNNER_TEMP/mutant-$name"
+            mkdir -p "$dir"
+            python3 - "$file" "$dir/$(basename "$file")" "$old" "$new" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          old, new = sys.argv[3], sys.argv[4]
+          if src.count(old) != 1:
+              sys.exit("mutation did not apply exactly once: update the pattern in maxbar.yml")
+          pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="utf-8")
+          PY
+            local out
+            if out=$(bash tools/maxbar/test_wifi_exclusions.sh tools/maxbar/WiFiExclusions.swift "$dir/$(basename "$file")" 2>&1); then
+              echo "$out"; echo "mutant '$name' survived: the checks cannot fail"; exit 1
+            fi
+            echo "$out" | grep -q "^FAIL .*$expect" || { echo "$out"; echo "mutant '$name' did not fail its check (compile error?)"; exit 1; }
+            echo "mutant '$name' killed by: $(echo "$out" | grep "^FAIL .*$expect" | head -1)"
+          }
+          H=tools/maxbar/WiFiHandoff.swift
+          run_mutant fourth-try "$H" \
+            'isTransientJoinError(err), tries < attempts else { break }' \
+            'isTransientJoinError(err), tries < attempts + 1 else { break }' \
+            'gives up after three temporary refusals'
+          run_mutant no-stop-on-move "$H" \
+            'if (self == latest && phoneName == latest.phoneName) || !latest.associated { return nil }' \
+            'return nil' \
+            'never retry over a network someone else joined'
+          run_mutant long-refusal-bench "$H" \
+            'let base = transientJoin ? kWiFiRefusedCooldownSeconds : kWiFiCooldownSeconds' \
+            'let base = kWiFiCooldownSeconds' \
+            'a refused join sits out the short pause'
+          run_mutant retry-a-timeout "$H" \
+            'if joinErrorCode(text) == CWJoinError.invalidParameter.rawValue { return true }' \
+            'if joinErrorCode(text) != nil { return true }' \
+            'a join timeout is not retried'
+          # The bench state lives where these can reach it: a controller-only counter was
+          # once left unwritten, and a network with no internet was retried every 10 min
+          # instead of backing off.
+          run_mutant no-internet-count-not-kept "$H" \
+            'failures[kind, default: [:]][ssid] = n' \
+            'failures[kind, default: [:]][ssid] = n > 1 ? 1 : n' \
+            'repeat no-internet failures double the pause up to 2 h'
+          run_mutant one-kind-wipes-the-other "$H" \
+            'let n = (failures[kind]?[ssid] ?? 0) + 1' \
+            'let n = (failures[.refused]?[ssid] ?? 0) + (failures[.failed]?[ssid] ?? 0) + 1' \
+            'a refusal does not touch the no-internet count'
+          run_mutant timed-out-join-judged-at-once "$H" \
+            'return wentThrough ? .fellToPhone : (ranOut ? .refused : .watching)' \
+            'return wentThrough ? .fellToPhone : .refused' \
+            'still on the phone right after a timed-out join is not a verdict'
+          run_mutant timed-out-join-redials-the-phone "$H" \
+            'return wentThrough ? .fellToPhone : (ranOut ? .refused : .watching)' \
+            'return wentThrough || ranOut ? .fellToPhone : .watching' \
+            'still on the phone when the trial runs out means the join was refused'
+          run_mutant refused-network-gets-three-tries "$H" \
+            'priorRefusals == 0 ? 3 : 1' \
+            '3' \
+            'a network macOS has refused gets one try per look'
+          run_mutant error-code-reads-a-name "$H" \
+            'guard line.hasPrefix("Error: -") else { continue }' \
+            'guard line.contains("Error: -") else { continue }' \
+            'an error code counts only at the start of a line'
+          run_mutant verdict-split-at-last-separator "$H" \
+            'guard let range = text.range(of: kByNameAnswer) else { return Substring(text) }' \
+            'guard let range = text.range(of: kByNameAnswer, options: .backwards) else { return Substring(text) }' \
+            'the verdict starts at the first separator, so a name holding one is still part of the by-name answer'
+          # An open twin of a saved secured network must never be joined directly.
+          run_mutant open-twin-joined "$H" \
+            'case .secured: return offers.secured && !offers.open && !offers.owe' \
+            'case .secured: return true' \
+            'an open access point with a saved secured network'"'"'s name is not joined'
+          run_mutant unknown-security-trusted "$H" \
+            'case .unknown: return false' \
+            'case .unknown: return true' \
+            'a saved network whose security is unknown is never joined directly'
+          run_mutant timed-out-join-reached-by-any-network "$H" \
+            'let provenTarget = currentName == target && onSavedNetwork' \
+            'let provenTarget = onSavedNetwork' \
+            'a timed-out join that ends on another network did not reach the target'
+          run_mutant timed-out-join-reached-by-look-alike "$H" \
+            'let provenTarget = currentName == target && onSavedNetwork' \
+            'let provenTarget = currentName == target' \
+            'a timed-out join that ends on an open look-alike with the name did not reach the target'
+          run_mutant timed-out-trial-clock-restarts "$H" \
+            'func trialClockMayRestart(fromTimeout: Bool, reached: Bool = false) -> Bool { !fromTimeout || reached }' \
+            'func trialClockMayRestart(fromTimeout: Bool, reached: Bool = false) -> Bool { true }' \
+            'a timed-out join'"'"'s trial clock is not pushed forward'
+          run_mutant expired-bench-still-blocks "$H" \
+            'Set(until.filter { $0.value > now }.keys)' \
+            'Set(until.keys)' \
+            'an expired bench no longer blocks the network, even before the sweep'
+          # A look-alike macOS joined by itself must not reset the saved network's backoff.
+          run_mutant bench-reset-by-look-alike "$H" \
+            'onlineOverWiFi && !underTrial && name != nil && isSavedNetwork' \
+            'onlineOverWiFi && !underTrial && name != nil' \
+            'online over a look-alike with the name does not lift the saved network'"'"'s bench'
+          # The security mappings feed the open-twin rule. savedWiFiAuth's switch is exhaustive,
+          # so a dropped case there fails the build; the offered list is not, and is pinned here.
+          run_mutant secured-type-dropped "$H" \
+            'secured: [.wep, .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,' \
+            'secured: [.wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal, .dynamicWEP,' \
+            'every password and enterprise type is reported as secured when offered'
+          run_mutant link-security-ignored "$H" \
+            'offeredWiFiAuth { $0 == security }' \
+            'offeredWiFiAuth { _ in true }' \
+            'a link with a known type offers exactly that type'
+          run_mutant cancelled-join-retried "$H" \
+            'if let stop = answer.stop, answer.error == nil {' \
+            'if let stop = answer.stop, answer.error == nil, false {' \
+            'a join cancelled after its rescan stops at once and is never retried'
+          run_mutant stop-after-refusal-retried "$H" \
+            'if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }' \
+            '_ = answer.stop' \
+            'a link change after a refused direct try keeps the refusal'
+          run_mutant timed-out-trial-pending-for-ever "$H" \
+            'elapsed < timeoutTrialDeadline(trialSeconds: trialSeconds)' \
+            'true' \
+            'past its deadline a timed-out trial is retired on a poll that could not judge it'
+          run_mutant join-over-newer-choice "$H" \
+            'if let linkStop { return .stop(linkStop) }' \
+            '_ = linkStop' \
+            'no join is sent over a network someone else picked'
+          run_mutant reached-trial-retired "$H" \
+            '!reached && !timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds)' \
+            '!timeoutTrialMayStayPending(elapsed: sinceBegan, trialSeconds: trialSeconds)' \
+            'a timed-out join that reached the target is judged, not retired, past the deadline'
+          # A join that did not hold must sit out its bench, or the next look joins it again.
+          run_mutant other-network-left-unbenched "$H" \
+            'return ranOut ? (wentThrough ? .leftTarget : .refused) : .watching' \
+            'return ranOut ? (wentThrough ? .inconclusive : .refused) : .watching' \
+            'a join that went through, then another network with no internet: the target did not hold'
+          # A refusal macOS already gave is kept when the link changes before the next route.
+          run_mutant link-stop-drops-the-refusal "$H" \
+            'if let stop = answer.stop { return (JoinOutcome(error: error, tries: tries), stop) }' \
+            'if let stop = answer.stop { return (JoinOutcome(error: nil, tries: tries), stop) }' \
+            'a link change after a refused direct try keeps the refusal'
+          run_mutant refusal-lost-on-rescan-stop "$H" \
+            'return (JoinOutcome(error: error, tries: tries - 1), late ? .joined : stop)' \
+            'return (JoinOutcome(error: nil, tries: tries - 1), late ? .joined : stop)' \
+            'a refusal is kept when the next try is stopped by a link change during its rescan'
+          # An open profile saved with a secured network's name must not weaken it.
+          run_mutant first-profile-decides "$H" \
+            'for kind in [SavedWiFiAuth.unknown, .secured, .owe, .open] where kinds.contains(kind) { return kind }' \
+            'if let kind = kinds.first { return kind }' \
+            'a saved open profile with a secured network'"'"'s name never weakens it'
+          run_mutant return-over-hand-picked-network "$H" \
+            '!associated || onLeftFor' \
+            'true' \
+            'the phone is not re-dialed over a network someone picked after a failed join'
+          # An associated link whose name cannot be read must never pass, or fail, as the target.
+          run_mutant unnamed-link-trusted "$H" \
+            'guard let currentName else { return .otherLink }' \
+            'guard let currentName else { return .target }' \
+            'an associated link whose name cannot be read is not proven to be the target'
+          run_mutant other-phone-dials "$H" \
+            'onPhone && (currentName == target || currentName == hotspot)' \
+            'onPhone && currentName != target' \
+            'another phone picked by hand is another link'
+          run_mutant unnamed-phone-owned "$H" \
+            'onPhone && (currentName == target || currentName == hotspot)' \
+            'onPhone && (currentName == nil || currentName == target || currentName == hotspot)' \
+            'an unnamed phone link is not proven to be the trial'"'"'s phone'
+          run_mutant link-names-drop-phone "$H" \
+            'path.phoneName = path.isPhone && associatedName?.isEmpty == false ? associatedName : nil' \
+            'path.phoneName = nil' \
+            'a phone link built as wifiPath() builds it carries its own name'
+          run_mutant grace-owns-return "$H" \
+            'ReturnToPhone(leftFor: provenTarget ? ssid : nil)' \
+            'ReturnToPhone(leftFor: ssid)' \
+            'judged on no link yet: the way back starts only from no link'
+          run_mutant phone-name-in-equality "$H" \
+            '&& a.vpnServiceActive == b.vpnServiceActive && a.networkName == b.networkName' \
+            '&& a.vpnServiceActive == b.vpnServiceActive && a.networkName == b.networkName && a.phoneName == b.phoneName' \
+            'a phone'"'"'s own name never makes two readings of one link unequal'
+          run_mutant uncertain-outage-not-benched "$H" \
+            'guard let saved, saved != .unknown, linkSecurity != .unknown else { return true }' \
+            'guard let saved, saved != .unknown, linkSecurity != .unknown else { return false }' \
+            'an offline network whose security cannot be compared is benched'
+          run_mutant duplicate-candidate-tried-twice "$H" \
+            'return names.filter { seen.insert($0).inserted }' \
+            'return names' \
+            'a name listed twice is tried once per look'
+          run_mutant separator-in-a-name "$H" \
+            'let kByNameAnswer = "\u{0} | by name: "' \
+            'let kByNameAnswer = " | by name: "' \
+            'a not-found answer whose network name looks like the route separator is still a refusal'
+          run_mutant phone-name-dropped "$H" \
+            'func trialPhoneName(_ path: WiFiPath) -> String? { path.isPhone ? path.phoneName : nil }' \
+            'func trialPhoneName(_ path: WiFiPath) -> String? { nil }' \
+            'another phone'"'"'s own name reaches the classifier'
+          run_mutant late-success-not-sent "$H" \
+            'return (JoinOutcome(error: error, tries: tries - 1), late ? .joined : stop)' \
+            'return (JoinOutcome(error: error, tries: tries - 1), stop)' \
+            'on the target after a sent try is a late success'
+          run_mutant recovery-ignored "$H" \
+            'if recovered { return .stop(.recovered) }' \
+            '_ = recovered' \
+            'an outage search sends nothing more once the current link works again'
+          run_mutant late-success-owns-return "$H" \
+            'func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget && ownJoin }' \
+            'func returnFromTrialNetwork(provenTarget: Bool, ownJoin: Bool) -> Bool { provenTarget }' \
+            'a late success after a refusal may be someone'"'"'s pick'
+          run_mutant fallback-claims-late-target "$H" \
+            'return JoinAnswer(direct, stop: direct == nil ? .alreadyOn : .joined)' \
+            'return JoinAnswer(direct, stop: .alreadyOn)' \
+            'a target observed before fallback preserves the direct refusal'
+          run_mutant replace-different-phone "$H" \
+            'if replacingPhone { return isPhone && phoneName != nil && phoneName == latest?.phoneName }' \
+            'if replacingPhone { return isPhone }' \
+            'a changed phone name during wake cancels replacement'
+          run_mutant timeout-taken-for-late-success "$H" \
+            'guard let error, !timedOutJoin(error) else { return false }' \
+            'guard let error else { return false }' \
+            'a timed-out join seen on the target keeps its own trial'
+          run_mutant other-phone-not-benched "$H" \
+            'onPhoneSubnet && !ownPhone && wentThrough' \
+            'false' \
+            'a join that ends on another phone hotspot benches its target'
+          run_mutant reached-timeout-clock-frozen "$H" \
+            'func trialClockMayRestart(fromTimeout: Bool, reached: Bool = false) -> Bool { !fromTimeout || reached }' \
+            'func trialClockMayRestart(fromTimeout: Bool, reached: Bool = false) -> Bool { !fromTimeout }' \
+            'a timed-out join that reached the target restarts its clock like any join'
+          run_mutant other-network-passes "$H" \
+            'return currentName == target && onSavedNetwork ? .target : .otherLink' \
+            'return currentName == target || !fromTimeout ? .target : .otherLink' \
+            'after a join that went through, a different readable network is not the target'
+          # The dead-phone rules (2026-12-21): each is checked alone.
+          run_mutant linked-wait-four "$H" \
+            'return slow ? 24 : 8' \
+            'return slow ? 24 : 4' \
+            'seven failures on the new route are not enough'
+          run_mutant phone-wait-eight "$H" \
+            'if onPhone == true { return 4 }' \
+            'if onPhone == true { return 8 }' \
+            'the phone keeps its old four-check rule'
+          run_mutant no-link-wait-eight "$H" \
+            'guard associated == true else { return 2 }' \
+            'guard associated == true else { return 8 }' \
+            'physical link loss: due after two checks'
+          run_mutant retry-any-phone "$H" \
+            '!hotspot.isEmpty, path.phoneName == hotspot else { return false }' \
+            '!hotspot.isEmpty else { return false }' \
+            'another phone is someone'"'"'s choice: ordinary rules'
+          run_mutant retry-off-phone "$H" \
+            'let path, path.isPhone,' \
+            'let path,' \
+            'a link off the phone subnet is not the phone, whatever name it carries'
+          run_mutant retry-over-hand-join "$H" \
+            'guard autoJoin, !manualJoining, !handJoined, let path, path.isPhone,' \
+            'guard autoJoin, !manualJoining, let path, path.isPhone,' \
+            'a hand-chosen phone, Auto-join off or a manual join in progress: ordinary rules'
+          run_mutant retry-lifts-refusal "$H" \
+            'benched(ssid, now: now) != nil && (heldUntil[ssid] ?? .distantPast) <= now' \
+            'benched(ssid, now: now) != nil' \
+            'a Wi-Fi macOS just refused waits its short pause'
+          run_mutant refusal-keeps-long-pause "$H" \
+            'until[ssid] = end                      // macOS just refused: its short pause replaces the old one' \
+            'until[ssid] = max(running ?? end, end)' \
+            'a refusal starts its short pause in place of a longer one'
+          run_mutant failure-shortens-pause "$H" \
+            'until[ssid] = max(running ?? end, end)   // having no internet never shortens a running pause' \
+            'until[ssid] = min(running ?? end, end)   // having no internet never shortens a running pause' \
+            'a no-internet failure during a refusal pause keeps its own 10 min'
+          run_mutant join-failure-lifted "$H" \
+            'if !noInternet { heldUntil[ssid] = end }' \
+            'if kind == .refused { heldUntil[ssid] = end }' \
+            'a Wi-Fi whose join failed for another reason waits its pause'
+          run_mutant hold-no-deadline "$H" \
+            'guard let hold, hold.until > now, !online,' \
+            'guard let hold, !online,' \
+            'the hold ends at its 10 minutes'
+          run_mutant hold-survives-recovery "$H" \
+            'guard let hold, hold.until > now, !online,' \
+            'guard let hold, hold.until > now,' \
+            'internet over the Wi-Fi itself ends the hold'
+          run_mutant hold-uncapped "$H" \
+            'until = since.addingTimeInterval(kWiFiCooldownSeconds)' \
+            'until = since.addingTimeInterval(kWiFiCooldownMaxSeconds)' \
+            'the hold lasts 10 minutes from the return'
+          run_mutant hold-any-network "$H" \
+            'let name = path.networkName, hold.wifis.contains(name) else { return false }' \
+            'path.associated else { return false }' \
+            'on another network the ordinary outage rules apply'
+          run_mutant hold-forgets-first "$H" \
+            'wifis.insert(wifi) }' \
+            'wifis = [wifi] }' \
+            'a hold that followed a join covers both the new Wi-Fi and the one it left'
+          run_mutant slow-as-lost "$H" \
+            'return slow ? 24 : 8' \
+            'return 8' \
+            'pages time out but pings are answered: the Wi-Fi is kept past eight checks'
+          run_mutant slow-forever "$H" \
+            'return slow ? 24 : 8' \
+            'return slow ? 999 : 8' \
+            'a Wi-Fi that serves no page for 24 checks is left all the same'
+          run_mutant one-lost-ping "$H" \
+            'if !slow { unanswered += 1 }' \
+            'unanswered = slow ? 0 : failures' \
+            'one lost ping among slow checks does not end the wait'
+          run_mutant login-page-unseen "$H" \
+            'answered = status != "000"' \
+            'answered = status == "200" && exit != 0' \
+            'a login page is an answer, not a pass'
+          run_mutant race-waits-for-all "$H" \
+            'if enough(results[results.count - 1]) { break }' \
+            '_ = enough' \
+            'a good answer does not wait for the slow site'
+          # A refused network must not be retried at every look: 9 tries an hour against 6.
+          run_mutant refusal-retried-every-look "$H" \
+            'let factor = transientJoin ? kWiFiRefusedBackoffFactor : 2' \
+            'let factor = 2.0' \
+            'a network macOS keeps refusing gets 6 tries in the first hour'
+      - name: Watchdog decisions fail on a broken rule (mutation)
+        run: |
+          # The replay runs the real poll, search and dial code; a mutant changes one
+          # controller line and must fail the replay check named next to it.
+          # Three at a time: each one compiles the controller. settle prints every result.
+          pids=() logs=() failed=0
+          settle() {
+            local i
+            for i in "${!pids[@]}"; do
+              wait "${pids[$i]}" || failed=1
+              cat "${logs[$i]}"
+            done
+            pids=() logs=()
+          }
+          run_watchdog_mutant() {
+            local log="$RUNNER_TEMP/watchdog-$1.log"
+            check_watchdog_mutant "$@" > "$log" 2>&1 &
+            pids+=($!) logs+=("$log")
+            if [ "${#pids[@]}" -ge 3 ]; then settle; fi
+          }
+          check_watchdog_mutant() {
+            local name="$1" old="$2" new="$3" expect="$4"
+            local dir="$RUNNER_TEMP/watchdog-$name"
+            mkdir -p "$dir"
+            cp tools/maxbar/*.swift tools/maxbar/test_watchdog.py "$dir/"
+            python3 - "$dir/Maxbar.swift" "$old" "$new" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          old, new = sys.argv[2], sys.argv[3]
+          if src.count(old) != 1:
+              sys.exit("mutation did not apply exactly once: update the pattern in maxbar.yml")
+          pathlib.Path(sys.argv[1]).write_text(src.replace(old, new), encoding="utf-8")
+          PY
+            local out
+            if out=$(python3 "$dir/test_watchdog.py" 2>&1); then
+              echo "$out"; echo "mutant '$name' survived: the replay cannot fail"; exit 1
+            fi
+            echo "$out" | grep -q "^FAIL .*$expect" || { echo "$out"; echo "mutant '$name' did not fail its check (compile error?)"; exit 1; }
+            echo "mutant '$name' killed by: $(echo "$out" | grep "^FAIL .*$expect" | head -1)"
+          }
+          run_watchdog_mutant retry-not-wired \
+            '!(deadPhone && benches.retryable' \
+            '!(!deadPhone && benches.retryable' \
+            'a second offline phone check sends the Mac back to the Wi-Fi it left'
+          run_watchdog_mutant early-return-lost \
+            '(justLeft && outage.failures >= kFallbackReturnChecks)' \
+            'false' \
+            'a second offline phone check sends the Mac back to the Wi-Fi it left'
+          run_watchdog_mutant early-every-dial \
+            'let justLeft = deadPhone && !earlyReturnLooked' \
+            'let justLeft = deadPhone' \
+            'a redial of the dead phone does not earn another early look'
+          run_watchdog_mutant early-look-not-marked \
+            'earlyReturnLooked = earlyReturnLooked || justLeft' \
+            '' \
+            'a redial of the dead phone does not earn another early look'
+          run_watchdog_mutant early-after-phone-worked \
+            'phoneFallback != nil && deadPhoneRetry(' \
+            'deadPhoneRetry(' \
+            'in normal-sleep mode too: the Mac is still on the phone when it works again'
+          run_watchdog_mutant record-kept-after-return \
+            'path.networkName != phoneFallback || fallbackHold != nil {' \
+            'path.networkName != phoneFallback {' \
+            'a phone picked by hand after the return is not swapped for the dead Wi-Fi'
+          run_watchdog_mutant record-lost-with-hold \
+            'phoneFallback ?? returnedTo' \
+            'phoneFallback ?? fallbackHold?.wifis.first' \
+            'a link lost just after the hold ran out still gets the Mac back from the dead phone'
+          run_watchdog_mutant hold-lost-in-drop \
+            'if let hold = fallbackHold, hold.until <= nowDate { fallbackHold = nil' \
+            'if held == nil { fallbackHold = nil' \
+            'a short link drop does not end the hold'
+          run_watchdog_mutant lid-look-lost \
+            'let due = dialNow || outage.due || (onHotspot && lookForWiFiNow)' \
+            'let due = dialNow || outage.due' \
+            'opening the lid on a dead phone looks for Wi-Fi at the next check'
+          run_watchdog_mutant hold-not-recorded \
+            'fallbackHold = PhoneHold(wifi: joined, since: Date()); fallbackHoldLogged = false' \
+            'fallbackHoldLogged = false' \
+            'a still-dead Wi-Fi does not send the Mac back to the dead phone'
+          run_watchdog_mutant hold-ignored \
+            'let held = phoneHeldOff(fallbackHold, online: online, path: path, now: nowDate) ? fallbackHold : nil' \
+            'let held: PhoneHold? = nil' \
+            'a still-dead Wi-Fi does not send the Mac back to the dead phone'
+          run_watchdog_mutant hold-blocks-search \
+            'let searchChoice = fallbackChoice' \
+            'let searchChoice = fallbackChoice; if held != nil { outage = OutageGate(); return }' \
+            'during the hold a working saved Wi-Fi is still found'
+          run_watchdog_mutant hold-does-not-follow \
+            'fallbackHold?.follow(to: joined)' \
+            '_ = joined' \
+            'the hold follows the Mac onto another dead Wi-Fi'
+          run_watchdog_mutant left-wifi-not-recorded \
+            'phoneFallback = left; earlyReturnLooked = false' \
+            '_ = left; earlyReturnLooked = false' \
+            'a second offline phone check sends the Mac back to the Wi-Fi it left'
+          run_watchdog_mutant choice-overridden \
+            'if deadPhone, choice == fallbackChoice, let joined = lastSearchJoined {' \
+            'if deadPhone, let joined = lastSearchJoined {' \
+            'a choice made during the search drops the hold it would set'
+          run_watchdog_mutant record-lost-no-address \
+            'if path.associated, path.router != nil, !onHotspot,' \
+            'if !onHotspot,' \
+            'a dropped phone link keeps the retry'
+          run_watchdog_mutant another-network-kept \
+            'path.networkName != phoneFallback || fallbackHold != nil { phoneFallback = nil }' \
+            'path.networkName != phoneFallback || fallbackHold != nil { }' \
+            'another network picked meanwhile ends the early return'
+          run_watchdog_mutant phone-worked-still-recorded \
+            'phoneFallback = nil   // this link works: a later outage on it is judged afresh' \
+            '' \
+            'a phone that had internet gets no early return: four checks, not two'
+          run_watchdog_mutant slow-not-passed \
+            'online: online, slow: probe.slow)' \
+            'online: online)' \
+            'a slow Mac keeps its Wi-Fi: pages time out, pings are answered'
+          run_watchdog_mutant hold-after-phone-worked \
+            'fallbackHold = nil; fallbackHoldLogged = false   // on the phone too: it works again' \
+            'if !onHotspot { fallbackHold = nil; fallbackHoldLogged = false }' \
+            'a phone seen working again is no longer held off'
+          run_watchdog_mutant hold-over-choice \
+            'if let held, searchChoice == fallbackChoice {' \
+            'if let held {' \
+            'a lid opened during a held search ends the hold at once'
+          settle
+          [ "$failed" = 0 ]
       - name: Build Maxbar.app (ad-hoc signed)
         run: bash tools/maxbar/build.sh
       - name: Built app exists

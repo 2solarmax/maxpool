@@ -60,30 +60,53 @@ test('asking without writing gives the router\'s own answer, and writing nothing
     ['cooldown ran out', (am) => { am.accounts[1].cooldownUntil = Date.now() - 1_000; }, true],
     ['5h window over', (am) => { Object.assign(am.accounts[1].quota, { providerSes: 1, providerSesReset: Date.now() + HOUR }); }, false],
     ['at its usage cap', (am) => { Object.assign(am.accounts[1], { capUtilization: 0.1, capMode: 'fixed' }); Object.assign(am.accounts[1].quota, { providerSes: 0.3 }); }, false],
-    ['week nearly used', (am) => { Object.assign(am.accounts[1].quota, { providerWk: 0.97 }); }, false],
+    ['week nearly used', (am) => { Object.assign(am.accounts[1].quota, { providerWk: 0.97 }); }, false],   // a reserve row, asked for without allowWeeklyReserve
+    ['week used up', (am) => { Object.assign(am.accounts[1].quota, { providerWk: 1 }); }, false],
     ['switched off', (am) => { am.accounts[1].enabled = false; }, false],
     ['exhausted', (am) => { am.accounts[1].status = 'exhausted'; }, false],
     ['upstream throttle running', (am) => { am.accounts[1].provisionalUpstreamUntil = Date.now() + 30_000; }, false],
-    // The learned GLM limit of #59: a row that refused a request takes no more than it was carrying.
+    // The learned GLM limit of #59 (routing.limits 'off'): a row that refused a request takes no more than it was carrying.
     ['learned GLM limit full', (am) => { Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 1000, inFlight: 1 }); }, false],
     ['learned GLM limit with room', (am) => { Object.assign(am.accounts[1], { providerCap: 3, providerCapAt: Date.now() - 1000, inFlight: 1 }); }, true],
     // An hour with no refusal forgets the limit. The screen reads it as gone and must not forget it.
     ['learned GLM limit an hour old, row full', (am) => { Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 61 * 60_000, inFlight: 1 }); }, true],
   ];
-  for (const [name, setup, expected] of cases) {
-    const am = new AccountManager([oauth('a1'), glm('g1')], 0.9);
+  // The reduced limit still binds after an idle night; the screen must agree with
+  // ordinary admission and must never reserve a trial.
+  const adaptive = [
+    ['adaptive limit full', (am) => { am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: Date.now(), lastRefusalAt: Date.now(), burstSeq: 0, usedOk: 0 }; am.accounts[1].inFlight = 2; }, false],
+    ['adaptive limit with room', (am) => { am.accounts[1].adaptiveLimit = { value: 3, lastDecreaseAt: Date.now(), lastRefusalAt: Date.now(), burstSeq: 0, usedOk: 0 }; am.accounts[1].inFlight = 2; }, true],
+    ['adaptive limit full, refused 59 min ago', (am) => {
+      const at = Date.now() - 59 * 60_000;
+      am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: at, lastRefusalAt: at, burstSeq: 0, usedOk: 0 };
+      am.accounts[1].inFlight = 2;
+    }, false],
+    ['adaptive limit still binds after an idle night', (am) => {
+      const at = Date.now() - 12 * HOUR;
+      am.accounts[1].adaptiveLimit = { value: 2, lastDecreaseAt: at, lastRefusalAt: at, burstSeq: 0, usedOk: 0 };
+      am.accounts[1].inFlight = 2;
+    }, false],
+  ];
+  const runs = [
+    ...cases.map(c => [...c, 'off']),
+    // Every state that is not the 'off'-mode cap reads the same with the adaptive limit on.
+    ...cases.filter(([name]) => !name.startsWith('learned GLM')).map(c => [...c, 'adaptive']),
+    ...adaptive.map(c => [...c, 'adaptive']),
+  ];
+  for (const [name, setup, expected, mode] of runs) {
+    const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { limits: { mode } });
     Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
     setup(am);
     const row = JSON.parse(JSON.stringify(am.accounts[1]));
-    assert.equal(am._isAvailable(am.accounts[1], { peek: true }), expected, `${name}: the screen's answer`);
-    assert.deepEqual(JSON.parse(JSON.stringify(am.accounts[1])), row, `${name}: the screen changed the account`);
+    assert.equal(am._isAvailable(am.accounts[1], { peek: true }), expected, `${name} (${mode}): the screen's answer`);
+    assert.deepEqual(JSON.parse(JSON.stringify(am.accounts[1])), row, `${name} (${mode}): the screen changed the account`);
     // The router's real call answers the same, and is the one that does the writing.
-    assert.equal(am._isAvailable(am.accounts[1]), expected, `${name}: the router's answer`);
+    assert.equal(am._isAvailable(am.accounts[1]), expected, `${name} (${mode}): the router's answer`);
   }
 });
 
 test('a learned GLM limit an hour old is read as gone by the screen and forgotten by the router', () => {
-  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9);
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { limits: { mode: 'off' } });
   Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
   Object.assign(am.accounts[1], { providerCap: 1, providerCapAt: Date.now() - 61 * 60_000, inFlight: 1 });
   assert.equal(am._isAvailable(am.accounts[1], { peek: true }), true, 'the screen: the row has room');

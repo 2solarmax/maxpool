@@ -293,7 +293,8 @@ test('capacityState boundaries match the documented bands', () => {
   assert.equal(state({ capacityDenied: 1 }), 'tight');
   assert.equal(state({ capacityDenied: 9 }), 'tight');
   assert.equal(state({ capacityDenied: 10 }), 'tight', 'a refusal share alone is not three lasting waits');
-  assert.equal(state({ capacityDenied: 10, notableWaits: 3 }), 'short');
+  assert.equal(state({ capacityDenied: 10, notableWaits: 3 }), 'tight', 'aggregate waits do not qualify the refusal share');
+  assert.equal(state({ capacityDenied: 10, notableWaits: 3, capacityNotableWaits: 3 }), 'short');
   // A request held now: tight at 5 s and above, short at 30 s and above.
   assert.equal(state({ pending: 1, oldestWaitMs: 4999 }), 'ok');
   assert.equal(state({ pending: 1, oldestWaitMs: 5000 }), 'tight');
@@ -339,6 +340,111 @@ test('trivial waits cannot decide the headline at low volume', () => {
   after(300);
   r = more.recent();
   assert.deepEqual([r.requests, r.notableWaits, r.state], [21, 3, 'short']);
+});
+
+test('own-account waits stay in request totals, not the headroom share or slowest 5%', () => {
+  let now = 100 * HOUR;
+  const ledger = new RoutingServiceAnalytics(() => now);
+  for (let i = 0; i < 15; i++) ledger.begin().finish('completed');
+  for (let i = 0; i < 5; i++) {
+    const t = ledger.begin();
+    t.wait({ sticky: true }); now += 6000; t.resume();
+    t.route('a'); t.finish('completed');
+  }
+  assert.equal(ledger.recent().state, 'ok', '5 of 20 own-account waits are not a shortage');
+  for (let i = 0; i < 251; i++) ledger.begin().finish('completed');
+  const r = ledger.recent();
+  assert.equal(r.state, 'ok', '5 of 271 waited over five seconds, but only for their own account');
+  assert.deepEqual([r.queuedRequests, r.notableWaits, r.longestWaitMs, r.queuedWaitP95Ms], [5, 5, 6000, 6000]);
+  assert.deepEqual([r.stickyWaited, r.stickyLongestMs, r.stickyWaitedShare], [5, 6000, 5 / 271]);
+  const restored = new RoutingServiceAnalytics(() => now);
+  restored.restoreState(JSON.parse(JSON.stringify(ledger.exportState())));
+  const h = restored.snapshot(HOUR);
+  assert.deepEqual([h.queuedRequests, h.queuedWaitP95Ms, h.stickyWaited, h.stickyLongestMs, h.stickyWaitedShare], [5, 6000, 5, 6000, 5 / 271]);
+  assert.equal(h.accounts[0].stickyWaited, 5);
+  assert.equal(h.timeline[0].stickyWaited, 5);
+  ledger.begin().finish('capacityDenied');
+  assert.equal(ledger.recent().state, 'tight', 'a refusal still counts');
+  for (let i = 0; i < 14; i++) ledger.begin().finish('capacityDenied');
+  assert.equal(ledger.recent().state, 'tight', 'the refusal share needs lasting capacity waits');
+});
+
+test('two or three lasting own-account waits cannot turn the same refusal share short', () => {
+  const sample = (waits, sticky) => {
+    let now = 100 * HOUR;
+    const ledger = new RoutingServiceAnalytics(() => now);
+    for (let i = 0; i < 10; i++) ledger.begin().finish('capacityDenied');
+    for (let i = 0; i < 190; i++) {
+      const trace = ledger.begin();
+      if (i < waits) { trace.wait({ sticky }); now += 1000; }
+      trace.finish('completed');
+    }
+    return ledger.recent();
+  };
+  for (const waits of [2, 3]) {
+    const r = sample(waits, true);
+    assert.deepEqual([r.requests, r.capacityDenied, r.notableWaits], [200, 10, waits]);
+    assert.equal(r.state, 'tight', `${waits} own-account waits do not qualify the 5% refusal share`);
+  }
+  assert.equal(sample(3, false).state, 'short', 'three lasting capacity waits still qualify the same refusal share');
+});
+
+test('only capacity holds age into tight and short, even beside an older own-account hold', () => {
+  let now = 100 * HOUR;
+  const ledger = new RoutingServiceAnalytics(() => now);
+  const own = ledger.begin();
+  own.wait({ sticky: true }); now += 6000; own.resume();
+  assert.equal(ledger.recent().state, 'quiet');
+  own.route('a'); own.wait({ sticky: true }); now += 24_000;
+  const queue = ledger.begin();
+  queue.wait();
+  const r = ledger.recent();
+  assert.equal(r.state, 'quiet');
+  assert.deepEqual([r.pending, r.oldestWaitMs, r.stickyPending, r.stickyOldestMs], [2, 30_000, 1, 30_000]);
+  now += 5000;
+  assert.equal(ledger.recent().state, 'tight');
+  now += 25_000;
+  assert.equal(ledger.recent().state, 'short');
+  queue.finish('completed');
+  assert.equal(ledger.recent().state, 'quiet');
+  own.resume(); own.route('a'); own.wait();
+  assert.equal(ledger.recent().state, 'short', 'mixed hold retains the original clock');
+  assert.equal(ledger.recent().stickyPending, 0);
+  own.finish('cancelled');
+});
+
+test('mixed requests count once as capacity in either order; sticky waits cannot unlock the share bands', () => {
+  let now = 100 * HOUR;
+  const ledger = new RoutingServiceAnalytics(() => now);
+  for (let i = 0; i < 15; i++) ledger.begin().finish('completed');
+  for (const reasons of [[true, true], [true], [true], [true, false], [false, true]]) {
+    const t = ledger.begin();
+    for (const sticky of reasons) { t.wait({ sticky }); now += 500; t.resume(); t.route('a'); }
+    t.finish('completed');
+  }
+  const r = ledger.recent();
+  assert.equal(r.state, 'ok', 'only two lasting capacity waits among 20 requests');
+  assert.deepEqual([r.requests, r.queuedRequests, r.notableWaits, r.stickyWaited, r.stickyLongestMs], [20, 5, 5, 3, 1000]);
+  const third = ledger.begin();
+  third.wait(); now += 251; third.finish('completed');
+  assert.equal(ledger.recent().state, 'short');
+});
+
+test('the capacity p95 excludes slow own-account waits without hiding slow queue waits', () => {
+  let now = 100 * HOUR;
+  const ledger = new RoutingServiceAnalytics(() => now);
+  for (let i = 0; i < 300; i++) ledger.begin().finish('completed');
+  const hold = (ms, sticky) => {
+    const t = ledger.begin(); t.wait({ sticky }); now += ms; t.finish('completed');
+  };
+  hold(9000, true);
+  for (let i = 0; i < 3; i++) hold(5000, false);
+  assert.equal(ledger.recent().state, 'ok');
+  assert.equal(ledger.recent().queuedWaitP95Ms, 9000);
+  hold(5001, false);
+  for (let i = 0; i < 40; i++) hold(50, true);
+  assert.equal(ledger.recent().state, 'tight', 'the long queue wait is still in the slowest 5% of capacity waits');
+  assert.equal(ledger.recent().capacityWaitP95Ms, 5001);
 });
 
 test('a hold keeps its first wait across the retry segments of the sticky-busy loop', () => {
