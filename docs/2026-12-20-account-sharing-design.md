@@ -57,6 +57,12 @@ someone leaves.
 
 ## How it works
 
+- `fixed` sizes its shares when it is chosen, then daily. An account in use at that moment is
+  given back within about a minute of its work ending. The shares add up to the accounts there
+  are. Kimi accounts have no shares.
+- A linked pool asks each row of the serving pool only once per request to refuse rather than
+  overlap. If every other route refuses too, the request then runs there.
+- A ChatGPT chat stays on the account that owns its thread, also beside someone else's work.
 - `routing.perPerson.policy`: `fixed`, `exclusive`, `last-resort` or `balance`. No policy set
   keeps the earlier behaviour exactly.
 - Who is working on an account is tracked from acquire to release, per account object.

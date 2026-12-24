@@ -1784,10 +1784,12 @@ async function forwardRequest(
     // account it served. The plain pin stays in the request, so a cloud rolled back to an
     // older version serves it exactly as before.
     // A replay is a single pin. Offering a set would let the cloud try a third account.
+    let linkOffered = [];   // the rows this hop's answer speaks for, beside the pick
     if (account.remote && !requestInfo.codexReplayUsed && linkPerPersonCapable.get(linkBase)) {
       const names = accountManager.linkEligibleNames?.(account, requestInfo, excludedIndexes);
       if (names && names.length) {
         linkHeaders[PIN_ELIGIBLE_HEADER] = encodeEligibleNames(names);
+        linkOffered = names;
         if (accountManager.linkPickIsWarm?.(account, requestInfo)) linkHeaders[PIN_WARM_HEADER] = '1';
       }
     }
@@ -1803,7 +1805,9 @@ async function forwardRequest(
     // beside someone else's work, every other allowed route is tried without overlap. A
     // cloud row offered alone reports "busy" when someone else is on it, and this pool then
     // moves on to another row or provider instead of overlapping.
-    if (account.remote && accountManager.perPerson?.policy?.() === 'last-resort') {
+    // Asked once per row for this request: a row that already answered "overlap" is not asked
+    // again, so when the other routes refuse too it serves beside that work, never a loop.
+    if (account.remote && accountManager.perPerson?.policy?.() === 'last-resort' && !requestInfo._overlapAsked?.has(account.name)) {
       // Every other route the serving pool would not already weigh for this request: this
       // pool's own accounts, another pool, or the same pool's other provider family.
       const sameOffer = new Set([...excludedIndexes]);
@@ -2023,6 +2027,15 @@ async function forwardRequest(
           // The linked pool would only run this beside someone else's work, and this pool has
           // another route that needs no overlap: move on now, no wait and no cooldown.
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_overlap', refusal: 'overlap' });
+          // The answer covers every row offered beside the pick.
+          const asked = (requestInfo._overlapAsked ||= new Set()).add(account.name);
+          const offered = new Set(linkOffered);
+          for (const a of accountManager.accounts) {
+            if (a.remote?.linkName !== account.remote.linkName || !offered.has(a.remote.remoteName)
+              || perPersonFamily(a) !== perPersonFamily(account)) continue;
+            asked.add(a.name);
+            excludedIndexes.add(a.index);
+          }
           requestInfo._moveCause = 'busy';
         } else if (refusal.cause === 'ineligible') {
           // The linked pool keeps THIS link's person off the row (another person's exclusive

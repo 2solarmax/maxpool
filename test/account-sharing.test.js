@@ -5,7 +5,7 @@
 // Overlap is modelled with real held leases (acquire → release), never with timestamps.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pool, claude, glm, ri, turn, byName, hold } from './affinity-fixture.js';
+import { pool, claude, glm, codex, codexReq, ri, turn, byName, hold } from './affinity-fixture.js';
 import { AccountManager } from '../src/account-manager.js';
 import { sanitizePerPersonConfig } from '../src/per-person-routing.js';
 import { applySettingsChange } from '../src/config.js';
@@ -14,12 +14,14 @@ import { editTable } from '../src/move-table.js';
 import { TUI, __tuiTest } from '../src/tui.js';
 import http from 'node:http';
 import { createProxyServer } from '../src/server.js';
+import { PoolLink } from '../src/pool-link.js';
 import { listen, close, captureLog } from './link-fixture.js';
 
 const P = (policy, more = {}) => ({ perPerson: { policy, ...more } });
 const release = (m, t) => m.releaseAccount(t.lease, { status: 200, success: true });
 const tick = () => new Promise(r => setImmediate(r));
 const LOCK = (person) => ({ assignedTo: person, exclusive: true, locked: true });
+const oauth = n => ({ name: n, type: 'oauth', accountUuid: `U-${n}`, accessToken: `tok-${n}`, refreshToken: 'r', expiresAt: Date.now() + 36e5 });
 const kimi = (n) => ({ name: n, type: 'provider', provider: 'kimi', apiKey: `k-${n}` });
 
 test('a policy is read only from its known names; none set keeps the earlier rules', () => {
@@ -177,6 +179,108 @@ test('fixed: an account someone is working on is not moved by the re-size', () =
   release(m, onA1);
 });
 
+test('fixed, chosen after an on-demand policy: the last user of every account does not own them all', () => {
+  const people = ['p', 'q', 'r'];
+  const { m, cfg } = pool([claude('a1'), claude('a2'), claude('a3')], { ...P('last-resort'), people });
+  const only = n => new Set(m.accounts.filter(a => a.name !== n).map(a => a.index));
+  for (const n of ['a1', 'a2', 'a3']) for (let i = 0; i < 5; i++) turn(m, ri('q', `${n}${i}`), { excluded: only(n) });
+  assert.deepEqual(['a1', 'a2', 'a3'].map(n => m.perPerson.ownerOf(n)), ['q', 'q', 'q']);
+  cfg.routing.perPerson.policy = 'fixed';
+  // q goes first, the order that used to let them take back what was freed.
+  const names = ['q', 'p', 'r'].map(who => turn(m, ri(who, `after-${who}`)).name);
+  assert.ok(names.every(Boolean), `everyone is served at once: ${names}`);
+  assert.equal(new Set(names).size, 3, 'each on an account of their own');
+  assert.deepEqual(m.perPerson.targets.anthropic, { p: 1, q: 1, r: 1 }, 'the shares add up to the accounts there are');
+});
+
+test('fixed, chosen while an account is in use: that one is given back soon after, not a day later', () => {
+  const { m, cfg } = pool([claude('a1'), claude('a2')], { ...P('last-resort'), people: ['p', 'q'] });
+  hold(m, 'a1', 'q'); hold(m, 'a2', 'q');
+  const only = n => new Set(m.accounts.filter(a => a.name !== n).map(a => a.index));
+  const running = [turn(m, ri('q', 'w1'), { keep: true, excluded: only('a1') }), turn(m, ri('q', 'w2'), { keep: true, excluded: only('a2') })];
+  cfg.routing.perPerson.policy = 'fixed';
+  assert.equal(turn(m, ri('p', 'f1')).name, null, 'both are in use by q');
+  for (const t of running) release(m, t);
+  m.perPerson.maintain(Date.now() + 61_000, m.perPerson.config());
+  assert.ok(turn(m, ri('p', 'f2')).name, 'one went to p at the next sweep');
+});
+
+test('fixed: shares follow use, count hand assignments, and with too few accounts leave the least user without', () => {
+  const day = new Date().toISOString().slice(0, 10);
+  const sized = (accounts, people, use, settings = {}) => {
+    const { m } = pool(accounts.map(claude), { ...P('fixed'), people, settings });
+    for (const [p, n] of Object.entries(use)) m.perPerson.use.set(p, { anthropic: { [day]: n } });
+    m.perPerson.resize(Date.now(), m.perPerson.config());
+    return m.perPerson.targets.anthropic;
+  };
+  assert.deepEqual(sized(['a1', 'a2', 'a3', 'a4', 'a5'], ['p', 'q'], { p: 30, q: 10 }), { p: 4, q: 1 });
+  assert.deepEqual(sized(['a1', 'a2'], ['p', 'q', 'r'], { p: 30, q: 10 }), { p: 1, q: 1, r: 0 });
+  assert.deepEqual(sized(['a1', 'a2', 'a3'], ['p', 'q', 'r'], { p: 30 }, { a1: LOCK('r') }), { p: 1, q: 1, r: 1 });
+});
+
+test('one person at a time and the no-overlap pass hold on a Kimi account too', () => {
+  const one = pool([kimi('k1')], P('exclusive')).m;
+  const q = turn(one, ri('q', 'k1', { onlyProvider: 'kimi' }), { keep: true });
+  assert.equal(q.name, 'k1');
+  assert.equal(turn(one, ri('p', 'k2', { onlyProvider: 'kimi' })).name, null, 'not beside q');
+  release(one, q);
+  assert.equal(turn(one, ri('p', 'k3', { onlyProvider: 'kimi' })).name, 'k1');
+  const two = pool([kimi('k1'), kimi('k2')], P('last-resort')).m;
+  const held = turn(two, ri('q', 'k4', { onlyProvider: 'kimi' }), { keep: true });
+  assert.notEqual(turn(two, ri('p', 'k5', { onlyProvider: 'kimi' })).name, held.name, 'the idle one first');
+  // `fixed` has no shares for Kimi: it stays open to everyone.
+  const fixed = pool([kimi('k1')], P('fixed')).m;
+  turn(fixed, ri('q', 'k6', { onlyProvider: 'kimi' }), { keep: true });
+  assert.equal(turn(fixed, ri('p', 'k7', { onlyProvider: 'kimi' })).name, 'k1');
+});
+
+test('share as last resort: a ChatGPT chat stays on the account that owns its thread', () => {
+  const { m } = pool([codex('c1'), codex('c2')], P('last-resort'));
+  const first = turn(m, codexReq('p', 'thread'));
+  const idx = byName(m, first.name === 'c1' ? 'c2' : 'c1').index;
+  const other = turn(m, codexReq('q', 'other'), { keep: true, excluded: new Set([idx]) });
+  assert.equal(other.name, first.name, 'q is now on the same account');
+  assert.equal(turn(m, codexReq('p', 'thread')).name, first.name, 'the thread does not move');
+  assert.notEqual(turn(m, codexReq('p', 'fresh')).name, first.name, 'a new chat takes the idle account');
+});
+
+test('share as last resort across pools: when every other route refuses too, the request runs beside the other person, once', async () => {
+  const seen = [];
+  const upstream = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n');
+  });
+  const U = `http://127.0.0.1:${await listen(upstream)}`;
+  const routing = { perPerson: { enabled: true, policy: 'last-resort' } };
+  const sched = { routingMode: 'balance', crossProviderFallbackPolicy: 'always' };
+  const team = new AccountManager([{ ...oauth('a1'), upstream: U }, { ...glm('g1'), upstream: U, baseUrl: U }], 0.9, sched);
+  team.scheduler.moveTable = editTable(team.scheduler, 'claude', 'zai', 'when-out');
+  const cloud = createProxyServer(team, { proxy: { clients: [{ name: 'p', key: 'mp-p' }, { name: 'q', key: 'mp-q' }] }, upstream: U, queue: { enabled: false }, routing });
+  cloud.prependListener('request', r => { if (r.url.startsWith('/v1/messages')) seen.push([r.headers['x-maxpool-pin-account'], r.headers['x-maxpool-sharing'] ?? null]); });
+  const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${await listen(cloud)}`, key: 'mp-p' });
+  const edge = new AccountManager([], 0.9, sched);
+  const mac = createProxyServer(edge, { proxy: { apiKey: 'tc-test' }, upstream: U, queue: { enabled: true, pollMs: 50 }, routing });
+  const port = await listen(mac);
+  try {
+    await captureLog(async () => {
+      await link.poll(); edge.setPoolLinks([link]);
+      const only = n => new Set(team.accounts.filter(a => a.name !== n).map(a => a.index));
+      for (const n of ['a1', 'g1']) assert.ok(team.acquireAccount(ri('q', n), only(n)), `q works on ${n}`);
+      const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'tc-test', 'x-maxpool-session': 's1', 'x-maxpool-profile': 'all' },
+        body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 5, messages: [{ role: 'user', content: 'hello' }] }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(res.status, 200);
+      assert.match(await res.text(), /message_stop/);
+    });
+    const asked = seen.filter(([, share]) => share).map(([pin]) => pin);
+    assert.equal(new Set(asked).size, asked.length, `no row is asked twice not to overlap: ${JSON.stringify(seen)}`);
+    assert.ok(seen.length <= 5, `a few attempts, not a loop: ${seen.length}`);
+  } finally { edge.setPoolLinks([]); await close(mac); await close(cloud); await close(upstream); }
+});
+
 test('fixed: when someone leaves, their learned accounts are released at the next re-size', () => {
   const { m, cfg } = pool([claude('a1'), claude('a2'), claude('a3')], { ...P('fixed'), people: ['p', 'q', 'gone'] });
   hold(m, 'a1', 'p'); hold(m, 'a2', 'q'); hold(m, 'a3', 'gone');
@@ -218,7 +322,6 @@ test('reassignment changes access immediately without interrupting existing work
 test('one person at a time: a request with no idle account waits in the server hold and is served when one frees', async () => {
   // The real proxy: its wait loop asks hasAvailableRoute on every tick. Under this policy
   // that call must stop after one step (it recursed without end before this test).
-  const oauth = n => ({ name: n, type: 'oauth', accountUuid: `U-${n}`, accessToken: `tok-${n}`, refreshToken: 'r', expiresAt: Date.now() + 36e5 });
   const stop = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
   let held;
   const seen = [];

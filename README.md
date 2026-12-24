@@ -214,7 +214,7 @@ Routing changes do not move requests already in flight.
 
 **Account sharing** (team pools with `proxy.clients`). `x` on the routing screen (`m`) lists how the pool can share its accounts between people; Enter sets one. On the serving machine, `maxpool per-person <policy>` does the same:
 
-- **Fixed assignments** (`fixed`): each person keeps a share of the accounts, re-sized at most daily from use. Nobody runs on another person's account, even an idle one.
+- **Fixed assignments** (`fixed`): each person keeps a share of the accounts, re-sized at most daily from use. Nobody runs on another person's account, even an idle one. The shares never add up to more than the accounts there are, so with more people than accounts of a provider, those who use it least have none there. Kimi accounts have no shares and stay open to everyone; assign one by hand to reserve it.
 - **One person at a time** (`exclusive`): an idle account goes to whoever needs it, at once. An account never serves two people at the same time: with no idle account the request waits, as it does when every account is at its limit, until one frees up.
 - **Share as last resort** (`last-resort`): as above, but when no account of any allowed provider can take the request without overlap, it runs beside another person's work on an account with room. The next request checks again, so the overlap ends as soon as an account frees up. Nothing waits for this. A Mac linked to a team pool with this policy on both sides first tries its own accounts and the team pool's other providers before the team pool overlaps.
 - **Balance across everyone** (`balance`): no per-person preference.

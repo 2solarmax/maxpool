@@ -231,6 +231,26 @@ export function perPersonFamily(account) {
   return null;
 }
 
+/** FIXED: how many of a family's accounts each person may hold. The shares never add up to
+ *  more than the accounts there are: hand-assigned accounts count for their person, everyone
+ *  without one gets one account, most used first, and the rest go by use (highest averages).
+ *  With more people than accounts the last in that order get none (0). */
+function fixedShares(rows, assignmentOf, uses) {
+  const share = Object.fromEntries([...uses.keys()].map(p => [p, 0]));
+  let free = 0;
+  const holds = new Set();
+  for (const a of rows) {
+    const as = assignmentOf(a);
+    if (as?.manual) { if (Object.hasOwn(share, as.person)) share[as.person]++; } else { free++; if (as) holds.add(as.person); }
+  }
+  const order = Object.keys(share).sort((a, b) => uses.get(b) - uses.get(a) || holds.has(b) - holds.has(a) || (a < b ? -1 : 1));
+  for (const p of order) if (free > 0 && share[p] === 0) { share[p] = 1; free--; }
+  const users = order.filter(p => uses.get(p) > 0);
+  const claim = p => uses.get(p) / (share[p] + 1);
+  for (; free > 0 && users.length; free--) share[users.reduce((m, p) => (claim(p) > claim(m) ? p : m))]++;
+  return share;
+}
+
 /** [weekly tier, 5-hour band]: a candidate is "in a worse state" than another when either
  *  number is higher. */
 export const rankWorse = (a, b) => a[0] > b[0] || a[1] > b[1];
@@ -279,6 +299,7 @@ export class PerPersonRouter {
     this.use = new Map();             // person → { family → { 'YYYY-MM-DD': served requests } }
     this.targets = {};                // family → { person → accounts the person may hold }
     this.lastResizeAt = 0;
+    this.sizedFor = null;             // the policy last applied ('pending': an account is still to be given back)
     this.lastSweepAt = 0;
     this.served = new Map();          // account name → Map(person → { lastAt, borrowedAt })
     // (person, conversation key) → { person, last, borrowedOn, returned }. The person is
@@ -397,7 +418,10 @@ export class PerPersonRouter {
     }
     if (policy === 'balance') return false;
     const person = this.personOf(requestInfo.caller);
-    if (person == null || !this.familyEnabled(cfg, perPersonFamily(account))) return false;
+    // An account outside the per-person families (Kimi) has no shares, so `fixed` leaves it
+    // to everyone; "never two people at once" holds on it like on any other.
+    const family = perPersonFamily(account);
+    if (person == null || (family == null ? policy === 'fixed' : !this.familyEnabled(cfg, family))) return false;
     if (policy === 'fixed') {
       const owner = this.routingOwnerOf(account.name);
       return owner != null && owner !== person;
@@ -632,9 +656,8 @@ export class PerPersonRouter {
     const pickIn = list => list.find(c => c.account === best) || list.reduce((m, c) => (c.score < m.score ? c : m));
     const out = (c, kind) => ({ account: c.account, kind, snapshot });
     if (last) {
-      const lc = clean.find(c => c.account.name === last && (c.room || frozen));
-      if (lc) return out(lc, 'own');
-      if (frozen && best.name === last) return { account: best, kind: null, snapshot };
+      const lc = (frozen ? cands : clean).find(c => c.account.name === last && (c.room || frozen));
+      if (lc) return out(lc, others(lc) ? 'shared' : 'own');
     }
     const tiers = [
       [clean.filter(c => c.room && mine(c)), 'own'],
@@ -809,14 +832,18 @@ export class PerPersonRouter {
 
   /** Lapse, removed accounts and the daily re-size. Cheap, at most once a minute. */
   maintain(now = Date.now(), cfg = this.config()) {
-    if (now - this.lastSweepAt < SWEEP_EVERY_MS && now >= this.lastSweepAt) return;
+    const policy = this.policy(cfg);
+    // A policy just chosen applies now. Under the on-demand policies an account only remembers
+    // its last user; `fixed` would read that as ownership, so it re-sizes at once.
+    const switched = policy != null && policy !== this.sizedFor && this.sizedFor !== 'pending';
+    if (!switched && now - this.lastSweepAt < SWEEP_EVERY_MS && now >= this.lastSweepAt) return;
     this.lastSweepAt = now;
     const rows = this.getAccounts().filter(a => !a.remote);
     const names = new Set(rows.map(a => a.name));
     const retentionMs = cfg.retentionDays * DAY_MS;
     const busy = new Set();
     for (const a of rows) if ((a.inFlight || 0) > 0) busy.add(a.name);
-    const withPolicy = this.policy(cfg) != null;
+    const withPolicy = policy != null;
     for (const [name, as] of [...this.assignments]) {
       // Under a policy an account in use is never lapsed now; with no policy the earlier rule stands.
       if (withPolicy && busy.has(name)) continue;
@@ -831,13 +858,15 @@ export class PerPersonRouter {
       }
     }
     this.prune(now, names);
-    const policy = this.policy(cfg);
     // Daily shares exist only without a policy (the earlier behaviour) and in `fixed`.
-    if ((policy == null || policy === 'fixed')
-      && (now - this.lastResizeAt >= cfg.resizeHours * HOUR_MS || now < this.lastResizeAt)) {
-      this.resize(now, cfg, rows);
+    const due = now - this.lastResizeAt >= cfg.resizeHours * HOUR_MS || now < this.lastResizeAt;
+    if ((policy == null && due) || (policy === 'fixed' && (due || this.sizedFor !== 'fixed'))) {
+      const done = this.resize(now, cfg, rows);
       this.lastResizeAt = now;
+      // An account in use could not be given back: the next sweep tries again, not tomorrow's.
+      if (policy === 'fixed' && !done) { this.sizedFor = 'pending'; this.lastSweepAt = now; return; }
     }
+    this.sizedFor = policy;
   }
 
   _use7d(person, family, now) {
@@ -860,6 +889,7 @@ export class PerPersonRouter {
     // An account with requests running on it is not moved now, whoever asks for one.
     const busy = new Set(rows.filter(a => (a.inFlight || 0) > 0).map(a => a.name));
     const withPolicy = this.policy(cfg) != null;   // with no policy the earlier re-size, unchanged
+    let done = true;                               // false: an account in use is still to be given back
     for (const family of cfg.families) {
       const famRows = rows.filter(a => perPersonFamily(a) === family && a.enabled !== false);
       const n = famRows.length;
@@ -894,7 +924,8 @@ export class PerPersonRouter {
       const persons = roster ? new Set(uses.keys()) : new Set([...uses.keys(), ...holders.keys()]);
       const total = [...uses.values()].reduce((s, v) => s + v, 0);
       const targets = {};
-      for (const p of persons) targets[p] = Math.max(1, total > 0 && n > 0 ? Math.round(n * (uses.get(p) || 0) / total) : 1);
+      if (roster) Object.assign(targets, fixedShares(famRows, a => this.assignmentOf(a.name), uses));
+      else for (const p of persons) targets[p] = Math.max(1, total > 0 && n > 0 ? Math.round(n * (uses.get(p) || 0) / total) : 1);
       const release = (p, x) => {
         this.assignments.delete(x.name);
         this.log(`[Maxpool] assignment released: account=${cleanLabel(x.name)} person=${cleanLabel(p)} (re-size, target ${targets[p] ?? 0})`);
@@ -906,10 +937,13 @@ export class PerPersonRouter {
         while (surplus > 0 && learned.length) {
           // An account with work on it is not moved now; it gives back at the next re-size.
           const x = learned.shift();
-          if (withPolicy && busy.has(x.name)) continue;
+          if (withPolicy && busy.has(x.name)) { done = false; continue; }
           release(p, x); surplus--;
         }
       }
+      // Fixed shares add up to the accounts there are, so the step above freed one for everyone
+      // who is owed one. Taking another would only move the shortage to someone else.
+      if (roster) { this.targets[family] = targets; continue; }
       // At least one each: a person with use and no account, when nothing is unassigned.
       const assignedCount = () => famRows.filter(a => this.assignmentOf(a.name)).length;
       for (const p of uses.keys()) {
@@ -930,6 +964,7 @@ export class PerPersonRouter {
       }
       this.targets[family] = targets;
     }
+    return done;
   }
 
   /** Per-account status block (cloud rows): who it belongs to, who it served lately. */
@@ -997,6 +1032,7 @@ export class PerPersonRouter {
       use: Object.fromEntries(this.use),
       targets: this.targets,
       lastResizeAt: this.lastResizeAt,
+      sizedFor: this.sizedFor,
       served: Object.fromEntries([...this.served].map(([n, per]) => [n, Object.fromEntries(per)])),
       conversations: [...this.conversations].slice(-CONVERSATIONS_MAX),
       counters: this.counters,
@@ -1034,6 +1070,7 @@ export class PerPersonRouter {
       this.targets[f] = Object.fromEntries(Object.entries(t).filter(([, v]) => finite(v) != null && Number(v) >= 1).map(([p, v]) => [p, Math.floor(Number(v))]));
     }
     this.lastResizeAt = validTs(saved.lastResizeAt) ?? 0;
+    this.sizedFor = typeof saved.sizedFor === 'string' ? saved.sizedFor : null;
     this.served = new Map();
     for (const [n, per] of Object.entries(obj(saved.served) ? saved.served : {})) {
       if (!obj(per)) continue;

@@ -624,7 +624,9 @@ const clipText = (text, w) => (cellWidth(text) <= w ? text : sliceCells(text, Ma
 function personStatusFor(am, account, now) {
   if (!account) return null;
   if (account.remote) return account.remoteAssignment || null;
-  if (!perPersonFamily(account) || typeof am?.perPerson?.accountStatus !== 'function') return null;
+  if (typeof am?.perPerson?.accountStatus !== 'function') return null;
+  // A Kimi account has no learned owner, but it can be assigned by hand.
+  if (!perPersonFamily(account) && !am.perPerson.assignmentOf(account.name)?.manual) return null;
   return am.perPerson.accountStatus(account, now);
 }
 

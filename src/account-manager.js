@@ -1147,6 +1147,11 @@ export class AccountManager {
    *  pressure count of free routes) does not leak into the second. Nothing waits between
    *  them. Returns the account, or null. */
   _selectSharing(requestInfo, excludedIndexes, placement) {
+    // A ChatGPT chat stays on the account that owns its thread, whoever else is on it.
+    const lastName = this._perPersonLast(requestInfo, this.perPerson.personOf(requestInfo.caller));
+    if (lastName && this.accounts.some(a => !a.remote && a.name === lastName && perPersonFamily(a) === 'codex')) {
+      return this._selectNext(requestInfo, excludedIndexes, requestInfo.now, placement);
+    }
     // A flat copy: the move-over table copies the request with { ...ri }, which would lose
     // every inherited field of a prototype view.
     const view = { ...requestInfo, _ppNoOverlap: true, pinRefusal: null, pinRefusedBusy: false };
