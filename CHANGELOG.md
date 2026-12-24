@@ -5,6 +5,15 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.162] - 2026-12-24
+
+### Fixed
+
+- Start both timer checks from one main-actor method
+- Sharing policies never loop, lock people out or double up on Kimi
+- A continued Claude turn is placed as its own chat
+- Fixed shares apply to a request that is already waiting, and a share of 0 survives a restart
+
 ## [1.24.161] - 2026-12-23
 
 ### Fixed
@@ -14,8 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.24.160] - 2026-12-23
 
+### Added
+
+- Mute sound at night
+
 ### Fixed
 
+- Keep a hand unmute after a lock, and name outputs that can't be muted
 - A busy Claude peer's room is read from its own replies
 
 ## [1.24.159] - 2026-12-23
@@ -180,44 +194,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.24.150] - 2026-12-20
 
+### Added
+
+- Account sharing policies and hand assignments
+- One adaptive per-account limit for z.ai, Kimi and Codex
+
 ### Changed
 
 - One refusal burst is one cut, and an idle cloud row at a limit of 1 takes new work
 - A bench from another cause is not the same burst, and a burst does not renew the limit
 - A new burst after the first bench has run out lowers the limit again
-
-### Fixed
-
-- A refusal burst no longer steps a GLM row down to one request, and an idle row at a limit of 1 is not skipped
-- Only refusals from the burst that taught the limit keep it
-- The burst tag is the bench the teaching refusal leaves, not the bench it found
-- Keep expired limits out of linked placement and test independent cooldowns on one clock
-
-## [1.24.149] - 2026-12-20
-
-### Added
-
-- One adaptive per-account limit for z.ai, Kimi and Codex
-
-### Changed
-
-- The routing screen leaves the router untouched and every status cell fits
-
-### Fixed
-
-- The routing screen asks the router without changing it, and the status cell fits
-
-## [1.24.148] - 2026-12-20
-
-### Changed
-
+- Pin capacity history, projected windows and private billing on the terminal page
+- Reconcile capacity notes with the latest release
+- Pin linked reports to the exported refill reading
+- Keep both release notes after merging main
 - Sync the capacity draft with main and keep both decision records
 - Pin the merged refill window, the narrow-row check and typed provider fixtures
-- A GLM row that refused a request is eased back in, not stampeded
-- A body too large to replay is still held while it waits for capacity
-- Queued requests take a reopened GLM row one slot at a time
-- The large-body hold on a plain account's short refusal
-- The bounded network hold gets a limit that outlasts its own 45 seconds
 
 ### Documentation
 
@@ -225,6 +217,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A refusal burst no longer steps a GLM row down to one request, and an idle row at a limit of 1 is not skipped
+- Only refusals from the burst that taught the limit keep it
+- The burst tag is the bench the teaching refusal leaves, not the bench it found
+- Keep expired limits out of linked placement and test independent cooldowns on one clock
+- Release departed assignments and keep balance neutral
+- Report measured window capacity and period-adjusted subscription costs
+- Keep endpoint estimates on long windows with modest usage
+- Report only identity-matched measurements and verified billing periods
+- Restart paired capacity readings after small refills
+- Ignore one-point rounding when finding refill breaks
+- Keep reused names, shared windows and default prices out of measured costs
+- Keep a learned organization and an in-flight window with their account
+- Prove window ownership before linked reports use it
+- Bind legacy capacity to its first identity and reject stale or unpaired readings
+- Keep placement exports unchanged and bind legacy history to the account
+- Read a shared ledger name once and keep organizations apart in legacy history
+- Carry the refill reading in a report-only export field
+- Keep capacity history labels tied to the correct account
 - Keep provider history on a cold start and the price column on narrow terminals
 - Wait for a provider identity that was not known at boot
 - Bind waiting capacity history only to a holder of the same provider kind
@@ -239,6 +249,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Persist workspace assignments and reconcile linked subscription terms
 - Keep pre-workspace history with the login that saved it
 - Keep inferred cache workspaces out of usage and prices
+
+## [1.24.149] - 2026-12-20
+
+### Changed
+
+- The routing screen leaves the router untouched and every status cell fits
+
+### Fixed
+
+- The routing screen asks the router without changing it, and the status cell fits
+
+## [1.24.148] - 2026-12-20
+
+### Changed
+
+- A GLM row that refused a request is eased back in, not stampeded
+- A body too large to replay is still held while it waits for capacity
+- Queued requests take a reopened GLM row one slot at a time
+- The large-body hold on a plain account's short refusal
+- The bounded network hold gets a limit that outlasts its own 45 seconds
+
+### Fixed
+
 - Ease a GLM row back in after a refusal, hold large bodies, and name the busy side
 - Bound a reopened GLM row before and after a refusal, and log the provider's refusal code
 - Keep the learned GLM limit conservative, and hold an un-replayable body only while an account can free
@@ -267,13 +300,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.24.146] - 2026-12-18
 
-### Changed
-
-- Keep both release notes after merging main
-
 ### Fixed
 
-- Keep capacity history labels tied to the correct account
 - Add opt-in Wi-Fi discovery and distinguish unavailable network names
 - Preserve failed-network cooldowns and report inconclusive scans
 - Never infer the current Wi-Fi name from channel or signal strength
@@ -288,8 +316,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Reconcile capacity notes with the latest release
-- Pin linked reports to the exported refill reading
 - Reproduce a Codex stream error on a pinned cloud turn
 - Check negotiated search safety and single-pin recovery across linked workers
 - Exercise timeout retry and cloud-local recovery across the replay boundary
@@ -300,11 +326,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Prove window ownership before linked reports use it
-- Bind legacy capacity to its first identity and reject stale or unpaired readings
-- Keep placement exports unchanged and bind legacy history to the account
-- Read a shared ledger name once and keep organizations apart in legacy history
-- Carry the refill reading in a report-only export field
 - Let a linked pool move a Codex 502 that came before any output
 - Allow one safe move per linked Codex 502 and keep the client alive through it
 - Keep linked Codex recovery to one alternate and avoid replaying hosted searches
@@ -318,7 +339,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Pin capacity history, projected windows and private billing on the terminal page
 - Hold a five-hour GLM reset for a refused session, pending the fix
 - Exercise GLM fallback and a nearly full window before card expiry
 - Check reset history changes and throttles during redemption
@@ -329,13 +349,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Report measured window capacity and period-adjusted subscription costs
-- Keep endpoint estimates on long windows with modest usage
-- Report only identity-matched measurements and verified billing periods
-- Restart paired capacity readings after small refills
-- Ignore one-point rounding when finding refill breaks
-- Keep reused names, shared windows and default prices out of measured costs
-- Keep a learned organization and an in-flight window with their account
 - Separate tunnel outages from Wi-Fi loss and rediscover saved networks
 - Recheck automatic joins and respect active split VPNs
 - Hold on incomplete VPN reads and serialize manual takeover
