@@ -6278,8 +6278,8 @@ export class AccountManager {
    *  keeps its own scoring. Availability and release gates are checked per pass. */
   _claudeWarmHolder(requestInfo = {}) {
     if (!this.scheduler.claudeWarmHold) return null;
-    // Sticky mode binds a TERMINAL. A request without a terminal id has no binding, so the
-    // hold is the only thing that keeps its chat in place (2026-12-25: 20% of the refused
+    // Sticky mode binds a TERMINAL. A request without a terminal id has no binding, so at
+    // the default settings only this hold keeps its chat in place (2026-12-25: 20% of the refused
     // continued turns that could be followed had moved this way).
     if (this.scheduler.routingMode === 'sticky' && requestInfo.sessionKey) return null;
     // TERMINAL-WIDE KEY IS NOT A CONVERSATION (red team F2, 2026-11-19): when identity

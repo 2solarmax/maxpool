@@ -2,9 +2,9 @@
 // accounts — sure, red team and go"). Anthropic's prompt cache is per account, so a
 // Claude->Claude move re-writes the whole conversation prefix on the new account
 // (measured: 75 Claude->Claude moves in 2 h, why=outscored; 68% of Claude cache writes
-// were such re-writes). In scored modes, a WARM conversation whose holder is a Claude
-// account that can serve it stays there when the pick is another Claude account —
-// whatever the score. The hold still lets go on every existing release/availability
+// were such re-writes). In scored modes, and in sticky mode for a request with no terminal
+// id, a WARM conversation whose holder is a Claude account that can serve it stays there
+// when the pick is another Claude account — whatever the score. The hold still lets go on every existing release/availability
 // gate. Provider (GLM/Kimi) rows are outside the rule; scheduler.claudeWarmHold=false
 // restores the score-based behaviour.
 import { test } from 'node:test';
@@ -73,7 +73,7 @@ test('HOLD is only for a WARM conversation: a stored copy older than the cache w
   assert.notEqual(pick(m).name, 'a1', 'cold copy: nothing to protect');
 });
 
-test('HOLD does not apply in sticky mode (its own binding decides)', () => {
+test('HOLD does not apply in sticky mode to a request with a terminal id (its own binding decides)', () => {
   const m = claude3({ routingMode: 'sticky' }); const a1 = byName(m, 'a1');
   served(m, a1); loadHolder(a1);
   // Sticky's score loop runs only when the binding decided to leave; no binding here, so
@@ -86,6 +86,7 @@ test('HOLD applies in sticky mode to a request with no terminal id, and only on 
   const bare = { sessionKey: null, affinityKey: ':h' };
   const a1 = byName(m, 'a1'); served(m, a1, bare); loadHolder(a1);
   assert.equal(pick(m, undefined, bare).name, 'a1');
+  served(m, a1);
   assert.equal(m._claudeWarmHolder(ri()), null, 'a terminal keeps its own binding');
   loadHolderPastCeiling(a1);
   assert.equal(pick(m, undefined, bare).name, 'a2', 'the depth ceiling still lets it go');

@@ -121,13 +121,13 @@ test('direct: continued turns of interleaved chats go to the account that holds 
 });
 
 /** An edge pool linked to a cloud pool in its own thread; no accounts of its own unless named. */
-async function linked(upPort, { mode, perPerson, owned = [], own = [] }) {
+async function linked(upPort, { mode, perPerson, owned = [], own = [], hold = true }) {
   const cloud = new Worker(new URL('./thread-cloud-worker.js', import.meta.url), {
     workerData: { accounts: NAMES.map(oauth), upstream: `http://127.0.0.1:${upPort}`, perPerson: { enabled: perPerson }, owned },
   });
   clouds.push(cloud);
   const [cloudPort] = await once(cloud, 'message');
-  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode });
+  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode, claudeWarmHold: hold });
   const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${cloudPort}`, key: 'mp-max' });
   await link.poll();
   am.setPoolLinks([link]);
@@ -138,9 +138,9 @@ async function linked(upPort, { mode, perPerson, owned = [], own = [] }) {
 // The edge's pick is final (the cloud places per person only when that is on), so only the
 // edge's own record of the thread can keep the chat in place.
 const edgeDecides = { mode: 'balance', perPerson: false };
-// The Mac pool as it runs: sticky with no terminal id, so its pick rotates, and the cloud
-// places the turn again from its own record.
-const cloudDecides = { mode: 'sticky', perPerson: true, owned: NAMES };
+// An edge whose pick rotates (sticky, no terminal id, warm hold off), so only the cloud's own
+// record of the thread can keep the chat in place.
+const cloudDecides = { mode: 'sticky', perPerson: true, owned: NAMES, hold: false };
 
 for (const [name, shape] of Object.entries({ 'the edge decides': edgeDecides, 'the cloud decides': cloudDecides })) {
   test(`through a linked pool, ${name}: no continued turn is refused`, { timeout: 30_000 }, async () => {
@@ -167,7 +167,7 @@ test('sticky, no terminal id: a chat stays on the account that holds its thread'
 
 test('sticky, no terminal id, own accounts beside a linked pool: no continued turn is refused', { timeout: 30_000 }, async () => {
   const up = await anthropic();
-  const p = await linked(up.port, { ...cloudDecides, own: ['m1', 'm2'] });
+  const p = await linked(up.port, { ...cloudDecides, hold: true, own: ['m1', 'm2'] });
   try {
     assert.deepEqual(await playChats(p.port), []);
     const logins = new Set(up.calls.map(c => c.login));
