@@ -14,8 +14,10 @@
 // rest of the session. So the client replays with the transcript it already holds; we
 // never reuse a thread reference and therefore can never serve a stale conversation.
 //
-// Routing is NOT consulted or constrained. This runs after the account has been chosen;
-// it only decides what to say to it.
+// The gate does NOT consult or constrain routing. It runs after the account has been chosen;
+// it only decides what to say to it. What this module does give routing is the chat a
+// continued turn belongs to (threadConversation), so the turn is placed like any other turn
+// of that chat (2026-12-23): without it, 99.5% of refused turns had looked like a new chat.
 
 export const THREAD_UNSUPPORTED_CODE = 'thread_unsupported_request';
 
@@ -33,21 +35,22 @@ export function isThreadlessAccount(account) {
  *  hold threads on different accounts; 2026-11-17: 60 of 109 thread 404s). */
 export function readThreadIntent(body) {
   try {
-    const j = JSON.parse(body.toString('utf8'));
-    const t = j?.thread;
-    if (!t || typeof t !== 'object') {
-      // `previous_message_id` can also ride in `diagnostics`; that alone is not a thread.
-      return { kind: 'none' };
-    }
-    if (t.type === 'continue') {
-      const previousMessageId = typeof t.previous_message_id === 'string' ? t.previous_message_id : null;
-      return { kind: 'continue', previousMessageId };
-    }
-    if (t.type === 'create') return { kind: 'create' };
-    return { kind: 'none' };
+    return threadIntentOf(JSON.parse(body.toString('utf8')));
   } catch {
     return { kind: 'none' };
   }
+}
+
+/** readThreadIntent for a body that is already parsed. */
+export function threadIntentOf(json) {
+  const t = json?.thread;
+  // `previous_message_id` can also ride in `diagnostics`; that alone is not a thread.
+  if (!t || typeof t !== 'object') return { kind: 'none' };
+  if (t.type === 'continue') {
+    const previousMessageId = typeof t.previous_message_id === 'string' ? t.previous_message_id : null;
+    return { kind: 'continue', previousMessageId };
+  }
+  return { kind: t.type === 'create' ? 'create' : 'none' };
 }
 
 /** Whether a turn carries thread state at all — only these replies name a thread. */
@@ -87,7 +90,8 @@ const NO_SESSION_PREFIX = '\u0000nosession:';
 export class ThreadOwners {
   constructor({ maxSessions = MAX_SESSIONS, maxThreads = MAX_THREADS, maxRefusals = MAX_CONSECUTIVE_REFUSALS } = {}) {
     this.map = new Map();          // sessionKey -> { owner, refusals }
-    // reply message id -> owning account name. The THREAD is keyed by the reply id the
+    // reply message id -> { account, conversation }: who holds the thread, and the chat it
+    // belongs to. The THREAD is keyed by the reply id the
     // client sends back as previous_message_id — a session key is per TERMINAL, and
     // sibling agents inside one terminal hold threads on different accounts, so the
     // per-terminal entry both mis-serves siblings and never expires per thread.
@@ -114,17 +118,23 @@ export class ThreadOwners {
    *  from). Streaming: the message_start event's message.id; non-streaming: the body's
    *  leading id. Called on every served turn that carried thread intent — a `create`
    *  starts a thread, a `continue` extends it onto whoever served the follow-up. */
-  noteThreadId(threadId, accountName) {
+  noteThreadId(threadId, accountName, conversation = null) {
     if (!threadId || !accountName) return;
     this.threads.delete(threadId);
-    this.threads.set(threadId, accountName);
+    this.threads.set(threadId, { account: accountName, conversation });
     while (this.threads.size > this.maxThreads) this.threads.delete(this.threads.keys().next().value);
   }
 
   /** The account that holds `threadId`, if we saw its reply. Null = unknown. */
   threadOwner(threadId) {
-    const v = threadId ? this.threads.get(threadId) : undefined;
-    return v ?? null;
+    return (threadId && this.threads.get(threadId)?.account) || null;
+  }
+
+  /** The chat `threadId` belongs to, if we saw its reply. A continued turn carries only the
+   *  newest messages, so its own text cannot say which chat it is; the reply it follows can.
+   *  Null = unknown. */
+  threadConversation(threadId) {
+    return (threadId && this.threads.get(threadId)?.conversation) || null;
   }
 
   /** Decide AFTER routing has chosen. Returns true only for a `continue` turn that the
@@ -153,10 +163,10 @@ export class ThreadOwners {
     // which is what mis-served sibling agents inside one terminal (2026-11-17).
     const key = sessionKey || `${NO_SESSION_PREFIX}${accountName}`;
     if (intent?.previousMessageId) {
-      const holder = this.threads.get(intent.previousMessageId);
-      if (holder != null) {
-        this.noteThreadId(intent.previousMessageId, holder);   // LRU bump: a live thread stays
-        if (holder === accountName) return false;
+      const thread = this.threads.get(intent.previousMessageId);
+      if (thread) {
+        this.noteThreadId(intent.previousMessageId, thread.account, thread.conversation);   // LRU bump: a live thread stays
+        if (thread.account === accountName) return false;
         // A known non-holder is refused under the SAME per-session bound as an unknown
         // owner. Past it we forward: the real 404 makes the client replay with
         // thread:create and KEEP threading, where our 400 would downgrade that agent to

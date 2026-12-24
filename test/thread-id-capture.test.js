@@ -2,20 +2,20 @@
 // the reply's own message id against the SERVING account — the next continue is judged
 // by that id (previous_message_id), not by the terminal. These tests pin the capture
 // seams on the real functions (parseSSEEvent, extractUsageFromBody), the per-attempt
-// arming (threaded turns only), and the shared sink that survives the repair paths'
-// `{ ...requestInfo }` copies.
+// arming (threaded turns only), and the repair paths' `{ ...requestInfo }` copies.
 import http from 'node:http';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { __serverTest } from '../src/server.js';
 
-const armed = (account) => ({ _threadSink: { attemptAccount: account, replyId: null, account: null } });
+const armed = (account) => ({ _threadAccount: account, conversationHash: 'chat' });
+const holderOf = (id) => __serverTest.threadOwners().threadOwner(id);
 
 test('parseSSEEvent captures the message_start id against the armed account', () => {
   const ri = armed('one');
   __serverTest.parseSSEEvent('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_new"}}\n\n', 0, {}, ri);
-  assert.equal(ri._threadSink.replyId, 'msg_new');
-  assert.equal(ri._threadSink.account, 'one');
+  assert.equal(holderOf('msg_new'), 'one');
+  assert.equal(__serverTest.threadOwners().threadConversation('msg_new'), 'chat');
 });
 
 test('a NON-threaded attempt (sink not armed) records nothing — real parseSSEEvent and body reader', () => {
@@ -23,24 +23,23 @@ test('a NON-threaded attempt (sink not armed) records nothing — real parseSSEE
   const ri = armed(null);
   __serverTest.parseSSEEvent('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_plain"}}\n\n', 0, am, ri);
   __serverTest.extractUsageFromBody(Buffer.from('{"id":"msg_plain2","usage":{"input_tokens":1,"output_tokens":1}}'), 0, am, ri);
-  assert.equal(ri._threadSink.replyId, null);
-  assert.equal(ri._threadSink.account, null);
+  assert.equal(holderOf('msg_plain'), null);
+  assert.equal(holderOf('msg_plain2'), null);
 });
 
 test('extractUsageFromBody captures the id on a threaded non-streaming reply', () => {
   const am = { accrueCapacity: () => {} };
   const ri = armed('two');
   __serverTest.extractUsageFromBody(Buffer.from('{"id":"msg_body","usage":{"input_tokens":1,"output_tokens":1}}'), 0, am, ri);
-  assert.equal(ri._threadSink.replyId, 'msg_body');
-  assert.equal(ri._threadSink.account, 'two');
+  assert.equal(holderOf('msg_body'), 'two');
   assert.equal(ri._capacityInput, 1, 'usage path untouched');
 });
 
-test('a capture on a spread COPY lands in the shared sink the handler reads', () => {
+test('a capture on a spread COPY is recorded', () => {
   const ri = armed('one');
   const copy = { ...ri, effortRepaired: true };
   __serverTest.parseSSEEvent('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_copy"}}\n\n', 0, {}, copy);
-  assert.equal(ri._threadSink.replyId, 'msg_copy');
+  assert.equal(holderOf('msg_copy'), 'one');
 });
 
 async function harness(fn) {
@@ -129,7 +128,6 @@ test('plain (non-threaded) turns never enter the thread map', async () => {
 test('the account is bound at CAPTURE time: re-arming for a later attempt cannot re-attribute an id', () => {
   const ri = armed('one');
   __serverTest.parseSSEEvent('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_a1"}}\n\n', 0, {}, ri);
-  ri._threadSink.attemptAccount = 'two';   // a retry moved accounts and died before message_start
-  assert.equal(ri._threadSink.replyId, 'msg_a1');
-  assert.equal(ri._threadSink.account, 'one');
+  ri._threadAccount = 'two';   // a retry moved accounts and died before message_start
+  assert.equal(holderOf('msg_a1'), 'one');
 });

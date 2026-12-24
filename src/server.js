@@ -14,7 +14,7 @@ import { appendEventLog } from './event-log.js';
 import { atomicConfigUpdate } from './config.js';
 import { HOP_HEADER, nextHopCount, safeText } from './pool-link.js';
 import { admitSessionRequest, sessionCapRoot } from './session-cap.js';
-import { ThreadOwners, readThreadIntent, threadRefusalBody, isThreadlessAccount, isThreadedIntent } from './thread-gate.js';
+import { ThreadOwners, readThreadIntent, threadIntentOf, threadRefusalBody, isThreadlessAccount, isThreadedIntent } from './thread-gate.js';
 import { ProviderThinkingScrubber, scrubProviderResponseBody, scrubEnabledFor, foreignToolBlockText, describeScrub } from './provider-thinking-scrub.js';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -1094,11 +1094,6 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         const queueConfig = { ...DEFAULT_QUEUE, ...(config.queue || {}) };
         const canRetryBufferedBody = body.length <= retryConfig.maxRetryBufferBytes;
         requestInfo = describeRequest(req, body);
-        // THREAD REPLY SINK: one object per client request, shared BY REFERENCE through
-        // every `{ ...requestInfo }` copy the repair/retry paths make, so the reply id the
-        // serving attempt captures reaches this handler's finally (a field written on a
-        // copy never would — every turn of an effort-latched session is served on one).
-        requestInfo._threadSink = { attemptAccount: null, replyId: null, account: null };
         // Request clock: the direct client-gone line ("Client left after Xs" — request
         // age) and the retry-same patience rule read it. (The link path reports time on
         // THIS account, from lease.startedAt.) Was never set, so every direct-path
@@ -1229,15 +1224,6 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         }
       } finally {
         clearInterval(reaperTimer);
-        // THREAD OWNERSHIP, recorded at terminal release: the reply id captured during
-        // the response (message_start for streaming, body id for non-streaming) belongs
-        // to the account that SERVED the turn — pin it so the next continue is judged
-        // by thread identity. Only a served (2xx-5xx upstream answer) turn reaches here
-        // with _threadReplyId set; refusals return before the fetch.
-        const sink = requestInfo?._threadSink;
-        if (sink?.replyId && sink.account) {
-          threadOwners.noteThreadId(sink.replyId, sink.account);
-        }
         const cancelled = requestInfo._clientCancelled || ctx.status === 499 || (res.destroyed && !res.writableFinished);
         if (ctx.codexReplayMoved) {
           const completed = requestInfo._service?.terminal === 'completed' && !requestInfo._service.denied
@@ -2131,6 +2117,7 @@ async function forwardRequest(
       const linkOff = accountManager.perPerson?.config().enabled !== true;
       let linkAnswered = false;
       let linkNoted = false;
+      let linkThreadNoted = false;
       let linkBodyBytes = false;
       requestInfo._linkScan = null;
       if (upRes.body) {
@@ -2196,6 +2183,12 @@ async function forwardRequest(
                 accountManager.commitPerPersonServed?.(requestInfo, account);
               }
               tapLinkUsage(value, requestInfo);
+              // This pool relays the reply, so it learns the thread here: the next continued
+              // turn is then recognised as this chat's, on this side of the link too.
+              if (requestInfo._threaded && requestInfo._linkMessageId && !linkThreadNoted) {
+                linkThreadNoted = true;
+                threadOwners.noteThreadId(requestInfo._linkMessageId, account.name, requestInfo.conversationHash);
+              }
             }
             if (refusalTap && refusalTapBytes < 4096) { refusalTap.push(Buffer.from(value)); refusalTapBytes += value.length; }
             if (linkEntry) linkEntry.lastByteAt = Date.now();   // red team F3: proof the tunnel carries bytes
@@ -2368,14 +2361,12 @@ async function forwardRequest(
   // This account is about to serve the turn, so it holds the thread from here on.
   // Recorded optimistically: if the turn fails, the next one is refused anyway.
   // The reply's own message id is captured during the response (message_start / body
-  // head — see parseSSEEvent and the non-streaming read) and recorded at release, so
+  // head — see parseSSEEvent and the non-streaming read) and recorded there, so
   // the next continue is judged by THREAD identity rather than by terminal.
   threadOwners.noteServed(requestInfo.sessionKey, account.name, threadIntent);
   // Arm reply capture for THIS attempt only when the turn is threaded: a plain turn's
   // id names no thread, and recording it would push live thread holders out of the map.
-  if (requestInfo._threadSink) {
-    requestInfo._threadSink.attemptAccount = isThreadedIntent(threadIntent) ? account.name : null;
-  }
+  requestInfo._threadAccount = isThreadedIntent(threadIntent) ? account.name : null;
 
   let openAIRequest;
   let codexCacheKey;
@@ -5852,6 +5843,15 @@ function describeRequest(req, body) {
         .update('\u0000')
         .update(stable(json.messages[0] ?? ''))
         .digest('hex').slice(0, 16);
+      // A CONTINUED turn (2026-12-23) carries only the messages since the last reply, so
+      // messages[0] is new every time and the hash above names a chat nobody has seen: the
+      // turn was placed like a new chat, landed on an account without its thread, and was
+      // refused and resent in full. The reply it follows names its chat. An id this pool
+      // never saw (a restart) keeps the hash.
+      const intent = threadIntentOf(json);
+      info._threaded = isThreadedIntent(intent);
+      const chat = threadOwners.threadConversation(intent.previousMessageId);
+      if (chat) info.conversationHash = chat;
     }
     if (json.max_tokens && json.max_tokens > 16_000) weight += 1;
     if (json.thinking || json.effort) weight += 1;
@@ -6914,13 +6914,11 @@ function tapLinkUsage(chunk, requestInfo) {
 }
 
 /** Record a threaded reply's id against the account serving THIS attempt (armed at the
- *  gate). Id and account are stored together, so a retry that moves accounts after an
- *  earlier attempt captured an id can never pin that id to the wrong account. */
+ *  gate) and the chat it belongs to. Recorded as the id is read, not when the request ends:
+ *  the client sends its next turn as soon as it reads message_stop, which can be before the
+ *  upstream closes the stream. */
 function captureThreadReply(requestInfo, id) {
-  const sink = requestInfo?._threadSink;
-  if (!sink?.attemptAccount) return;
-  sink.replyId = id;
-  sink.account = sink.attemptAccount;
+  if (requestInfo?._threadAccount) threadOwners.noteThreadId(id, requestInfo._threadAccount, requestInfo.conversationHash);
 }
 
 function parseSSEEvent(event, accountIndex, accountManager, requestInfo = {}) {
