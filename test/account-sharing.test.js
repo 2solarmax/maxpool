@@ -193,16 +193,45 @@ test('fixed, chosen after an on-demand policy: the last user of every account do
   assert.deepEqual(m.perPerson.targets.anthropic, { p: 1, q: 1, r: 1 }, 'the shares add up to the accounts there are');
 });
 
-test('fixed, chosen while an account is in use: that one is given back soon after, not a day later', () => {
-  const { m, cfg } = pool([claude('a1'), claude('a2')], { ...P('last-resort'), people: ['p', 'q'] });
+test('fixed, chosen while accounts are in use: one goes to a waiting teammate when its work ends, with no new request', () => {
+  const { m, cfg } = pool([claude('a1'), claude('a2')], { ...P('exclusive'), people: ['p', 'q'] });
   hold(m, 'a1', 'q'); hold(m, 'a2', 'q');
   const only = n => new Set(m.accounts.filter(a => a.name !== n).map(a => a.index));
   const running = [turn(m, ri('q', 'w1'), { keep: true, excluded: only('a1') }), turn(m, ri('q', 'w2'), { keep: true, excluded: only('a2') })];
+  const waiting = ri('p', 'f1');
+  assert.equal(m.hasAvailableRoute(waiting), false, 'p waits');
   cfg.routing.perPerson.policy = 'fixed';
-  assert.equal(turn(m, ri('p', 'f1')).name, null, 'both are in use by q');
-  for (const t of running) release(m, t);
-  m.perPerson.maintain(Date.now() + 61_000, m.perPerson.config());
-  assert.ok(turn(m, ri('p', 'f2')).name, 'one went to p at the next sweep');
+  assert.equal(m.hasAvailableRoute(waiting), false, 'both are still in use by q');
+  release(m, running[0]);
+  assert.equal(m.hasAvailableRoute(waiting), true, 'the first one to free is p\'s');
+  release(m, running[1]);
+  assert.equal(turn(m, waiting).name, 'a1');
+  assert.equal(m.perPerson.ownerOf('a2'), 'q', 'q keeps the other');
+});
+
+test('fixed, chosen while every account is idle: a request already waiting finds its account at its next look', () => {
+  const { m, cfg } = pool([claude('a1'), claude('a2')], { ...P('last-resort'), people: ['p', 'q'] });
+  hold(m, 'a1', 'q'); hold(m, 'a2', 'q');
+  cfg.routing.perPerson.policy = 'fixed';
+  assert.equal(m.hasAvailableRoute(ri('p', 'f1')), true);
+});
+
+test('fixed: a share of 0 survives a restart, and means nothing once no policy is set', () => {
+  const day = new Date().toISOString().slice(0, 10);
+  const people = ['p', 'q', 'r', 's'];
+  const { m, cfg } = pool(['a1', 'a2', 'a3'].map(claude), { ...P('fixed'), people });
+  for (const [who, n] of [['p', 30], ['q', 20], ['r', 10]]) m.perPerson.use.set(who, { anthropic: { [day]: n } });
+  m.perPerson.resize(Date.now(), m.perPerson.config());
+  hold(m, 'a1', 'p'); hold(m, 'a2', 'q');
+  const back = pool(['a1', 'a2', 'a3'].map(claude), { ...P('fixed'), people }).m;
+  assert.equal(back.perPerson.restoreState(JSON.parse(JSON.stringify({ ...m.perPerson.exportState(), sizedFor: 'fixed' }))), true);
+  assert.equal(back.perPerson.targets.anthropic.s, 0);
+  turn(back, ri('s', 'z1'));
+  assert.equal(back.perPerson.ownerOf('a3'), null, 's has no share, so claims nothing');
+  assert.equal(turn(back, ri('r', 'z2')).name, 'a3', 'r still gets theirs');
+  assert.equal(m.perPerson.canClaim('s', 'anthropic'), false);
+  cfg.routing.perPerson.policy = null;
+  assert.equal(m.perPerson.canClaim('s', 'anthropic'), true);
 });
 
 test('fixed: shares follow use, count hand assignments, and with too few accounts leave the least user without', () => {

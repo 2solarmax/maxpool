@@ -1368,6 +1368,7 @@ export class AccountManager {
   }
 
   hasAvailableRoute(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+    this.perPerson.settle(now);
     return this._withMoves(requestInfo, excludedIndexes, now, () => this._hasAvailableRouteWithPolicy(requestInfo, excludedIndexes, now));
   }
 
@@ -2088,6 +2089,7 @@ export class AccountManager {
 
     const depthBefore = account.activeWeight;
     account.inFlight = Math.max(0, account.inFlight - 1);
+    this.perPerson.settle();
     account.activeWeight = Math.max(0, account.activeWeight - lease.weight);
 
     // Owner's throttling constraint: make any throttle on a return-home turn countable,

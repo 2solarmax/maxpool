@@ -566,7 +566,8 @@ export class PerPersonRouter {
   canClaim(person, family) {
     const held = this._held(person, family).length;
     const target = this.targets[family]?.[person];
-    return target == null ? held === 0 : held < target;
+    // A share of 0 exists only under `fixed`; without a policy everyone may hold one.
+    return target == null || (target === 0 && this.policy() == null) ? held === 0 : held < target;
   }
 
   /**
@@ -869,6 +870,17 @@ export class PerPersonRouter {
     this.sizedFor = policy;
   }
 
+  /** FIXED was chosen and its shares are not in place yet (nobody has asked for an account
+   *  since, or one is still in use): size them now. Asked when a request ends and when a
+   *  waiting request looks for a route, so a waiter never needs someone else's new request. */
+  settle(now = Date.now()) {
+    if (this.sizedFor === 'fixed') return;
+    const cfg = this.config();
+    if (this.policy(cfg) !== 'fixed') return;
+    this.lastSweepAt = 0;
+    this.maintain(now, cfg);
+  }
+
   _use7d(person, family, now) {
     const days = this.use.get(person)?.[family];
     if (!days) return 0;
@@ -1067,7 +1079,7 @@ export class PerPersonRouter {
     this.targets = {};
     for (const [f, t] of Object.entries(saved.targets || {})) {
       if (!PER_PERSON_FAMILIES.includes(f) || !t || typeof t !== 'object') continue;
-      this.targets[f] = Object.fromEntries(Object.entries(t).filter(([, v]) => finite(v) != null && Number(v) >= 1).map(([p, v]) => [p, Math.floor(Number(v))]));
+      this.targets[f] = Object.fromEntries(Object.entries(t).filter(([, v]) => finite(v) != null && Number(v) >= 0).map(([p, v]) => [p, Math.floor(Number(v))]));
     }
     this.lastResizeAt = validTs(saved.lastResizeAt) ?? 0;
     this.sizedFor = typeof saved.sizedFor === 'string' ? saved.sizedFor : null;
