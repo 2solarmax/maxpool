@@ -81,6 +81,18 @@ test('HOLD does not apply in sticky mode (its own binding decides)', () => {
   assert.notEqual(pick(m).name, 'a1');
 });
 
+test('HOLD applies in sticky mode to a request with no terminal id, and only on a Claude account', () => {
+  const m = mgr([claude('a1'), claude('a2'), glm('g1')], { routingMode: 'sticky' });
+  const bare = { sessionKey: null, affinityKey: ':h' };
+  const a1 = byName(m, 'a1'); served(m, a1, bare); loadHolder(a1);
+  assert.equal(pick(m, undefined, bare).name, 'a1');
+  assert.equal(m._claudeWarmHolder(ri()), null, 'a terminal keeps its own binding');
+  loadHolderPastCeiling(a1);
+  assert.equal(pick(m, undefined, bare).name, 'a2', 'the depth ceiling still lets it go');
+  served(m, byName(m, 'g1'), bare);
+  assert.equal(m._claudeWarmHolder(ri(bare)), null, 'a GLM holder is not held');
+});
+
 // ── 2. release gates still move it ─────────────────────────────────────────────
 test('RELEASE: holder weekly exhausted → moves', () => {
   const m = claude3(); const a1 = byName(m, 'a1');

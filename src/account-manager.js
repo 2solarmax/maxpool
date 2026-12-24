@@ -6272,12 +6272,16 @@ export class AccountManager {
   }
 
   /** CLAUDE WARM HOLD: the name of this conversation's last account when the hold may
-   *  apply to it — knob on, a scored mode (sticky has its own binding), and that account
+   *  apply to it — knob on, no sticky terminal binding to decide instead, and that account
    *  holds the conversation's WARM Claude copy (holdsWarmConversation: a Claude account,
    *  served within the cache window). A one-shot retry-same onto ANOTHER account (D3)
    *  keeps its own scoring. Availability and release gates are checked per pass. */
   _claudeWarmHolder(requestInfo = {}) {
-    if (!this.scheduler.claudeWarmHold || this.scheduler.routingMode === 'sticky') return null;
+    if (!this.scheduler.claudeWarmHold) return null;
+    // Sticky mode binds a TERMINAL. A request without a terminal id has no binding, so the
+    // hold is the only thing that keeps its chat in place (2026-12-25: 20% of the refused
+    // continued turns that could be followed had moved this way).
+    if (this.scheduler.routingMode === 'sticky' && requestInfo.sessionKey) return null;
     // TERMINAL-WIDE KEY IS NOT A CONVERSATION (red team F2, 2026-11-19): when identity
     // is degraded _affinityKey falls back to the per-terminal sessionKey, and "warm"
     // would mean "this terminal was served anything in the last hour" — pinning every

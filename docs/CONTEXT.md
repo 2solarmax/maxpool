@@ -28,11 +28,15 @@ one that only relays the reply over a link. The reply is recorded when its id is
 because the client can send the next turn before the upstream closes the last one.
 
 This does not pin a thread to its account (rejected 2026-09-11): a chat that routing
-moves still costs one refusal and one full resend. Three things still move one. Sticky
-mode reads no chat id, only the terminal header, so a sticky pool serving clients without
-one keeps rotating its own rows. The busy wait is judged by the body's size, so a small
-continued turn of a large chat leaves a busy row at once. Reply ids live in memory, so the
-first continued turn after a restart is judged by its text, as before.
+moves still costs one refusal and one full resend. The busy wait is judged by the body's
+size, so a small continued turn of a large chat leaves a busy row at once; that explained
+0.4 to 0.9% of refusals (2026-12-20 to 12-25), so it is left alone. Reply ids live in
+memory, so the first continued turn after a restart is judged by its text, as before.
+
+Sticky mode binds a terminal by its `x-maxpool-session` header. A client that sends none
+has no binding, so a sticky pool placed every turn anew: about 20% of the refusals. Such a
+request now gets the Claude warm hold the other modes use, with the same depth ceiling and
+release gates (2026-12-25). A request with a terminal id keeps its binding, as before.
 
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 
