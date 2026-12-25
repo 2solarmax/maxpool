@@ -92,3 +92,15 @@ export function compareOutsideUsage(zaiHours, poolHours, { now, poolUpSince, sin
   const outside = hours > 0 && zaiCalls >= minCalls && zaiCalls > poolCalls * factor;
   return { hours, zaiCalls, poolCalls, outside, from, to };
 }
+
+/** A linked pool's reading, for this pool's own status. Only the reading's own fields are
+ *  copied, each checked for its type: whatever else a peer's row carries stays there.
+ *  undefined (that pool does not report it) stays undefined and null (not measured yet)
+ *  stays null, so a missing reading is never shown as "no outside use". */
+export function outsideUsageReading(raw) {
+  if (raw == null) return raw;
+  const out = {};
+  for (const k of ['outside', 'stale']) if (typeof raw[k] === 'boolean') out[k] = raw[k];
+  for (const k of ['hours', 'zaiCalls', 'poolCalls', 'from', 'to', 'checkedAt']) if (Number.isFinite(raw[k])) out[k] = raw[k];
+  return out;
+}
