@@ -203,14 +203,16 @@ function linkedStatusRows(rows) {
 
 test('status passes on the team pool\'s outside-usage reading, and leaves it out when absent', () => {
   const reading = { hours: 24, zaiCalls: 14400, poolCalls: 0, outside: true, from: NOW - 24 * H, to: NOW, stale: true, checkedAt: NOW };
-  const [a, b, c] = linkedStatusRows([
+  const [a, b, c, d] = linkedStatusRows([
     { name: 'glm a', provider: 'zai', outsideUsage: reading },
     { name: 'glm b', provider: 'zai', outsideUsage: null },
     { name: 'glm c', provider: 'zai' },
+    { name: 'glm d', provider: 'zai', outsideUsage: { hours: 0, zaiCalls: 0, poolCalls: 0, outside: false, from: NOW, to: NOW, checkedAt: NOW } },
   ]);
   assert.deepEqual(a.outsideUsage, reading);
   assert.equal(b.outsideUsage, null, 'not measured yet');
   assert.equal('outsideUsage' in c, false, 'an older team pool: unknown, never "no outside use"');
+  assert.equal(d.outsideUsage, null, 'a pool that just restarted compared no hour yet');
 });
 
 test('status copies only the reading\'s own fields from a team pool row', () => {
