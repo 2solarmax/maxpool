@@ -907,6 +907,16 @@ do {
           "one kind is that kind; no profile is no kind")
     check(strictestSavedAuth([.secured, .unknown]) == .unknown, "an unreadable profile with the name makes the kind unknown")
 }
+
+// Ways a page may be asked for: a second, Wi-Fi-tied request only on a plain Wi-Fi route.
+let wifi = WiFiPath(associated: true, router: "192.0.2.1", route: "en0", channel: 44)
+check(probeWays(path: wifi, wifiDevice: "en0") == [[], ["--interface", "if!en0"]], "on plain Wi-Fi a page is also asked for through the Wi-Fi port")
+check(probeWays(path: WiFiPath(associated: true, router: "192.0.2.1", route: "utun6", channel: 44), wifiDevice: "en0") == [[]], "under a route tunnel no page leaves the Wi-Fi port")
+var vpn = wifi; vpn.vpnServiceActive = true
+check(probeWays(path: vpn, wifiDevice: "en0") == [[]], "with a VPN service active no page leaves the Wi-Fi port")
+check(probeWays(path: WiFiPath(associated: false, router: nil, route: nil), wifiDevice: "en0") == [[]], "with no link a page is asked for once")
+check(probeWays(path: nil, wifiDevice: "en0") == [[]], "an unreadable link gets the ordinary request only")
+check(probeWays(path: WiFiPath(associated: true, router: "192.0.2.1", route: "en7", channel: 44), wifiDevice: "en0") == [[]], "a route on another interface is not second-guessed")
 for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

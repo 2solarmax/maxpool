@@ -410,6 +410,14 @@ jobs:
             'if !slow { unanswered += 1 }' \
             'unanswered = slow ? 0 : failures' \
             'one lost ping among slow checks does not end the wait'
+          run_mutant probe-bypasses-tunnel "$H" \
+            '!path.protectedByTunnel, path.route == wifiDevice' \
+            'true' \
+            'under a route tunnel no page leaves the Wi-Fi port'
+          run_mutant probe-tied-request-missing "$H" \
+            '[[], ["--interface", "if!" + wifiDevice]]' \
+            '[[]]' \
+            'on plain Wi-Fi a page is also asked for through the Wi-Fi port'
           run_mutant login-page-unseen "$H" \
             'answered = status != "000"' \
             'answered = status == "200" && exit != 0' \

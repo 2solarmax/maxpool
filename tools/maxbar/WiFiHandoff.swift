@@ -121,6 +121,14 @@ func race<T: Sendable>(_ work: [@Sendable () -> T], until enough: (T) -> Bool) -
     return results
 }
 
+/// curl options for each way a page is asked for: the ordinary way and, when the Mac's own route
+/// is this Wi-Fi with no tunnel, also tied to the Wi-Fi port. Never under a VPN, or when that
+/// cannot be told: a tied request would leave outside it.
+func probeWays(path: WiFiPath?, wifiDevice: String) -> [[String]] {
+    guard let path, path.associated, !path.protectedByTunnel, path.route == wifiDevice else { return [[]] }
+    return [[], ["--interface", "if!" + wifiDevice]]
+}
+
 /// Outage evidence belongs to one route. Never send probes outside a VPN.
 /// When Wi-Fi stays associated, failures on a tunnel cannot establish that the
 /// physical link failed. A confirmed lost link still permits ordinary failover.
