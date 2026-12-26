@@ -16,6 +16,21 @@
 
 ---
 
+## 2026-12-26 — the gate waits longer for the first address
+
+The gate gave up on each of a host's addresses after Node's default 250 ms and then retried up to six
+times. On a Mac with no idle processor time that turned one slow connect into many retries: 6,293 to
+17,043 retries per ten minutes between 11:30 and 12:10 UTC on 2026-12-26, measured from the gate's own
+log. The gate now waits 2.5 s per address (`net.setDefaultAutoSelectFamilyAttemptTimeout`), so a slow
+address costs one attempt instead of several. The per-socket override on the local tunnel is gone; the
+default is enough there.
+
+Consequence: a host whose first address is silent costs up to 2.5 s before the next one is tried. The
+gate's retries do not cause the stalled connections; they only add to them, and that load is tracked
+separately in the team workspace. Shipped by 2solarmax/maxpool#85.
+
+---
+
 ## 2026-12-26 — a sticky pool keeps a chat that has no terminal id
 
 Supersedes the sentence on sticky mode in the 2026-12-23 entry. Sticky mode binds a terminal
