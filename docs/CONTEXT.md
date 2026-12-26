@@ -390,6 +390,10 @@ MaxPool serves Claude Code and native Codex. Native Codex link support needs upd
 
 ## Decisions
 
+### 2026-12-25 · #24 — Local status carries the team pool's outside-usage reading
+
+The check for a z.ai key used outside the pool runs only where the key is held, so for team accounts the reading existed only in the team pool's own status. A monitor on a linked Mac asks the local proxy and could not see it. `pools[].accounts[].outsideUsage` now repeats that reading. Only its own fields are copied and each is type-checked (`outsideUsageReading`), because the row is remote input. No field means that pool does not report it, null means not measured yet (also right after that pool restarts, when no full hour has been compared), and neither may be read as "no outside use". Routing and reset cards do not use the copy.
+
 ### 2026-12-23 · #23 — Maxbar mutes sound at night
 
 Notifications kept waking people beside an awake Mac. Maxbar can now mute every output between two times of day and restore only what it muted. It mutes when the night starts and when the screen is locked; between those, a hand unmute or newly connected headphones are left alone. Muting is off by default. What Maxbar has to restore is saved before anything is muted, so a restart does not lose it.

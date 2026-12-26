@@ -10,7 +10,7 @@ import { parseCodexActiveLimit, parseCodexQuota } from './codex-quota.js';
 import { refreshAccessToken, isTokenExpiringSoon, modelFamily, tokenFingerprint, sameUser, sameAccountIdentity } from './oauth.js';
 import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity, STATUS_STALE_DOWN_MS } from './pool-link.js';
 import { appendEventLog } from './event-log.js';
-import { hourFloor } from './outside-usage.js';
+import { hourFloor, outsideUsageReading } from './outside-usage.js';
 import { PerPersonRouter, perPersonFamily, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
 import { isDynamicPolicy } from './account-sharing.js';
 import { CapacityLedger, MAX_CYCLES_PER_WINDOW, MERGE_TOLERANCE_MS, TANK_MIN_UTIL, cycleKey, mergeCycles, refillFields, tankStatsFromCycles } from './capacity-ledger.js';
@@ -10407,6 +10407,7 @@ export class AccountManager {
           failedRequests: ra.failedRequests || 0,
           lastError: ra.lastError || null,
           load: ra.load || null,
+          outsideUsage: outsideUsageReading(ra.outsideUsage),
         })),
       })),
       sessions: {
