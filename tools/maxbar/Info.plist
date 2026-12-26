@@ -6,6 +6,7 @@
     <key>CFBundleIdentifier</key><string>com.maxpool.maxbar</string>
     <key>CFBundleName</key><string>Maxbar</string>
     <key>CFBundleDisplayName</key><string>Maxbar</string>
+    <key>CFBundleIconFile</key><string>Maxbar</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
