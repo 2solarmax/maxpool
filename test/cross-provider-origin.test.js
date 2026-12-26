@@ -19,7 +19,7 @@ function withProviders(policy = 'when-exhausted') {
   const am = new AccountManager([
     { name: 'claude1', type: 'oauth', accessToken: 't1', refreshToken: 'r1', expiresAt: Date.now() + 3600_000 },
     { name: 'claude2', type: 'oauth', accessToken: 't2', refreshToken: 'r2', expiresAt: Date.now() + 3600_000 },
-  ], 0.90, { crossProviderFallbackPolicy: policy });
+  ], 0.90, { crossProviderFallbackPolicy: policy, ...(policy === 'never' ? { providers: { zai: { claudeFallback: 'never' }, kimi: { claudeFallback: 'never' } } } : {}) });
   am.upsertRuntimeAccount({ name: 'glm-fallback', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', authHeader: 'authorization', profiles: ['all'], priority: 10, modelMap: { opus: 'glm-5.2', default: 'glm-5.2' } });
   am.upsertRuntimeAccount({ name: 'kimi-fallback', type: 'provider', provider: 'kimi', authToken: 'k', upstream: 'https://k', authHeader: 'authorization', profiles: ['all'], priority: 20, model: 'kimi-k2.7' });
   return am;
@@ -187,7 +187,7 @@ test('unavailableMessage is honest for an incompatible-pinned session (not the m
   // this entire branch DELETED (verified 2026-08-18: 18/18 green against the defect).
   // A vacuous pin, per dev-prove-by-exercise gate 7: assert by a needle only the
   // branch under test can produce.
-  assert.match(msg, /can only run on GLM/, 'must be the incompat branch, not the generic fallback');
+  assert.match(msg, /continues on GLM/, 'must be the incompat branch, not the generic fallback');
   assert.doesNotMatch(msg, /5h or weekly|all \d+ (are|accounts)/i);
 });
 

@@ -27,7 +27,8 @@ test('every setting reads "default" on a fresh pool, "local" once changed, "env"
     assert.equal(fresh[k].source, 'default', k);
   }
   assert.equal(fresh.mode.value, 'sticky');
-  assert.equal(fresh.claudeToGlm.value, 'never');
+  assert.equal(fresh.claudeToGlm.value, 'when-exhausted', 'GLM is in the default account order');
+  assert.equal(fresh.claudeToKimi.value, 'never');
   const set = describeRoutingSettings(new AccountManager([], 0.85, {
     routingMode: 'balance', providers: { zai: { claudeFallback: 'when-exhausted' } }, weeklyAwareScoring: false,
   }), {}, { MAXPOOL_STICKY_BUSY_BUDGET_MS: '0' });
@@ -61,7 +62,7 @@ test('the cloud reports its settings in its status; an older pool reports none',
 
 test('the move-over table is read from the router: g and k only change sticky, o bars ChatGPT everywhere', () => {
   const t = (opts) => crossProviderTable(AccountManager, opts);
-  const never = t({ routingMode: 'sticky' });
+  const never = t({ routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   const whenOut = t({ routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' }, kimi: { claudeFallback: 'when-exhausted' } } });
   assert.equal(never.claude.zai, 'never', 'Claude -> GLM Never: a Claude chat stays on Claude');
   assert.equal(never.claude.kimi, 'never');
@@ -155,11 +156,11 @@ test('a Claude row with no 5-hour reading says its pause point is not in force',
 });
 
 test('a Never cell that leaves accounts idle while chats wait gets a notice naming the key', () => {
-  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky' });
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
   // g2 stands for an account on the cloud (a mirror row of a reachable link). The cloud is an
   // older install with no table: its rows on this pool follow this pool's earlier g key.
-  const link = { name: 'team', lastOkAt: Date.now(), status: new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' }).getStatus() };
+  const link = { name: 'team', lastOkAt: Date.now(), status: new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } }).getStatus() };
   am.poolLinks = [link];
   am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
   const tui = tuiFor(am);
@@ -215,7 +216,7 @@ test('when this Mac\'s table lets a move through but its earlier key still bars 
   const cloudPool = new AccountManager([oauth('c1')], 0.9, { routingMode: 'sticky' });
   const link = { name: 'team', lastOkAt: Date.now(), status: cloudPool.getStatus() };
   const cells = presetMoveTable('sticky'); cells.claude.zai = 'anytime';
-  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   am.scheduler.moveTable = { version: 1, from: 'sticky', cells };
   Object.assign(am.accounts[1].quota, { providerSes: 0.1, providerWk: 0.2 });
   am.accounts[2].remote = { link, linkName: 'team', remoteName: 'g2' };
@@ -249,7 +250,8 @@ test('maxpool status names each routing setting\'s source; an older pool shows o
   const status = new AccountManager([oauth('a1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } }).getStatus();
   assert.deepEqual(routingSettingsStatusLines(status), [
     'Routing mode:   One account per session (default)',
-    'Claude → GLM:   when out (local)',
+    'Account order:  local first · Claude, ChatGPT, GLM, Kimi (default)',
+    'Claude → GLM:   when out (default)',
     'Claude → Kimi:  never (default)',
     'Pause point:    90% for Claude and ChatGPT (default)',
   ]);

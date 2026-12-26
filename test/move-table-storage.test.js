@@ -68,7 +68,7 @@ const DESIGN = {
   'prefer-claude': { claude: [W, W, W], zai: [A, W, W], kimi: [A, A, W], codex: [A, A, A] },
   'prefer-zai': { claude: [A, W, W], zai: [A, W, W], kimi: [A, A, W], codex: [A, A, A] },
   'prefer-kimi': { claude: [W, A, W], zai: [A, A, W], kimi: [A, W, W], codex: [A, A, A] },
-  sticky: { claude: [N, N, W], zai: [A, N, W], kimi: [A, N, W], codex: [A, N, N] },
+  sticky: { claude: [W, N, W], zai: [A, N, W], kimi: [A, W, W], codex: [A, A, N] },   // g unset reads When out (owner 2026-12-26)
 };
 const TARGETS = { claude: ['zai', 'kimi', 'codex'], zai: ['claude', 'kimi', 'codex'], kimi: ['claude', 'zai', 'codex'], codex: ['claude', 'zai', 'kimi'] };
 
@@ -95,7 +95,9 @@ test('cellsFor honours g, k, o and the legacy policy an unset key inherits', () 
   assert.equal(inherit.claude.zai, W); assert.equal(inherit.claude.kimi, W);
   assert.equal(cellsFor({ crossProviderFallbackPolicy: 'always' }).codex.claude, A, 'legacy always → balance');
   assert.equal(cellsFor({ crossProviderFallbackPolicy: 'when-exhausted' }).claude.zai, W, 'legacy when-exhausted → prefer-claude');
-  assert.equal(cellsFor({}).claude.zai, N, 'an empty legacy scheduler is sticky with g=k=Never: nothing is backfilled');
+  assert.equal(cellsFor({}).claude.zai, W, 'GLM is in the default account order');
+  assert.equal(cellsFor({}).claude.kimi, N, 'Kimi still needs a setting');
+  assert.equal(cellsFor({ providers: { zai: { claudeFallback: 'never' } } }).claude.zai, N, 'Never set for GLM itself holds');
 });
 
 test('cellsFor returns the saved cells, not the preset, once a table is saved; a malformed saved table falls back to the preset', () => {
@@ -193,10 +195,10 @@ test('applySettingsChange: a new install returns to its approved baseline by sav
   assert.equal(baseline.scheduler.moveTableDefaults, 1);
   assert.equal(cellOf(baseline.scheduler.moveTable.cells, 'claude', 'zai'), W);
   assert.equal(cellOf(baseline.scheduler.moveTable.cells, 'zai', 'kimi'), N);
-  // Clearing instead returns the legacy reading, which is Never for an unset g; the marker stays.
+  // Clearing instead returns what the unset keys read; the marker stays.
   const cleared = applySettingsChange(clone(fresh), { clearMoveTable: true });
   assert.equal(cleared.scheduler.moveTableDefaults, 1);
-  assert.deepEqual(cellsFor(cleared.scheduler), presetMoveTable('sticky'));
+  assert.deepEqual(cellsFor(cleared.scheduler), presetMoveTable('sticky', 'when-exhausted'));
 });
 
 test('applySettingsChange refuses an unreadable table, a set-and-clear, and a non-true clear, before touching anything', () => {
@@ -218,7 +220,8 @@ test('a brand-new config gets the approved table; an existing one without it nev
     const existing = await loadOrCreateConfig();
     assert.equal(Object.hasOwn(existing.scheduler, 'moveTable'), false, 'an existing install with an empty scheduler: no table, no backfill');
     assert.equal(Object.hasOwn(existing.scheduler, 'moveTableDefaults'), false);
-    assert.equal(cellsFor(existing.scheduler).claude.zai, N, 'its unset g keeps inheriting Never');
+    assert.equal(cellsFor(existing.scheduler).claude.zai, W, 'an unset g reads When out');
+    assert.equal(cellsFor(existing.scheduler).claude.kimi, N, 'an unset k still reads Never');
     assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { proxy: { port: 3456 }, accounts: [] }, 'and nothing was written to the file');
 
     await rm(path);
@@ -260,7 +263,7 @@ test('status: a custom install reports mode custom, its cells and origin; a pres
   assert.equal(described.moveTable.value.from, 'sticky');
   assert.deepEqual(described.moveTable.value.cells, presetMoveTable('sticky', 'when-exhausted', 'never', 'cross-provider'));
   assert.deepEqual(described.orderedChoice, { value: false, source: 'default' });
-  assert.deepEqual(described.localFirst, { value: false, source: 'default' });
+  assert.deepEqual(described.accountOrder, { value: { version: 1, first: 'local', providers: ['claude', 'codex', 'zai', 'kimi'] }, source: 'default' });
   assert.deepEqual(described.wideBusyWait, { value: false, source: 'default' });
 
   const custom = describeRoutingSettings({ scheduler: { ...legacyScheduler(), routingMode: 'balance', orderedChoice: true, moveTable: editTable({ routingMode: 'balance' }, 'claude', 'zai', N) },

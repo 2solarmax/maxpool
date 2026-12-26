@@ -1,5 +1,5 @@
 // Routing-settings redesign, parity check. test/fixtures/routing-settings-baseline.json holds
-// the account each request got on v1.24.146 (9025d19), before any change for the redesign,
+// the account each request got when the account order shipped (2026-12-26; before that, v1.24.146),
 // for every combination of the routing mode, keys g, k and o, the legacy fallback policy and
 // providerCrossFallback (test/fixtures/routing-settings-scenarios.js). Every later change that
 // is meant to alter only what the screen shows must leave all of these picks as recorded.
@@ -19,7 +19,7 @@ const quiet = (fn) => {
   try { return fn(); } finally { console.log = o; console.error = e; console.warn = w; }
 };
 
-test('every routing setting picks the same account as v1.24.146', () => {
+test('every routing setting picks the same account as recorded', () => {
   const runs = quiet(() => runRoutingSettingsScenarios(AccountManager));
   assert.equal(runs.length, routingConfigurations().length * 3);
   if (!existsSync(BASELINE_URL)) {

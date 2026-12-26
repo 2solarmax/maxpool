@@ -65,13 +65,14 @@ test('B3 prefer-zai in-peak: the mode choice is overridden (documented consequen
   assert.ok(am._effectivePriority(ccOf(am), {}, TUE_IN) < am._effectivePriority(glmOf(am), {}, TUE_IN));
 });
 
-test('B4 SC2 identity: off-peak priority === _basePriority for every account x mode', () => {
+test('B4 SC2 identity: off-peak, an account ranks as it does with no peak hours set, in every mode', () => {
   for (const mode of ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky']) {
     const am = fleet({ ...PEAK_SCHED, routingMode: mode });
+    const plain = fleet({ routingMode: mode, providers: { zai: { peakWindows: [] }, kimi: { peakWindows: [] } } });
     for (const a of am.accounts) {
       assert.equal(
         am._effectivePriority(a, {}, TUE_OFF),
-        am._basePriority(a, {}),
+        plain._effectivePriority(plain.accounts[a.index], {}, TUE_OFF),
         `${mode}/${a.name}: off-peak must be byte-identical`,
       );
     }
@@ -261,7 +262,8 @@ test('E3b BLOCKER-2, LOWER-priority leg: a ranked provider home survives the pea
   const cc = am.accounts.find(a => a.name === 'cc');
 
   am._bindSession('sess-p', glm, null, TUE_OFF);
-  assert.equal(am.sessionBindings.get('sess-p').homePriority, 10, 'home is the RANKED provider');
+  assert.equal(am.sessionBindings.get('sess-p').homeName, 'glm');
+  assert.ok(am._effectivePriority(glm, {}, TUE_OFF) > am._effectivePriority(cc, {}, TUE_OFF), 'home ranks below Claude');
 
   // Peak forces the session onto the higher-ranked (lower-number) Claude account.
   am._bindSession('sess-p', cc, null, TUE_IN);
@@ -288,7 +290,7 @@ test('E3c the failover guard needs a NON-PEAK destination — a peak→peak move
   const am = new AccountManager([
     { name: 'glm-a', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
     { name: 'glm-b', type: 'provider', provider: 'zai', apiKey: 'k2', profiles: ['all'], priority: 5 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   const a = am.accounts.find(x => x.name === 'glm-a');
   const b = am.accounts.find(x => x.name === 'glm-b');
   assert.ok(am._peakTier(a, TUE_IN) > 0 && am._peakTier(b, TUE_IN) > 0, 'both are in peak');

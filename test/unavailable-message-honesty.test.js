@@ -11,7 +11,7 @@ const withProviders = (policy) => new AccountManager(
   [...claude(8),
     { name: 'glm-fallback', type: 'provider', provider: 'zai', apiKey: 'z' },
     { name: 'kimi-fallback', type: 'provider', provider: 'kimi', apiKey: 'k' }],
-  0.90, { crossProviderFallbackPolicy: policy },
+  0.90, { crossProviderFallbackPolicy: policy, ...(policy === 'never' ? { providers: { zai: { claudeFallback: 'never' }, kimi: { claudeFallback: 'never' } } } : {}) },
 );
 
 test('a 2282-second wait is not described as "momentarily", and not printed in raw seconds', () => {
@@ -31,7 +31,7 @@ test('a genuinely short wait keeps the softer wording', () => {
 });
 
 test('providers BARRED by policy are never described as "at their limit"', () => {
-  // With crossProviderFallbackPolicy 'never' (the default) GLM/Kimi cannot serve a Claude
+  // With both set to Never, GLM/Kimi cannot serve a Claude
   // session at all. Claiming they are saturated is false AND hides the one-keypress fix.
   const m = unavailableMessage(withProviders('never'), {}, 30, true);
   assert.doesNotMatch(m, /and the GLM\/Kimi providers/, 'must not claim barred providers are saturated');
@@ -43,6 +43,13 @@ test('providers that CAN serve are still named as saturated', () => {
   const m = unavailableMessage(withProviders('always'), {}, 30, true);
   assert.match(m, /and the GLM\/Kimi providers/);
   assert.doesNotMatch(m, /switched off/);
+});
+
+test('with the settings a pool starts with, GLM is named and Kimi, which is off, is not', () => {
+  const am = new AccountManager([...claude(8), { name: 'g', type: 'provider', provider: 'zai', apiKey: 'z' }, { name: 'k', type: 'provider', provider: 'kimi', apiKey: 'k' }], 0.90, {});
+  const m = unavailableMessage(am, {}, 30, true);
+  assert.match(m, /all 8 Claude accounts and the GLM accounts are/);
+  assert.doesNotMatch(m, /Kimi/);
 });
 
 test('a Claude-only pool never mentions providers at all', () => {

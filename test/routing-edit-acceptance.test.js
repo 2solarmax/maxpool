@@ -88,9 +88,12 @@ test('a Claude chat on a GLM detour still reads the Claude row', () => {
 
 test('an untouched install keeps today\'s routing: with no moveTable the legacy keys still decide', () => {
   // The control for every test above, with the values v155 actually produces (probed on 1029164).
-  const never = manager([oauth('a1'), glm('g1')], { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  const never = manager([oauth('a1'), glm('g1')], { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   for (const a of never.accounts) readOf(a, 0.2, Date.now());
-  assert.equal(nextTurnFamily(never, 'claude'), null, 'legacy sticky, g=k=never: Claude out holds the chat');
+  assert.equal(nextTurnFamily(never, 'claude'), null, 'legacy sticky, g=never: Claude out holds the chat');
+  const unset = manager([oauth('a1'), glm('g1')], { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  for (const a of unset.accounts) readOf(a, 0.2, Date.now());
+  assert.equal(nextTurnFamily(unset, 'claude'), 'zai', 'g never set: GLM is in the default account order, so the chat moves');
   const whenOut = manager([oauth('a1'), glm('g1')], { routingMode: 'sticky', providers: { zai: { claudeFallback: 'when-exhausted' } } });
   for (const a of whenOut.accounts) readOf(a, 0.2, Date.now());
   assert.equal(nextTurnFamily(whenOut, 'claude'), 'zai', 'legacy g=when-exhausted: Claude out moves to GLM');

@@ -105,7 +105,7 @@ test('the question asked when Claude chats are allowed onto GLM or Kimi does not
   assert.doesNotMatch(readFileSync(new URL('../src/tui.js', import.meta.url), 'utf8'), /runs a web search, that session stays on/);
   for (const [label, moves] of [['GLM', []], ['Kimi', ['right']]]) {
     const am = new AccountManager([{ name: 'a1', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }],
-      0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+      0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
     const tui = new TUI({ accountManager: am, config: { proxy: { port: 3456 } }, saveConfig: async () => {} });
     press(tui, 'm', ...moves, 'enter', 'down', 'enter');
     const asked = screen(tui);
