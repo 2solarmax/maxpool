@@ -571,6 +571,7 @@ test('s opens the account order: Enter changes the place, moves a provider up, f
   assert.match(screen, /off Keep a chat on its account first/);
   assert.match(screen, /off Wait for a busy cloud account: any chat already on it, any size/);
   assert.doesNotMatch(screen, /…/, 'nothing is cut');
+  assert.match(screen.split('\n').at(-1), /Enter change {2}Esc Back/);
   key('enter'); await settle();
   const shipped = ['claude', 'codex', 'zai', 'kimi'];
   assert.deepEqual(settings(), [{ scheduler: { accountOrder: { version: 1, first: 'cloud', providers: shipped } } }]);

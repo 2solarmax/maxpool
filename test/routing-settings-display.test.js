@@ -33,7 +33,7 @@ test('every setting reads "default" on a fresh pool, "local" once changed, "env"
     routingMode: 'balance', providers: { zai: { claudeFallback: 'when-exhausted' } }, weeklyAwareScoring: false,
   }), {}, { MAXPOOL_STICKY_BUSY_BUDGET_MS: '0' });
   assert.deepEqual(set.mode, { value: 'balance', source: 'local' });
-  assert.deepEqual(set.claudeToGlm, { value: 'when-exhausted', source: 'local' });
+  assert.deepEqual(set.claudeToGlm, { value: 'when-exhausted', source: 'default' }, 'the same value as shipped');
   assert.deepEqual(set.claudeToKimi, { value: 'never', source: 'default' });
   assert.deepEqual(set.weeklyAware, { value: false, source: 'local' });
   assert.deepEqual(set.pausePoint, { value: 0.85, source: 'local' });

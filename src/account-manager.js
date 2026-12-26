@@ -1846,10 +1846,7 @@ export class AccountManager {
 
   /** LINK (Mac side): is the picked cloud row this conversation's warm holder? */
   linkPickIsWarm(account, requestInfo = {}) {
-    if (!account) return false;
-    const key = this._affinityKey(requestInfo);
-    if (!key || this.conversationLastAccount.get(key) !== account.name) return false;
-    return Date.now() - (this.conversationLastServedAt.get(key) || 0) <= this._cacheAffinityWindowMs();
+    return Boolean(account) && this._servedRecentlyOn(account, requestInfo);
   }
 
   /** LINK (Mac side): the cloud served a negotiated request on another of its rows. Move the
@@ -4185,7 +4182,7 @@ export class AccountManager {
         if (placement) placement.candidates.push({ account, priority, score });
         if (ppCands) ppCands.push({ account, priority, score, critUnlock });
         if (orderCands) orderCands.push({ account, priority, score, critUnlock });
-        if (this._cacheAffinity(account, requestInfo, critUnlock) > 0) {
+        if (this._holdsLiveCache(account, requestInfo, critUnlock)) {
           if (!heldBest || priority < heldBest.priority || (priority === heldBest.priority && score < heldBest.score)) {
             heldBest = { account, priority, score, critUnlock };
           }
@@ -6371,8 +6368,18 @@ export class AccountManager {
    *  cache window. */
   _servedRecentlyOn(account, requestInfo = {}) {
     const key = this._affinityKey(requestInfo);
-    if (!key || this.conversationLastAccount.get(key) !== account.name) return false;
+    return Boolean(key) && this.conversationLastAccount.get(key) === account.name && this._servedRecently(key);
+  }
+
+  _servedRecently(key) {
     return Date.now() - (this.conversationLastServedAt.get(key) || 0) <= this._cacheAffinityWindowMs();
+  }
+
+  /** Is this chat's cache on `account` still worth keeping it there against the account order?
+   *  The affinity bonus alone never ages: a chat idle past the cache window is placed anew. */
+  _holdsLiveCache(account, requestInfo, criticalUnlock = null, holderName = undefined) {
+    if (this._cacheAffinity(account, requestInfo, criticalUnlock, holderName) <= 0) return false;
+    return requestInfo.retrySameAccountName === account.name || this._servedRecently(this._affinityKey(requestInfo));
   }
 
   /** Does sticky mode's own binding decide for this request? It binds a TERMINAL, so a
@@ -6711,7 +6718,7 @@ export class AccountManager {
     if (gate) return `released:${gate}`;
     // The order moves a chat only off an account that no longer holds its cache, or one in peak hours.
     if (this._effectivePriority(last, requestInfo, now) > this._effectivePriority(best, requestInfo, now)
-      && (this._cacheAffinity(last, requestInfo, unlock, holder) <= 0 || this._peakTier(last, now) > this._peakTier(best, now))) return 'released:priority-tier';
+      && (!this._holdsLiveCache(last, requestInfo, unlock, holder) || this._peakTier(last, now) > this._peakTier(best, now))) return 'released:priority-tier';
     // The warm hold was live and only its in-flight ceiling let go (recorded at the ceiling check).
     const wc = requestInfo.warmHoldCeiling;
     if (wc && wc.holder === lastName && !asHolder) return `released:hold-ceiling(inflight=${wc.n}/${wc.m})`;

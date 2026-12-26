@@ -103,6 +103,18 @@ test('a chat under way stays on its account when one higher in the order frees u
   }
 });
 
+test('a chat idle past the cache window is placed by the order again', () => {
+  for (const mode of ['prefer-claude', 'sticky']) {
+    const am = pool({ routingMode: mode });
+    pause(am, 'L-claude');
+    assert.equal(turn(am, 'chat'), 'L-codex');
+    Object.assign(am.accounts[0].quota, quota('claude', 0.2));
+    assert.equal(turn(am, 'chat'), 'L-codex', 'still warm');
+    am.conversationLastServedAt.set('chat:h', Date.now() - am._cacheAffinityWindowMs() - 1);
+    assert.equal(turn(am, 'chat'), 'L-claude', mode);
+  }
+});
+
 test('a chat whose account ran out moves by the order, a local account of another provider before cloud Claude', () => {
   for (const scheduler of [{}, { moveTable: newInstallMoveTable(), moveTableDefaults: 1 }]) {
     const am = pool({ routingMode: 'sticky', ...scheduler }, { locals: ['claude', 'zai'] });

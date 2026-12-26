@@ -5594,8 +5594,8 @@ export class TUI {
         const keys = v === 'main'
           ? `${dim('↑↓←→')} cell  ${bold('Enter')} change  ${bold('m')} presets  ${bold('t')} pause  ${bold('u')} cap  ${bold('p')} pin  ${bold('r')} restore  `
           : v === 'threshold' || v === 'cap' ? `${dim('↑↓')} choose  ${bold('Enter')} type  `
-            : `${dim('↑↓')} choose  ${bold('Enter')} next  `;
-        return ` ${keys}${bold('Esc')} ${v === 'main' ? 'Back' : 'Cancel'}`;
+            : `${dim('↑↓')} choose  ${bold('Enter')} ${v === 'order' ? 'change' : 'next'}  `;
+        return ` ${keys}${bold('Esc')} ${v === 'main' || v === 'order' ? 'Back' : 'Cancel'}`;
       }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {
