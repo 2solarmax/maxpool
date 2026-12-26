@@ -37,9 +37,11 @@ import { classifyLoopGap, readLastWakeMs } from './loop-gap.js';
 // CONNECT LIMIT PER ADDRESS (2026-12-26). Node gives each address 250ms, then drops it. On a
 // busy Mac the system firewall takes 0.1-4s to let a new connection start (measured), so the
 // gate dropped connections that were about to open and retried them: from 1 new connection a
-// second to Anthropic to 36, which slowed every program on the Mac further. Same value as the
-// pool (src/index.js). An unreachable IPv6 address still fails at once.
-net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
+// second to Anthropic to 36, which slowed every program on the Mac further. Measured side by
+// side to Anthropic: 9 of 13 failed at 250ms, 3 of 13 at 2500ms. Longer would cost too much
+// where IPv6 is silent: a heartbeat waits this long before IPv4, twice if hedged at 6s, and
+// must finish in 12.5s.
+net.setDefaultAutoSelectFamilyAttemptTimeout(2500);
 
 // KEEP-ALIVE AGENTS (2026-09-04 leak fix). Previously every forwarded request used
 // `agent: false` = a brand-new TCP connection, and with ~200 live Remote Control
