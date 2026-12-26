@@ -35,9 +35,12 @@ left alone. Reply ids live in memory, so the first continued turn after a restar
 by its text, as before.
 
 Sticky mode binds a terminal by its `x-maxpool-session` header. A client that sends none
-has no binding, so a sticky pool placed every turn anew: about 20% of the same turns. Such
-a request now gets the Claude warm hold the other modes use, with the same depth ceiling
-and release gates (2026-12-25). A request with a terminal id keeps its binding, as before.
+has no binding, and the mode also switched off the affinity bonus and the Claude warm hold,
+so a sticky pool placed every turn of such a chat anew: across accounts, and between Claude
+and GLM (11,551 such moves from 2026-12-25 10:00 to 12-26 10:15 UTC). Such a request now gets
+the bonus and the hold the other modes use, with the same load cap, depth ceiling and release
+gates (2026-12-26). A request with a terminal id keeps its binding, as before. A thread that
+GLM answers is still refused once, on its next turn: GLM holds no thread.
 
 ## 2026-12-20 — capacity history labels, boot order and narrow terminals
 

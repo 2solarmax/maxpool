@@ -94,6 +94,22 @@ test('HOLD applies in sticky mode to a request with no terminal id, and only on 
   assert.equal(m._claudeWarmHolder(ri(bare)), null, 'a GLM holder is not held');
 });
 
+// The warm hold only decides between Claude accounts. Between Claude and GLM the affinity bonus
+// decides, and sticky mode switched it off for every request (2026-12-26: 11,551 moves between
+// the two in a day, all `released:no-hold`, each one a refused thread and a full resend).
+for (const [from, to] of [['a1', 'g1'], ['g1', 'a1']]) {
+  test(`AFFINITY in sticky mode, no terminal id: a chat on ${from} stays at a small load gap and moves to ${to} at a large one`, () => {
+    const m = mgr([claude('a1'), glm('g1')], { routingMode: 'sticky' });
+    const bare = { sessionKey: null, affinityKey: ':h' };
+    const holder = byName(m, from); served(m, holder, bare);
+    holder.activeWeight = 10; holder.inFlight = 1;
+    assert.equal(pick(m, undefined, { ...bare, affinityKey: ':new' }).name, to, 'a new chat takes the idle row');
+    assert.equal(pick(m, undefined, bare).name, from);
+    holder.activeWeight = 1200; holder.inFlight = 5;
+    assert.equal(pick(m, undefined, bare).name, to, 'a preference, not a pin');
+  });
+}
+
 // ── 2. release gates still move it ─────────────────────────────────────────────
 test('RELEASE: holder weekly exhausted → moves', () => {
   const m = claude3(); const a1 = byName(m, 'a1');

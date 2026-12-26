@@ -6271,6 +6271,14 @@ export class AccountManager {
     return Date.now() - (this.conversationLastServedAt.get(key) || 0) <= this._cacheAffinityWindowMs();
   }
 
+  /** Does sticky mode's own binding decide for this request? It binds a TERMINAL, so a
+   *  request without a terminal id has none: its chat is kept by the affinity bonus and the
+   *  warm hold, as in the scored modes (2026-12-26: without them every turn of such a chat was
+   *  placed anew, across accounts and between Claude and GLM). */
+  _stickyBinds(requestInfo = {}) {
+    return this.scheduler.routingMode === 'sticky' && Boolean(requestInfo.sessionKey);
+  }
+
   /** CLAUDE WARM HOLD: the name of this conversation's last account when the hold may
    *  apply to it — knob on, no sticky terminal binding to decide instead, and that account
    *  holds the conversation's WARM Claude copy (holdsWarmConversation: a Claude account,
@@ -6278,10 +6286,7 @@ export class AccountManager {
    *  keeps its own scoring. Availability and release gates are checked per pass. */
   _claudeWarmHolder(requestInfo = {}) {
     if (!this.scheduler.claudeWarmHold) return null;
-    // Sticky mode binds a TERMINAL. A request without a terminal id has no binding, so at
-    // the default settings only this hold keeps its chat in place (2026-12-25: 20% of the refused
-    // continued turns that could be followed had moved this way).
-    if (this.scheduler.routingMode === 'sticky' && requestInfo.sessionKey) return null;
+    if (this._stickyBinds(requestInfo)) return null;
     // TERMINAL-WIDE KEY IS NOT A CONVERSATION (red team F2, 2026-11-19): when identity
     // is degraded _affinityKey falls back to the per-terminal sessionKey, and "warm"
     // would mean "this terminal was served anything in the last hour" — pinning every
@@ -6499,7 +6504,7 @@ export class AccountManager {
    *  provider detour); omitted = the conversation's real last account. */
   _cacheAffinity(account, requestInfo = {}, criticalUnlock = null, holderName = undefined) {
     const base = Number(this.scheduler.cacheAffinityBonus) || 0;
-    // Sticky mode has its own binding; its score loop runs only once the session has
+    // A sticky terminal has its own binding; its score loop runs only once the session has
     // decided to LEAVE a hot account — a discount there would pull it straight back.
     // D3 retry-same (one acquire, set by server.js after a first-byte timeout on a big
     // prompt): the account that just timed out holds this prompt's warm copy, so it is
@@ -6509,7 +6514,7 @@ export class AccountManager {
     // applies in sticky mode too: pulling the turn back to that account IS the intent,
     // for exactly one acquire.
     const retrySame = requestInfo.retrySameAccountName != null && requestInfo.retrySameAccountName === account.name;
-    if (base <= 0 || (this.scheduler.routingMode === 'sticky' && !retrySame)) return 0;
+    if (base <= 0 || (this._stickyBinds(requestInfo) && !retrySame)) return 0;
     if (!retrySame) {
       const key = this._affinityKey(requestInfo);
       const holder = key ? (holderName ?? this.conversationLastAccount.get(key)) : null;
