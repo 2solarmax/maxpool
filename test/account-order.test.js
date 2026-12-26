@@ -43,6 +43,10 @@ function pool(scheduler = {}, { locals = FAMILIES, clouds = FAMILIES, copies = 1
   return am;
 }
 const short = (name) => name.replace(/ ☁$/, '');
+/** A new install's table with every key under it at Never, so the router reads the table's
+ *  When out cells themselves (a cell equal to its key is left to the key). */
+const TABLE = { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1,
+  providers: { zai: { peakWindows: [], claudeFallback: 'never' }, kimi: { peakWindows: [], claudeFallback: 'never' } } };
 let n = 0;
 function turn(am, chat = `new${++n}`, over = {}) {
   const ri = { affinityKey: `${chat}:h`, model: 'claude-opus-5-5', weight: 3, bodyBytes: 20_000, profile: 'all', path: '/v1/messages',
@@ -73,7 +77,8 @@ test('with nothing set: every local account, then every cloud one; Claude, ChatG
 });
 
 test('a new install, whose table says When out for Claude to GLM, follows the same order', () => {
-  const am = pool({ routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 });
+  const am = pool(TABLE);
+  assert.deepEqual([...am._movePolicy(am.accounts[0]).edited].sort(), ['claude>kimi', 'claude>zai'], 'the table decides');
   assert.deepEqual(drain(am).slice(0, 5), ['L-claude', 'L-codex', 'L-zai', 'L-kimi', 'C-claude']);
 });
 
@@ -119,7 +124,7 @@ test('a chat idle past the cache window is placed by the order again', () => {
 });
 
 test('a chat whose account ran out moves by the order, a local account of another provider before cloud Claude', () => {
-  for (const scheduler of [{}, { moveTable: newInstallMoveTable(), moveTableDefaults: 1 }]) {
+  for (const scheduler of [{}, TABLE]) {
     const am = pool({ routingMode: 'sticky', ...scheduler }, { locals: ['claude', 'zai'] });
     assert.equal(turn(am, 'chat'), 'L-claude');
     pause(am, 'L-claude');
@@ -188,12 +193,11 @@ test('a terminal whose first account comes back keeps a chat that is warm on ano
 });
 
 test('When out: a chat the order placed on another provider is not sent back on its next turn', () => {
-  const table = { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 };
   for (const over of [{}, { sessionKey: 'T' }]) {
-    const first = pool({ ...table, accountOrder: order('local', ['kimi', 'claude', 'codex', 'zai']) });
+    const first = pool({ ...TABLE, accountOrder: order('local', ['kimi', 'claude', 'codex', 'zai']) });
     assert.equal(turn(first, 'chat', over), 'L-kimi');
     assert.equal(turn(first, 'chat', over), 'L-kimi', 'Claude has room, the chat is warm on Kimi');
-    const full = pool(table, { locals: ['claude', 'kimi'] });
+    const full = pool(TABLE, { locals: ['claude', 'kimi'] });
     const claude = full.accounts[0];
     claude.inFlight = full._pinBusyLimit(claude);
     assert.equal(turn(full, 'chat', over), 'L-kimi', 'the local Claude account is at its in-flight limit');
