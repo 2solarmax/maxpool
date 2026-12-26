@@ -114,3 +114,12 @@ test('hint works in sticky mode too (the default)', () => {
   preferA2(am);
   assert.equal(am.acquireAccount({ profile: 'claude', retrySameAccountName: 'a1' }).account.name, 'a1');
 });
+
+test('hint works in sticky mode for a terminal too (a bound terminal is otherwise scored without the bonus)', () => {
+  const am = manager();
+  assert.equal(am.scheduler.routingMode, 'sticky');
+  preferA2(am);
+  const lease = am.acquireAccount({ profile: 'claude', sessionKey: 'term-1', retrySameAccountName: 'a1' });
+  assert.equal(lease.account.name, 'a1');
+  am.releaseAccount(lease, { status: 200, success: true });
+});

@@ -127,7 +127,7 @@ async function linked(upPort, { mode, perPerson, owned = [], own = [], hold = tr
   });
   clouds.push(cloud);
   const [cloudPort] = await once(cloud, 'message');
-  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode, claudeWarmHold: hold });
+  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode, ...(hold ? {} : { claudeWarmHold: false, cacheAffinityBonus: 0 }) });
   const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${cloudPort}`, key: 'mp-max' });
   await link.poll();
   am.setPoolLinks([link]);
@@ -138,8 +138,8 @@ async function linked(upPort, { mode, perPerson, owned = [], own = [], hold = tr
 // The edge's pick is final (the cloud places per person only when that is on), so only the
 // edge's own record of the thread can keep the chat in place.
 const edgeDecides = { mode: 'balance', perPerson: false };
-// An edge whose pick rotates (sticky, no terminal id, warm hold off), so only the cloud's own
-// record of the thread can keep the chat in place.
+// An edge whose pick rotates (sticky, no terminal id, warm hold and affinity off), so only the
+// cloud's own record of the thread can keep the chat in place.
 const cloudDecides = { mode: 'sticky', perPerson: true, owned: NAMES, hold: false };
 
 for (const [name, shape] of Object.entries({ 'the edge decides': edgeDecides, 'the cloud decides': cloudDecides })) {

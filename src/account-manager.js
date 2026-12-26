@@ -234,7 +234,7 @@ const DEFAULT_SCHEDULER = {
   // per-account soft cap; burn-pace is only a soft de-preference (never a
   // bench); quota "use-it-or-lose-it" is intentionally a minor signal here.
   // Cache-affinity discount (owner 2026-11-08, see _cacheAffinity): score points
-  // a conversation's last-used healthy account sheds (every mode except sticky).
+  // a conversation's last-used healthy account sheds (every mode; not for a sticky terminal).
   // On an undiscounted row one in-flight weight unit costs ~12 points past the
   // per-account target (the bonus is rescaled per row so discounted rows match),
   // and a Claude Code turn weighs 3-30 units: 400 ≈ 33 units of extra depth before
@@ -6198,7 +6198,8 @@ export class AccountManager {
    * day: GLM conversations hopped accounts on 39% of turns yet z.ai still reported
    * 98.6% cache reads, so z.ai's cache is not per-key — affinity buys GLM nothing
    * there but costs nothing either, and one rule is simpler to reason about.
-   * Applies in every scored mode (balance, prefer-*); never in sticky (see below).
+   * Applies in every scored mode (balance, prefer-*), and in sticky mode only to a request
+   * without a terminal id (_stickyBinds).
    */
   _noteConversationAccount(_requestInfo, _account) {
     // Both conversation memories are written at the first real upstream byte
