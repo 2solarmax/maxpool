@@ -16,6 +16,33 @@
 
 ---
 
+## 2026-12-26 — the gate waits longer for the first address
+
+The gate gave up on each of a host's addresses after Node's default 250 ms and then retried up to six
+times. On a Mac with no idle processor time that turned one slow connect into many retries: 6,293 to
+17,043 retries per ten minutes between 11:30 and 12:10 UTC on 2026-12-26, measured from the gate's own
+log. The gate now waits 2.5 s per address (`net.setDefaultAutoSelectFamilyAttemptTimeout`), so a slow
+address costs one attempt instead of several. The per-socket override on the local tunnel is gone; the
+default is enough there.
+
+Consequence: a host whose first address is silent costs up to 2.5 s before the next one is tried. The
+gate's retries do not cause the stalled connections; they only add to them, and that load is tracked
+separately in the team workspace. Shipped by 2solarmax/maxpool#85.
+
+---
+
+## 2026-12-26 — a sticky pool keeps a chat that has no terminal id
+
+Supersedes the sentence on sticky mode in the 2026-12-23 entry. Sticky mode binds a terminal
+by its `x-maxpool-session` header. A client that sends none has no binding, and the mode also
+switched off the affinity bonus and the Claude warm hold, so every turn of such a chat was
+placed anew: across accounts, and between Claude and GLM (11,551 such moves from 2026-12-25
+10:00 to 12-26 10:15 UTC). Such a request now gets the bonus and the hold the other modes use,
+with the same load cap, depth ceiling and release gates. A request with a terminal id keeps its
+binding, as before. A thread that GLM answers is still refused once, on its next turn: GLM
+holds no thread. The busy wait's size threshold is left alone: it explained 0.4 to 0.9% of the
+refused turns that could be followed (2026-12-20 to 12-25).
+
 ## 2026-12-23 — a continued turn is placed as its own chat
 
 A chat's id is hashed from its system prompt and first message. Claude Code's
@@ -396,6 +423,13 @@ The reset hold trusted only the background usage check (5 minutes or newer). Tha
 ### 2026-12-23 · #20 — Maxbar goes back from a hotspot with no internet
 
 On 2026-12-21 and again on 2026-12-22 Maxbar moved a Mac from its Wi-Fi to the hotspot after four failed checks. The hotspot had no internet each time, and the Wi-Fi's 10-minute retry delay then kept the Mac on the dead hotspot until it was switched back by hand. The rule dates from 2026-11-19, so this is not a regression. The failed checks were probably not a network outage: on 2026-12-23, with the Mac at a load average above 300, opening any connection took from a fraction of a second to over 5 (up to 1.8 s to the router itself), while pings and DNS answered at once, and each of the two web checks gave up after 5 s. Now both sites are asked together with 10 s each, and a check where no page arrives but the internet answers a ping does not count towards the eight failed checks a connected Wi-Fi now needs before Maxbar leaves it, only towards a limit of 24 in all; the hotspot and no-link thresholds (four and two) are unchanged. When Maxbar moves the Mac from a connected saved Wi-Fi that failed those checks to a hotspot that fails its first two, it looks for Wi-Fi at once. As long as that hotspot has not worked, a saved Wi-Fi waiting only because it had no internet is tried again; one whose join was refused or failed waits its pause. Once the Mac is on a Wi-Fi reached that way, other saved Wi-Fi is still looked for, but the hotspot is not dialed for 10 minutes from there unless internet returns or the user steps in (lid opened, hotspot renamed or joined by hand, Auto-join off); with no link, or on another network, the ordinary rules apply. A hotspot that has worked since (a short gap must not swap it for a Wi-Fi known to be dead), a hotspot chosen with Join hotspot now or picked after the return, another phone, Auto-join off and Location access off keep the ordinary rules. A no-internet failure never shortens a retry delay that is running; a refusal replaces it with its own short one. `tools/maxbar/test_watchdog.py` replays the real poll, search and dial code against a scripted radio.
+
+On 2026-12-26 a Mac at load 400 to 670 could hardly open an ordinary TCP connection for minutes on
+end, while pings and a request bound to the Wi-Fi port went through. Maxbar took that for a dead
+Wi-Fi, moved the Mac to the phone four times in an hour (11:50Z to 12:49Z) and came back each time;
+a phone cannot help such a Mac. The internet check now asks for each page a second time through the Wi-Fi port when
+the Mac is on Wi-Fi with no tunnel (0.1 to 0.2 s against 1 to 8.4 s and one failure, old against new,
+on that Mac). The load itself is a separate problem.
 
 ### 2026-12-23 · #19 — GLM uses its whole weekly quota
 

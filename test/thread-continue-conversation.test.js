@@ -64,8 +64,8 @@ async function anthropic({ holdOpen = false } = {}) {
   return { calls, port: await listen(server), finish: () => { for (const r of open) r.end(); open.clear(); }, stop: () => close(server) };
 }
 
-async function pool(upPort, names = NAMES) {
-  const am = new AccountManager(names.map(oauth), 0.9, { routingMode: 'balance' });
+async function pool(upPort, names = NAMES, mode = 'balance') {
+  const am = new AccountManager(names.map(oauth), 0.9, { routingMode: mode });
   const server = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: `http://127.0.0.1:${upPort}`, queue: { enabled: false } });
   return { am, port: await listen(server), stop: () => close(server) };
 }
@@ -120,27 +120,27 @@ test('direct: continued turns of interleaved chats go to the account that holds 
   } finally { await p.stop(); await up.stop(); }
 });
 
-/** An edge pool with no accounts of its own, linked to a cloud pool in its own thread. */
-async function linked(upPort, { mode, perPerson, owned = [] }) {
+/** An edge pool linked to a cloud pool in its own thread; no accounts of its own unless named. */
+async function linked(upPort, { mode, perPerson, owned = [], own = [], hold = true }) {
   const cloud = new Worker(new URL('./thread-cloud-worker.js', import.meta.url), {
     workerData: { accounts: NAMES.map(oauth), upstream: `http://127.0.0.1:${upPort}`, perPerson: { enabled: perPerson }, owned },
   });
   clouds.push(cloud);
   const [cloudPort] = await once(cloud, 'message');
-  const am = new AccountManager([], 0.9, { routingMode: mode });
+  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode, ...(hold ? {} : { claudeWarmHold: false, cacheAffinityBonus: 0 }) });
   const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${cloudPort}`, key: 'mp-max' });
   await link.poll();
   am.setPoolLinks([link]);
-  const edge = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', queue: { enabled: false } });
+  const edge = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: `http://127.0.0.1:${own.length ? upPort : 9}`, queue: { enabled: false } });
   return { am, port: await listen(edge), stop: async () => { am.setPoolLinks([]); await close(edge); await cloud.terminate(); } };
 }
 
 // The edge's pick is final (the cloud places per person only when that is on), so only the
 // edge's own record of the thread can keep the chat in place.
 const edgeDecides = { mode: 'balance', perPerson: false };
-// The Mac pool as it runs: sticky with no terminal id, so its pick rotates, and the cloud
-// places the turn again from its own record.
-const cloudDecides = { mode: 'sticky', perPerson: true, owned: NAMES };
+// An edge whose pick rotates (sticky, no terminal id, warm hold and affinity off), so only the
+// cloud's own record of the thread can keep the chat in place.
+const cloudDecides = { mode: 'sticky', perPerson: true, owned: NAMES, hold: false };
 
 for (const [name, shape] of Object.entries({ 'the edge decides': edgeDecides, 'the cloud decides': cloudDecides })) {
   test(`through a linked pool, ${name}: no continued turn is refused`, { timeout: 30_000 }, async () => {
@@ -152,6 +152,28 @@ for (const [name, shape] of Object.entries({ 'the edge decides': edgeDecides, 't
     } finally { await p.stop(); await up.stop(); }
   });
 }
+
+// STICKY WITH NO TERMINAL ID (2026-12-25). Sticky mode binds a terminal, and a client that
+// sends no x-maxpool-session has none: nothing kept the chat, so every turn was placed anew.
+// Mac pool log, 2026-12-20 to 12-25: 20% of the refused turns that could be followed.
+test('sticky, no terminal id: a chat stays on the account that holds its thread', async () => {
+  const up = await anthropic();
+  const p = await pool(up.port, NAMES, 'sticky');
+  try {
+    assert.deepEqual(await playChats(p.port), []);
+    assert.ok(new Set(up.calls.map(c => c.login)).size > 1, 'new chats are still spread');
+  } finally { await p.stop(); await up.stop(); }
+});
+
+test('sticky, no terminal id, own accounts beside a linked pool: no continued turn is refused', { timeout: 30_000 }, async () => {
+  const up = await anthropic();
+  const p = await linked(up.port, { ...cloudDecides, hold: true, own: ['m1', 'm2'] });
+  try {
+    assert.deepEqual(await playChats(p.port), []);
+    const logins = new Set(up.calls.map(c => c.login));
+    assert.ok(['m1', 'm2'].some(n => logins.has(n)) && NAMES.some(n => logins.has(n)), 'both pools served chats');
+  } finally { await p.stop(); await up.stop(); }
+});
 
 for (const [name, start] of Object.entries({ direct: pool, linked: port => linked(port, edgeDecides) })) {
   test(`${name}: a turn sent before the upstream closed the last reply still finds its thread`, { timeout: 30_000 }, async () => {
@@ -176,9 +198,9 @@ for (const [name, start] of Object.entries({ direct: pool, linked: port => linke
   });
 }
 
-test('a chat is not pinned to its thread: with the holder gone the turn is placed elsewhere and refused', async () => {
+for (const mode of ['balance', 'sticky']) test(`${mode}: a chat is not pinned to its thread: with the holder gone the turn is placed elsewhere and refused`, async () => {
   const up = await anthropic();
-  const p = await pool(up.port, ['a1', 'a2']);
+  const p = await pool(up.port, ['a1', 'a2'], mode);
   try {
     const next = chat(p.port, 'mover');
     assert.deepEqual(await next(), []);

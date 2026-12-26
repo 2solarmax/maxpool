@@ -6,8 +6,11 @@ name: Maxbar
 # purpose: it is NOT a required check, so skipping it cannot block a merge.
 # maxpool is public, so the standard macOS runner bills nothing; never
 # switch to a larger macOS label (those bill even on public repos) and never
-# attach a self-hosted runner. The runner image is pinned (macos-15) so a
+# attach a self-hosted runner. The runner image is pinned (macOS 15) so a
 # macos-latest rollover cannot turn the check red with no code change.
+# Intel, because GitHub is short of arm64 Macs: from 2026-12-23 to 12-26 it dropped ten
+# jobs after 15 minutes without a machine and ran four. The checks run on either; build.sh
+# compiles the app for arm64 whatever the host.
 
 on:
   push:
@@ -25,7 +28,7 @@ concurrency:
 
 jobs:
   maxbar:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -410,6 +413,14 @@ jobs:
             'if !slow { unanswered += 1 }' \
             'unanswered = slow ? 0 : failures' \
             'one lost ping among slow checks does not end the wait'
+          run_mutant probe-bypasses-tunnel "$H" \
+            '!path.protectedByTunnel, path.route == wifiDevice' \
+            'true' \
+            'under a route tunnel no page leaves the Wi-Fi port'
+          run_mutant probe-tied-request-missing "$H" \
+            '[[], ["--interface", "if!" + wifiDevice]]' \
+            '[[]]' \
+            'on plain Wi-Fi a page is also asked for through the Wi-Fi port'
           run_mutant login-page-unseen "$H" \
             'answered = status != "000"' \
             'answered = status == "200" && exit != 0' \

@@ -2,9 +2,9 @@
 // accounts — sure, red team and go"). Anthropic's prompt cache is per account, so a
 // Claude->Claude move re-writes the whole conversation prefix on the new account
 // (measured: 75 Claude->Claude moves in 2 h, why=outscored; 68% of Claude cache writes
-// were such re-writes). In scored modes, a WARM conversation whose holder is a Claude
-// account that can serve it stays there when the pick is another Claude account —
-// whatever the score. The hold still lets go on every existing release/availability
+// were such re-writes). In scored modes, and in sticky mode for a request with no terminal
+// id, a WARM conversation whose holder is a Claude account that can serve it stays there
+// when the pick is another Claude account — whatever the score. The hold still lets go on every existing release/availability
 // gate. Provider (GLM/Kimi) rows are outside the rule; scheduler.claudeWarmHold=false
 // restores the score-based behaviour.
 import { test } from 'node:test';
@@ -73,13 +73,42 @@ test('HOLD is only for a WARM conversation: a stored copy older than the cache w
   assert.notEqual(pick(m).name, 'a1', 'cold copy: nothing to protect');
 });
 
-test('HOLD does not apply in sticky mode (its own binding decides)', () => {
+test('HOLD does not apply in sticky mode to a request with a terminal id (its own binding decides)', () => {
   const m = claude3({ routingMode: 'sticky' }); const a1 = byName(m, 'a1');
   served(m, a1); loadHolder(a1);
   // Sticky's score loop runs only when the binding decided to leave; no binding here, so
   // the loop scores freely and the hold must not interfere.
   assert.notEqual(pick(m).name, 'a1');
 });
+
+test('HOLD applies in sticky mode to a request with no terminal id, and only on a Claude account', () => {
+  const m = mgr([claude('a1'), claude('a2'), glm('g1')], { routingMode: 'sticky' });
+  const bare = { sessionKey: null, affinityKey: ':h' };
+  const a1 = byName(m, 'a1'); served(m, a1, bare); loadHolder(a1);
+  assert.equal(pick(m, undefined, bare).name, 'a1');
+  served(m, a1);
+  assert.equal(m._claudeWarmHolder(ri()), null, 'a terminal keeps its own binding');
+  loadHolderPastCeiling(a1);
+  assert.equal(pick(m, undefined, bare).name, 'a2', 'the depth ceiling still lets it go');
+  served(m, byName(m, 'g1'), bare);
+  assert.equal(m._claudeWarmHolder(ri(bare)), null, 'a GLM holder is not held');
+});
+
+// The warm hold only decides between Claude accounts. Between Claude and GLM the affinity bonus
+// decides, and sticky mode switched it off for every request (2026-12-26: 11,551 moves between
+// the two in a day, all `released:no-hold`, each one a refused thread and a full resend).
+for (const [from, to] of [['a1', 'g1'], ['g1', 'a1']]) {
+  test(`AFFINITY in sticky mode, no terminal id: a chat on ${from} stays at a small load gap and moves to ${to} at a large one`, () => {
+    const m = mgr([claude('a1'), glm('g1')], { routingMode: 'sticky' });
+    const bare = { sessionKey: null, affinityKey: ':h' };
+    const holder = byName(m, from); served(m, holder, bare);
+    holder.activeWeight = 10; holder.inFlight = 1;
+    assert.equal(pick(m, undefined, { ...bare, affinityKey: ':new' }).name, to, 'a new chat takes the idle row');
+    assert.equal(pick(m, undefined, bare).name, from);
+    holder.activeWeight = 1200; holder.inFlight = 5;
+    assert.equal(pick(m, undefined, bare).name, to, 'a preference, not a pin');
+  });
+}
 
 // ── 2. release gates still move it ─────────────────────────────────────────────
 test('RELEASE: holder weekly exhausted → moves', () => {

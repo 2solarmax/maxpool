@@ -101,6 +101,13 @@ repo IS the distribution for this tool; the npm package continues to ship the pr
 - **Back to the phone.** After leaving an online phone, Maxbar can try to reconnect in either sleep mode if the link is lost. After a successful or timed-out join that fails its internet trial, Maxbar can also return from the verified saved network. Seeing a network after a refusal does not prove Maxbar joined it, so that observation alone cannot authorize a return from it. If the trial lands on the configured phone or a target that is itself a hotspot, Maxbar can redial the configured phone only while the observed hotspot name still matches. Other outages follow the Stay awake rule.
 - **Log.** Search results, stop reasons, submitted routes and bounded error details are logged locally.
 
+## The internet check
+
+Maxbar is online when Apple's or Google's check page loads (10 seconds each, asked together).
+While the Mac is on Wi-Fi with no VPN, each page is also asked for through the Wi-Fi port
+itself. A badly overloaded Mac can fail to open ordinary connections for many minutes although
+the Wi-Fi works, and that must not send it to the phone. Under a VPN nothing is sent that way.
+
 ## Wi-Fi discovery
 
 macOS requires Location Services and permission for Maxbar to show nearby Wi-Fi

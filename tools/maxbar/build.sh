@@ -23,6 +23,9 @@ swiftc -O -parse-as-library -swift-version 6 -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit -framework CoreAudio
 
 cp Info.plist "$CONTENTS/Info.plist"
+# After editing Maxbar.svg: render it at 1024 px, resize into Maxbar.iconset (16 to
+# 512 pt, 1x and 2x), then: iconutil -c icns Maxbar.iconset -o Maxbar.icns
+cp Maxbar.icns "$RESOURCES/Maxbar.icns"
 cp claude-routing.py "$RESOURCES/claude-routing.py"
 cp codex-routing.py "$RESOURCES/codex-routing.py"
 

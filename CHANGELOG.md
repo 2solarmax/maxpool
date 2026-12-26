@@ -5,6 +5,18 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.163] - 2026-12-26
+
+### Changed
+
+- The cloud-decides link test keeps an edge that rotates
+- Prove the cloud's own record again, and the retry hint for a terminal
+
+### Fixed
+
+- A sticky pool keeps a chat that has no terminal id on its Claude account
+- A sticky chat with no terminal id keeps the affinity bonus too
+
 ## [1.24.162] - 2026-12-24
 
 ### Fixed

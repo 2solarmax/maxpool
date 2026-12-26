@@ -122,17 +122,21 @@ func simulatedOutageActive() -> Bool {
 /// They run together, 10 s each: on 2026-12-23 a loaded Mac took 1 to over 5 s to open any
 /// connection, even to its own router, while pings took 5 to 50 ms. `slow` is that state: no
 /// page from anyone, yet the internet answers a ping. Not online, but no proof of a lost Wi-Fi.
+/// On 2026-12-26, at load 400 to 670, ordinary connections hung for minutes on end while the
+/// same request tied to the Wi-Fi port went through in under a second. So while the Mac is on Wi-Fi with no tunnel, each page is asked for a second time
+/// tied to that port, and either passing counts. It is the route the Mac already uses.
 func internetProbe() -> (online: Bool, localAddress: String?, slow: Bool) {
     if simulatedOutageActive() { return (false, nil, false) }
     // Record the successful socket's source address, never force a route outside a VPN.
-    let pages = race([("http://captive.apple.com/hotspot-detect.html", "Success"),
-                      ("http://connectivitycheck.gstatic.com/generate_204", nil)].map { url, body in
+    let checks: [(String, String?)] = [("http://captive.apple.com/hotspot-detect.html", "Success"),
+                                       ("http://connectivitycheck.gstatic.com/generate_204", nil)]
+    let pages = race(probeWays(path: wifiPath(), wifiDevice: kWiFiDevice).flatMap { way in checks.map { url, body in
         { @Sendable in
             let discard = body == nil ? ["-o", "/dev/null"] : []   // a page run() cannot decode would hide the status
-            let (code, out) = run("/usr/bin/curl", ["-s", "-m", "10"] + discard + ["-w", "\n%{http_code}\n%{local_ip}", url], timeout: 13)
+            let (code, out) = run("/usr/bin/curl", ["-s", "-m", "10"] + way + discard + ["-w", "\n%{http_code}\n%{local_ip}", url], timeout: 13)
             return WebCheck(exit: code, output: out, expecting: body)
         }
-    }, until: { $0.passed })
+    } }, until: { $0.passed })
     if let good = pages.first(where: { $0.passed }) { return (true, good.localAddress, false) }
     // A page that is not the expected one (a login page) is an answer: that network is not slow.
     guard !pages.contains(where: { $0.answered }) else { return (false, nil, false) }
