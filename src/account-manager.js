@@ -377,7 +377,7 @@ const DEFAULT_SCHEDULER = {
   //
   // SUPERSEDED by `routingMode` below — kept for backward-compat migration only. An
   // old config carrying `crossProviderFallbackPolicy` but no `routingMode` is upgraded
-  // at boot: 'always' → 'balance', 'when-exhausted'/'never' → 'prefer-claude'. The
+  // at boot: 'always' → 'balance', 'when-exhausted' → 'prefer-claude', 'never' → 'sticky'. The
   // per-provider `providers[<key>].claudeFallback` field still controls the same thing
   // for its one provider under the legacy modes.
   crossProviderFallbackPolicy: 'never',
@@ -407,13 +407,10 @@ const DEFAULT_SCHEDULER = {
   // PER-PROVIDER Claude→provider control. One knob per provider so GLM and Kimi are
   // steered independently (their reliability and quota differ). Each takes the same
   // 'never' | 'when-exhausted' | 'always'. Undefined ⇒ inherit crossProviderFallbackPolicy,
-  // so an existing config upgrades to byte-identical behavior. Default 'never': letting a
-  // Claude session finish on a provider contaminates its transcript (BOTH providers emit
-  // thinking blocks Anthropic rejects — measured 2026-07-25), and while Maxpool now repairs
-  // that automatically, a provider server-tool call is NOT repairable.
-  // Ships EMPTY on purpose: an unset provider INHERITS crossProviderFallbackPolicy (whose
-  // default is already 'never'), so off-by-default holds without a per-provider entry
-  // shadowing the global one. Seeding explicit values here would mean cycling the global
+  // where 'never' reads as 'when-exhausted' for GLM (move-table.js, unsetFallback). A chat can
+  // move between providers either way: what Anthropic would refuse in a GLM or Kimi reply
+  // (thinking blocks, server-tool ids) is repaired before the chat is sent to it.
+  // Ships EMPTY on purpose: seeding explicit values here would mean cycling the global
   // policy silently did nothing — the two-gate trap.
   providers: {},
 };
@@ -4083,9 +4080,10 @@ export class AccountManager {
     // conversation's last account (_cacheAffinity, owner 2026-11-08). Warmup-pull still works under the non-sticky modes because it keys on
     // `_isWarming`, not on a binding.
     const isStickyMode = this.scheduler.routingMode === 'sticky';
-    const bound = isStickyMode
+    const terminalBound = isStickyMode
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
+    const bound = terminalBound && (this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now) || terminalBound);
     // PER-PERSON (sticky): the binding is not accepted when the per-person step would place
     // this turn elsewhere (a new chat with own/unassigned room; a borrowed chat's one return).
     const stickyPpCtx = bound ? this._perPersonSelectContext(requestInfo, now) : null;
@@ -4461,6 +4459,19 @@ export class AccountManager {
     return null;
   }
 
+  /** The account that holds THIS chat's warm cache, when it is another provider's or in the
+   *  other place than the terminal's account: a new chat of the terminal, or its first account
+   *  coming back, does not pull a chat under way across. Inside one provider and one place the
+   *  terminal's account decides, as before. */
+  _warmElsewhere(bound, profile, excludedIndexes, requestInfo, now) {
+    if (this.identityHealth?.degraded || !requestInfo.affinityKey) return null;   // no per-chat key
+    const name = this.conversationLastAccount.get(requestInfo.affinityKey);
+    if (!name || name === bound.name || !this._servedRecently(requestInfo.affinityKey)) return null;
+    const holder = this._eligibleBoundAccount(name, profile, excludedIndexes, { allowWeeklyReserve: true, now }, requestInfo);
+    if (!holder || (accountFamily(holder) === accountFamily(bound) && Boolean(holder.remote) === Boolean(bound.remote))) return null;
+    return this._peakTier(holder, now) > this._peakTier(bound, now) ? null : holder;
+  }
+
   _eligibleBoundAccount(accountName, profile, excludedIndexes = new Set(), options = {}, requestInfo = {}) {
     if (!accountName) return null;
     const account = this.accounts.find(a => a.name === accountName);
@@ -4532,15 +4543,15 @@ export class AccountManager {
   }
 
   _hasHigherPriorityAvailable(boundAccount, profile, excludedIndexes = new Set(), requestInfo = {}) {
-    // A terminal leaves its account for a provider higher in the account order, never only for
-    // a local account over a cloud one, and not while this chat's copy there is still warm.
+    // A terminal leaves its account for one higher in the account order, not while this chat's
+    // copy there is still warm.
     if (this._servedRecentlyOn(boundAccount, requestInfo)) return false;
-    const boundPriority = this._effectivePriority(boundAccount, requestInfo, Date.now(), true);
+    const boundPriority = this._effectivePriority(boundAccount, requestInfo);
     return this.accounts.some(account => {
       if (account.index === boundAccount.index) return false;
       if (excludedIndexes.has(account.index)) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
-      const priority = this._effectivePriority(account, requestInfo, Date.now(), true);
+      const priority = this._effectivePriority(account, requestInfo);
       return priority < boundPriority && this._isAvailable(account, { allowWeeklyReserve: true, model: this._availabilityModel(account, requestInfo) });
     });
   }
@@ -5351,7 +5362,8 @@ export class AccountManager {
 
   /** The provider's place in the order for this request: { rank, shared }. The routing mode
    *  changes it: Balance puts every provider on one rank, Prefer <provider> puts that one
-   *  first. A move-over cell on Anytime lets a provider share the rank of the chat's own. */
+   *  first. Move-over cells on Anytime put the chat's own provider and those providers on one
+   *  rank, the best any of them has. */
   _providerRank(account, requestInfo = {}) {
     const mode = this.scheduler.routingMode;
     if (mode === 'balance') return { rank: 0, shared: true };
@@ -5363,14 +5375,16 @@ export class AccountManager {
       return 1 + (i < 0 ? providers.length : i);
     };
     const family = accountFamily(account);
-    const rank = rankOf(family);
+    const alone = { rank: rankOf(family), shared: false };
+    if (this._effectiveIncompatible(requestInfo).incompatible) return alone;
     const origin = this._chatProvider(requestInfo);
-    if (family === origin || this._effectiveIncompatible(requestInfo).incompatible) return { rank, shared: false };
     const policy = this._movePolicy(account);
-    const anytime = policy?.edited.has(`${origin}>${family}`)
-      ? policy.cells[origin]?.[family] === 'anytime'
-      : mode === 'sticky' && account.type === 'provider' && this._claudeFallbackFor(account.provider) === 'always';
-    return anytime ? { rank: Math.min(rank, rankOf(origin)), shared: true } : { rank, shared: false };
+    const anytime = (to) => to !== origin && (policy?.edited.has(`${origin}>${to}`)
+      ? policy.cells[origin]?.[to] === 'anytime'
+      : mode === 'sticky' && (to === 'zai' || to === 'kimi') && this._claudeFallbackFor(to) === 'always');
+    if (family !== origin && !anytime(family)) return alone;
+    const partners = providers.filter(p => anytime(p) && this.accounts.some(a => a.enabled !== false && accountFamily(a) === p));
+    return partners.length ? { rank: Math.min(rankOf(origin), ...partners.map(rankOf)), shared: true } : alone;
   }
 
   setProviderRoutingMode(mode) {
@@ -5712,6 +5726,8 @@ export class AccountManager {
     // The table is about chats that move. A chat no provider has served yet is placed by the
     // account order. A cloud row is still checked: the serving pool checks it again.
     if (!account.remote && ri.pinAccount == null && !this._chatStarted(ri)) return true;
+    // A chat already warm on this account is not moving: the cell does not send it back.
+    if (this._warmOn(account, ri)) return true;
     // "Out" is judged where the order would look first: local GLM comes before cloud Claude
     // when local accounts come first, so only local Claude has to be out for it.
     const place = this._placeRank(account);
@@ -6369,6 +6385,14 @@ export class AccountManager {
   _servedRecentlyOn(account, requestInfo = {}) {
     const key = this._affinityKey(requestInfo);
     return Boolean(key) && this.conversationLastAccount.get(key) === account.name && this._servedRecently(key);
+  }
+
+  /** The same, counting accounts that share the last one's cache (GLM accounts do). */
+  _warmOn(account, requestInfo = {}) {
+    const key = this._affinityKey(requestInfo);
+    const last = key && this.conversationLastAccount.get(key);
+    if (!last || !this._servedRecently(key)) return false;
+    return last === account.name || Boolean(sharesProviderCache(this.accounts.find(a => a.name === last), account));
   }
 
   _servedRecently(key) {

@@ -5,7 +5,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { DEFAULT_ACCOUNT_ORDER, readAccountOrder, validAccountOrder, withNextPlace, withProviderUp } from '../src/account-order.js';
-import { applySettingsChange, createDefaultConfig } from '../src/config.js';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applySettingsChange, createDefaultConfig, loadOrCreateConfig } from '../src/config.js';
 import { newInstallMoveTable } from '../src/move-table.js';
 import { describeRoutingSettings, readReportedSettings, routingSettingsStatusLines } from '../src/routing-settings.js';
 
@@ -154,16 +157,59 @@ test('a provider in its peak hours goes behind every other account', () => {
   assert.deepEqual(drain(am), ['L-claude', 'C-claude', 'L-zai']);
 });
 
-test('a terminal leaves for a better provider, not for a better place, and not while its chat is warm', () => {
+test('a terminal: its new chats follow the order, local before cloud; its chat under way stays put', () => {
   const am = pool({ routingMode: 'sticky' }, { locals: ['claude'] });
   const terminal = { sessionKey: 'T' };
+  const free = (name) => Object.assign(am.accounts.find(a => short(a.name) === name).quota, quota('claude', 0.2));
   pause(am, 'L-claude'); pause(am, 'C-claude'); pause(am, 'C-codex');
   assert.equal(turn(am, 'one', terminal), 'C-zai');
-  Object.assign(am.accounts.find(a => short(a.name) === 'C-claude').quota, quota('claude', 0.2));
+  free('C-claude');
   assert.equal(turn(am, 'one', terminal), 'C-zai', 'warm on GLM: stays');
-  assert.equal(turn(am, 'two', terminal), 'C-claude', 'a new chat of the terminal goes to Claude');
-  Object.assign(am.accounts[0].quota, quota('claude', 0.2));
-  assert.equal(turn(am, 'three', terminal), 'C-claude', 'local over cloud alone does not move a terminal');
+  assert.equal(turn(am, 'two', terminal), 'C-claude', 'a new chat goes to the better provider');
+  free('L-claude');
+  assert.equal(turn(am, 'three', terminal), 'L-claude', 'and to a local account once one is free');
+  assert.equal(turn(am, 'one', terminal), 'C-zai', 'the first chat is not pulled along');
+  assert.equal(turn(am, 'two', terminal), 'C-claude', 'nor the second');
+  assert.equal(turn(am, 'three', terminal), 'L-claude');
+});
+
+test('a terminal whose first account comes back keeps a chat that is warm on another provider or in the other place', () => {
+  for (const [locals, stays] of [[['claude'], 'C-claude'], [['claude', 'zai'], 'L-zai']]) {
+    const am = pool({ routingMode: 'sticky' }, { locals });
+    const terminal = { sessionKey: 'T' };
+    assert.equal(turn(am, 'chat', terminal), 'L-claude');
+    pause(am, 'L-claude');
+    assert.equal(turn(am, 'chat', terminal), stays);
+    Object.assign(am.accounts[0].quota, quota('claude', 0.2));
+    assert.equal(turn(am, 'chat', terminal), stays, 'warm there');
+    am.conversationLastServedAt.set('chat:h', Date.now() - am._cacheAffinityWindowMs() - 1);
+    assert.equal(turn(am, 'chat', terminal), 'L-claude', 'idle past the window: back');
+  }
+});
+
+test('When out: a chat the order placed on another provider is not sent back on its next turn', () => {
+  const table = { routingMode: 'sticky', moveTable: newInstallMoveTable(), moveTableDefaults: 1 };
+  for (const over of [{}, { sessionKey: 'T' }]) {
+    const first = pool({ ...table, accountOrder: order('local', ['kimi', 'claude', 'codex', 'zai']) });
+    assert.equal(turn(first, 'chat', over), 'L-kimi');
+    assert.equal(turn(first, 'chat', over), 'L-kimi', 'Claude has room, the chat is warm on Kimi');
+    const full = pool(table, { locals: ['claude', 'kimi'] });
+    const claude = full.accounts[0];
+    claude.inFlight = full._pinBusyLimit(claude);
+    assert.equal(turn(full, 'chat', over), 'L-kimi', 'the local Claude account is at its in-flight limit');
+    claude.inFlight = 0;
+    assert.equal(turn(full, 'chat', over), 'L-kimi');
+  }
+});
+
+test('Anytime: the chat\'s own provider and the other share one place, whichever is higher on the list', () => {
+  const cells = { ...newInstallMoveTable().cells, claude: { zai: 'anytime', kimi: 'never', codex: 'when-out' } };
+  for (const providers of [['zai', 'claude', 'codex', 'kimi'], ['claude', 'zai', 'codex', 'kimi']]) {
+    const am = pool({ routingMode: 'sticky', moveTable: { version: 1, from: 'sticky', cells }, accountOrder: order('local', providers) });
+    const rank = (name) => am._effectivePriority(am.accounts.find(a => a.name === name), {});
+    assert.equal(rank('L-zai'), rank('L-claude'));
+    assert.ok(rank('L-codex') > rank('L-claude'));
+  }
 });
 
 test('a user\'s own priority still ranks one account against its siblings, never across providers', () => {
@@ -191,6 +237,23 @@ test('a save keeps every other setting, and an install that saved nothing has no
   const next = withProviderUp(withNextPlace(readAccountOrder(config.scheduler)), 2);
   applySettingsChange(config, { scheduler: { accountOrder: next } });
   assert.deepEqual(config, { ...before, scheduler: { ...before.scheduler, accountOrder: order('cloud', ['claude', 'zai', 'codex', 'kimi']) } });
+});
+
+test('a saved order is read from the config file at the next start; a broken one starts the pool on the default', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maxpool-order-'));
+  const before = process.env.MAXPOOL_CONFIG;
+  process.env.MAXPOOL_CONFIG = join(dir, 'maxpool.json');
+  try {
+    for (const [saved, first] of [[order('cloud', ['zai', 'claude', 'codex', 'kimi']), 'C-zai'], [{ version: 1, first: 'moon' }, 'L-claude']]) {
+      await writeFile(process.env.MAXPOOL_CONFIG, JSON.stringify({ proxy: { port: 3456 }, accounts: [], scheduler: { accountOrder: saved } }));
+      const config = await loadOrCreateConfig();
+      assert.equal(turn(pool({ accountOrder: config.scheduler.accountOrder })), first);   // not its peak hours: they depend on the time of day
+      assert.deepEqual(JSON.parse(await readFile(process.env.MAXPOOL_CONFIG, 'utf8')).scheduler.accountOrder, saved, 'the file is left as it was');
+    }
+  } finally {
+    if (before === undefined) delete process.env.MAXPOOL_CONFIG; else process.env.MAXPOOL_CONFIG = before;
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('the edits: the place goes round, a provider moves up one, the first stays', () => {

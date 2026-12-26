@@ -41,15 +41,16 @@ they ranked level with Claude. That number now only ranks an account against its
 
 - It places new chats and chats that must move. An account that holds a chat's cache competes on
   score wherever it is on the list; without that, a chat would be re-sent in full each time an
-  account higher up freed.
+  account higher up freed. A terminal's account is overruled the same way (`_warmElsewhere`), and a
+  `When out` cell does not send back a chat that is warm where it is.
 - A local account at its in-flight limit has no room for a new chat (`_localRowDeep`, any provider).
   Local-first would otherwise pile every new chat on a few local accounts.
 - `When out` in the move-over table is judged in the place the order reaches first.
 - An unset Claude → GLM reads When out instead of Never, on every install (`unsetFallback`).
 
 **Providers can continue each other's chats, in every direction.** Older notes here and in the code
-said otherwise. Mac pool, 2026-12-26 13:22 to 19:19 UTC: 259 chats went on from GLM to Claude and 190
-from Claude to GLM, and 294 of 297 refused turns were followed by a good one in the same chat.
+said otherwise. Mac pool, 2026-12-26 13:22 to 19:19 UTC: chats went on in both directions, and 294 of
+297 refused turns were followed by a good one in the same chat.
 
 ## 2026-12-26 — a sticky pool keeps a chat that has no terminal id
 

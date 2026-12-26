@@ -3382,8 +3382,8 @@ async function forwardRequest(
         }
       }
 
-      // React-and-heal: this transcript can't run on Claude (foreign server_tool_use
-      // id / thinking Anthropic can't validate). The 400 is pre-stream and the body
+      // React-and-heal: Claude refused THIS transcript although the server-tool ids and
+      // thinking it would refuse were repaired before the send. The 400 is pre-stream and the body
       // is buffered, so latch the session Anthropic-incompatible (sticky → once per
       // session) and retry PROVIDER-only, rather than surfacing the 400. Only worth
       // it when a provider can actually serve it (profile=all with a GLM/Kimi token).
