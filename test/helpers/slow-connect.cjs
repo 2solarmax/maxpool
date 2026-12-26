@@ -1,6 +1,7 @@
 // Preloaded into a spawned process (NODE_OPTIONS=--require). Every TCP connect starts
 // SLOW_CONNECT_MS late, as on a Mac whose firewall is busy, and the host `slow.test` has two
 // addresses: 127.0.0.1, and 127.0.0.2, where nothing listens.
+/* global require */
 const dns = require('node:dns');
 const { TCP } = process.binding('tcp_wrap');
 
