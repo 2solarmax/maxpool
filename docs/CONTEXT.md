@@ -16,6 +16,18 @@
 
 ---
 
+## 2026-12-26 — a sticky pool keeps a chat that has no terminal id
+
+Supersedes the sentence on sticky mode in the 2026-12-23 entry. Sticky mode binds a terminal
+by its `x-maxpool-session` header. A client that sends none has no binding, and the mode also
+switched off the affinity bonus and the Claude warm hold, so every turn of such a chat was
+placed anew: across accounts, and between Claude and GLM (11,551 such moves from 2026-12-25
+10:00 to 12-26 10:15 UTC). Such a request now gets the bonus and the hold the other modes use,
+with the same load cap, depth ceiling and release gates. A request with a terminal id keeps its
+binding, as before. A thread that GLM answers is still refused once, on its next turn: GLM
+holds no thread. The busy wait's size threshold is left alone: it explained 0.4 to 0.9% of the
+refused turns that could be followed (2026-12-20 to 12-25).
+
 ## 2026-12-23 — a continued turn is placed as its own chat
 
 A chat's id is hashed from its system prompt and first message. Claude Code's

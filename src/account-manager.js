@@ -235,7 +235,7 @@ const DEFAULT_SCHEDULER = {
   // per-account soft cap; burn-pace is only a soft de-preference (never a
   // bench); quota "use-it-or-lose-it" is intentionally a minor signal here.
   // Cache-affinity discount (owner 2026-11-08, see _cacheAffinity): score points
-  // a conversation's last-used healthy account sheds (every mode except sticky).
+  // a conversation's last-used healthy account sheds (every mode; not for a sticky terminal).
   // On an undiscounted row one in-flight weight unit costs ~12 points past the
   // per-account target (the bonus is rescaled per row so discounted rows match),
   // and a Claude Code turn weighs 3-30 units: 400 ≈ 33 units of extra depth before
@@ -6277,7 +6277,8 @@ export class AccountManager {
    * day: GLM conversations hopped accounts on 39% of turns yet z.ai still reported
    * 98.6% cache reads, so z.ai's cache is not per-key — affinity buys GLM nothing
    * there but costs nothing either, and one rule is simpler to reason about.
-   * Applies in every scored mode (balance, prefer-*); never in sticky (see below).
+   * Applies in every scored mode (balance, prefer-*), and in sticky mode only to a request
+   * without a terminal id (_stickyBinds).
    */
   _noteConversationAccount(_requestInfo, _account) {
     // Both conversation memories are written at the first real upstream byte
@@ -6350,13 +6351,22 @@ export class AccountManager {
     return Date.now() - (this.conversationLastServedAt.get(key) || 0) <= this._cacheAffinityWindowMs();
   }
 
+  /** Does sticky mode's own binding decide for this request? It binds a TERMINAL, so a
+   *  request without a terminal id has none: its chat is kept by the affinity bonus and the
+   *  warm hold, as in the scored modes (2026-12-26: without them every turn of such a chat was
+   *  placed anew, across accounts and between Claude and GLM). */
+  _stickyBinds(requestInfo = {}) {
+    return this.scheduler.routingMode === 'sticky' && Boolean(requestInfo.sessionKey);
+  }
+
   /** CLAUDE WARM HOLD: the name of this conversation's last account when the hold may
-   *  apply to it — knob on, a scored mode (sticky has its own binding), and that account
+   *  apply to it — knob on, no sticky terminal binding to decide instead, and that account
    *  holds the conversation's WARM Claude copy (holdsWarmConversation: a Claude account,
    *  served within the cache window). A one-shot retry-same onto ANOTHER account (D3)
    *  keeps its own scoring. Availability and release gates are checked per pass. */
   _claudeWarmHolder(requestInfo = {}) {
-    if (!this.scheduler.claudeWarmHold || this.scheduler.routingMode === 'sticky') return null;
+    if (!this.scheduler.claudeWarmHold) return null;
+    if (this._stickyBinds(requestInfo)) return null;
     // TERMINAL-WIDE KEY IS NOT A CONVERSATION (red team F2, 2026-11-19): when identity
     // is degraded _affinityKey falls back to the per-terminal sessionKey, and "warm"
     // would mean "this terminal was served anything in the last hour" — pinning every
@@ -6574,7 +6584,7 @@ export class AccountManager {
    *  provider detour); omitted = the conversation's real last account. */
   _cacheAffinity(account, requestInfo = {}, criticalUnlock = null, holderName = undefined) {
     const base = Number(this.scheduler.cacheAffinityBonus) || 0;
-    // Sticky mode has its own binding; its score loop runs only once the session has
+    // A sticky terminal has its own binding; its score loop runs only once the session has
     // decided to LEAVE a hot account — a discount there would pull it straight back.
     // D3 retry-same (one acquire, set by server.js after a first-byte timeout on a big
     // prompt): the account that just timed out holds this prompt's warm copy, so it is
@@ -6584,7 +6594,7 @@ export class AccountManager {
     // applies in sticky mode too: pulling the turn back to that account IS the intent,
     // for exactly one acquire.
     const retrySame = requestInfo.retrySameAccountName != null && requestInfo.retrySameAccountName === account.name;
-    if (base <= 0 || (this.scheduler.routingMode === 'sticky' && !retrySame)) return 0;
+    if (base <= 0 || (this._stickyBinds(requestInfo) && !retrySame)) return 0;
     if (!retrySame) {
       const key = this._affinityKey(requestInfo);
       const holder = key ? (holderName ?? this.conversationLastAccount.get(key)) : null;
