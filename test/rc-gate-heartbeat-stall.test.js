@@ -771,3 +771,39 @@ gateTest('rc-gate: retry idle-sweep is scoped to the failing request\'s agent an
     assert.ok(others3.length >= 1 && others3.every(p => !p.closed), 'phase 3: second telemetry sweep within 5s is debounced');
   });
 });
+
+// ── slow connect (2026-12-26) ─────────────────────────────────────────────────
+// Node drops an address after 250ms by default. Under load a connection takes longer than
+// that to open, so the gate dropped good connections and opened new ones in their place.
+const SLOW_CONNECT = {
+  NODE_OPTIONS: `--require ${JSON.stringify(join(__dirname, 'helpers', 'slow-connect.cjs'))}`,
+  SLOW_CONNECT_MS: '700',
+};
+
+gateTest('a direct request whose connection takes 0.7s to open is answered without a retry', async () => {
+  await withUpstream((req, res) => { req.resume(); json200(res); }, async gate => {
+    const { tls: t } = await mitmConnect(gate.port);
+    const r = await request(t, 'POST', HB, 10_000);
+    t.destroy();
+    assert.equal(status(r.raw), '200', `${r.how} after ${r.ms}ms\n${gate.getLog()}`);
+    assert.doesNotMatch(gate.getLog(), /\[direct-retry\]/);
+  }, { ...SLOW_CONNECT, RC_GATE_DIRECT_HOST: 'slow.test' });
+});
+
+gateTest('a tunnel whose connection takes 0.7s to open is established', async () => {
+  const srv = net.createServer(s => s.end('hello'));
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const gate = await startGate(SLOW_CONNECT);
+  try {
+    const raw = await new Promise((resolve, reject) => {
+      const host = `slow.test:${srv.address().port}`;
+      const sock = net.connect(gate.port, '127.0.0.1', () => sock.write(`CONNECT ${host} HTTP/1.1\r\nHost: ${host}\r\n\r\n`));
+      let got = '';
+      sock.on('data', d => { got += d; });
+      sock.on('close', () => resolve(got));
+      sock.on('error', reject);
+      setTimeout(() => { sock.destroy(); }, 8_000).unref();
+    });
+    assert.match(raw, /^HTTP\/1\.1 200 [^\r]*\r\n\r\nhello$/);
+  } finally { gate.kill(); await new Promise(r => srv.close(r)); }
+});

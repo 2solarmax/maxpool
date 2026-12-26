@@ -34,6 +34,15 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { classifyLoopGap, readLastWakeMs } from './loop-gap.js';
 
+// CONNECT LIMIT PER ADDRESS (2026-12-26). Node gives each address 250ms, then drops it. On a
+// busy Mac the system firewall takes 0.1-4s to let a new connection start (measured), so the
+// gate dropped connections that were about to open and retried them: from 1 new connection a
+// second to Anthropic to 36, which slowed every program on the Mac further. Measured side by
+// side to Anthropic: 9 of 13 failed at 250ms, 3 of 13 at 2500ms. Longer would cost too much
+// where IPv6 is silent: a heartbeat waits this long before IPv4, twice if hedged at 6s, and
+// must finish in 12.5s.
+net.setDefaultAutoSelectFamilyAttemptTimeout(2500);
+
 // KEEP-ALIVE AGENTS (2026-09-04 leak fix). Previously every forwarded request used
 // `agent: false` = a brand-new TCP connection, and with ~200 live Remote Control
 // sessions heart-beating every few seconds that churned thousands of sockets. Node
@@ -897,8 +906,8 @@ gate.on('connect', (req, clientSocket, head) => {
   // forever to *.googleapis.com and others, IPv4 fine) the upstream connect never
   // establishes and every blind-tunneled host (bridge, sentry, statsig, and whatever a
   // dependent session tunnels) fails as a 0.76s reset. autoSelectFamily tries both
-  // families with a 250ms race — IPv6-first when it works, IPv4 the moment it doesn't.
-  const up = net.connect({ port, host, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 }, () => {
+  // families, one address at a time, with the connect limit set at the top of this file.
+  const up = net.connect({ port, host, autoSelectFamily: true }, () => {
     clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     up.write(head);
     up.pipe(clientSocket);
