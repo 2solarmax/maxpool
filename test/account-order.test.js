@@ -226,6 +226,23 @@ test('a chat served beside its terminal\'s account does not become the terminal\
   assert.equal(turn(am, 'three', terminal), 'L-claude', 'and the chat warm there is not re-sent');
 });
 
+test('a turn beside the terminal\'s account is no migration, and a linked pool\'s own pick does not re-home the terminal', () => {
+  const am = pool({ routingMode: 'sticky' }, { locals: ['claude'], clouds: ['claude', 'zai'] });
+  const terminal = { sessionKey: 'T' };
+  assert.equal(turn(am, 'home', terminal), 'L-claude');
+  pause(am, 'L-claude');
+  assert.equal(turn(am, 'side', terminal), 'C-claude');
+  Object.assign(am.accounts[0].quota, quota('claude', 0.2));
+  const ri = { affinityKey: 'side:h', model: 'claude-opus-5-5', weight: 3, bodyBytes: 20_000, profile: 'all', path: '/v1/messages', now: Date.now(), ...terminal };
+  assert.equal(turn(am, 'home', terminal), 'L-claude');
+  const lease = quiet(() => am.acquireAccount(ri));
+  assert.equal(short(lease.account.name), 'C-claude');
+  assert.equal(lease.migratedFromName, null, 'the chat was answered by this account before');
+  const before = { ...am.sessionBindings.get('T') };
+  assert.equal(quiet(() => am.reattributeLease(lease, am.accounts.find(a => short(a.name) === 'C-zai'))), true);
+  assert.deepEqual(am.sessionBindings.get('T'), before);
+});
+
 test('a terminal whose own account runs out does not take along a chat that is warm on another one', () => {
   const am = pool({ routingMode: 'sticky' }, { locals: ['claude', 'codex'], clouds: ['claude'] });
   const terminal = { sessionKey: 'T' };

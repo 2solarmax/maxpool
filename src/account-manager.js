@@ -1502,7 +1502,9 @@ export class AccountManager {
     const poolSendAt = Date.now();
     this.notePoolSend(account, poolSendAt);
     // Non-null only when this acquire moved the session off its prior account.
-    const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
+    // A chat kept beside the terminal's account was last answered by the account it is kept on.
+    const cameFrom = requestInfo._besideBinding ?? prevCurrentName;
+    const migratedFromName = (cameFrom && account.name !== cameFrom) ? cameFrom : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
     // seq orders leases against a limit decrease (once per burst); depthAtStart is the
@@ -1875,7 +1877,7 @@ export class AccountManager {
     try { ri?._service?.reroute?.(to.name); } catch { /* analytics only */ }
     // This attempt's pending placement (the same object the request holds) names the row.
     if (lease.ppPending && !lease.ppPending.done && lease.ppPending.account === from) lease.ppPending.account = to;
-    if (ri?.sessionKey && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
+    if (ri?.sessionKey && ri._besideBinding !== from.name && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
     return true;
   }
 
