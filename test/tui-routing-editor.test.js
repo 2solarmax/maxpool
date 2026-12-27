@@ -78,7 +78,7 @@ test('m opens a dedicated routing screen: the editable table, no account list, e
   assert.match(screen, /Where a chat may move/);
   assert.match(screen, /Claude +GLM +Kimi +ChatGPT/);
   assert.match(screen, /Mode {2}Balance all/);
-  for (const k of ['t Pause point', 'u Account cap', 'd back of queue', 'c back of queue from', 's Order of choice', 'p Pin',
+  for (const k of ['t Pause point', 'u Account cap', 'd back of queue', 'c back of queue from', 's Account order', 'p Pin',
     'b Wait for busy account', 'w Count the week', 'e Per-person routing', 'Esc Back']) {
     assert.ok(screen.includes(k), `the screen names "${k}":\n${screen}`);
   }
@@ -144,7 +144,7 @@ test('cache misses: the first line a short terminal drops', () => {
 });
 
 test('at 80x24 with cache data, a pin, a link and a notice, every control and the footer are still there', () => {
-  const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: { zai: PEAK } }, accounts: [oauth('a1'), glm('g1')],
+  const t = terminal({ scheduler: { routingMode: 'sticky', providers: { zai: { ...PEAK, claudeFallback: 'never' } } }, accounts: [oauth('a1'), glm('g1')],
     routing: { mode: 'preferred', preferredAccount: 'a1' } });
   const shown = () => t.frame().split('\n').filter(l => l.trim() !== '');
   const plain = shown();
@@ -159,17 +159,17 @@ test('at 80x24 with cache data, a pin, a link and a notice, every control and th
   assert.equal(lines.length, 24);
   assert.match(lines[23], /Enter change.*Esc Back/, lines[23]);
   for (const part of [/^ Pinned to a1 /m, /Unused Claude → GLM Never/, /^ Mode /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m,
-    /^ s Order of choice/m, /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m]) assert.match(screen, part, screen);
+    /^ s Account order/m, /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m]) assert.match(screen, part, screen);
   assert.doesNotMatch(screen, /Cache misses/);
 });
 
 test('at 80x24 every control and the first notice stay, whatever else the screen has to say', () => {
-  const STAYS = [/^ Mode /m, /^ {3}Claude /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m, /^ s Order of choice/m,
+  const STAYS = [/^ Mode /m, /^ {3}Claude /m, /^ {3}ChatGPT /m, /^ t Pause point/m, /^ u Account cap/m, /^ \[\] Peak/m, /^ s Account order/m,
     /^ p Pin/m, /^ b Wait for busy account .* w Count the week/m, /^ e Per-person routing/m];
   const NAMES = ['pin', 'parked', 'peak', 'link', 'down', 'caps', 'misses', 'update', 'throttle', 'error'];
   for (let mix = 0; mix < 2 ** NAMES.length; mix++) {
     const on = Object.fromEntries(NAMES.map((n, i) => [n, Boolean(mix & (1 << i))]));
-    const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: on.peak ? { zai: PEAK } : {} },
+    const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never', providers: { zai: { ...(on.peak ? PEAK : {}), claudeFallback: 'never' } } },
       accounts: [oauth('a1', on.caps ? { capUtilization: 0.75 } : {}), glm('g1'), kimi('k1')], routing: on.pin ? { mode: 'preferred', preferredAccount: 'a1' } : {} });
     if (on.pin) t.am.setRoutingMode('preferred', 'a1');
     const status = new AccountManager([oauth('c1')], 0.95).getStatus();
@@ -559,25 +559,58 @@ for (const family of ['claude', 'zai', 'kimi', 'codex']) {
   });
 }
 
-// ── the three switches ────────────────────────────────────────────────────────────────
+// ── the account order and its two switches ────────────────────────────────────────────
 
-test('s lists the three switches off on a fresh install; Enter flips one and saves exactly that key', async () => {
-  const { key, frame, settings, am } = terminal();
+test('s opens the account order: Enter changes the place, moves a provider up, flips a switch; each saves only its own key', async () => {
+  const { key, frame, settings, am } = terminal({ scheduler: { routingMode: 'sticky' } });
+  assert.match(frame(), /s Account order {2}local first · Claude, ChatGPT, GLM, Kimi · default/);
   key('s');
   const screen = frame();
-  for (const label of ['Keep a chat on its account first', "Use this Mac's accounts before cloud", 'Wait for a busy cloud account: any chat already on it, any size']) {
-    assert.match(screen, new RegExp(`off ${label}`), label);
-  }
-  key('enter');
-  await settle();
-  assert.deepEqual(settings(), [{ scheduler: { orderedChoice: true } }]);
-  assert.equal(am.scheduler.orderedChoice, true);
-  key('down'); key('down'); key('enter');
-  await settle();
-  assert.deepEqual(settings()[1], { scheduler: { wideBusyWait: true } });
-  assert.equal(am.scheduler.localFirst, undefined, 'the one in between is untouched');
+  assert.match(screen, /› Local accounts, then cloud/);
+  assert.match(screen, /1 {2}Claude\n.*2 {2}ChatGPT\n.*3 {2}GLM\n.*4 {2}Kimi/);
+  assert.match(screen, /off Keep a chat on its account first/);
+  assert.match(screen, /off Wait for a busy cloud account: any chat already on it, any size/);
+  assert.doesNotMatch(screen, /…/, 'nothing is cut');
+  assert.match(screen.split('\n').at(-1), /Enter change {2}Esc Back/);
+  key('enter'); await settle();
+  const shipped = ['claude', 'codex', 'zai', 'kimi'];
+  assert.deepEqual(settings(), [{ scheduler: { accountOrder: { version: 1, first: 'cloud', providers: shipped } } }]);
+  assert.match(frame(), /› Cloud accounts, then local/);
+  key('down'); key('enter'); await settle();
+  assert.equal(settings().length, 1, 'the first provider cannot go higher');
+  assert.match(frame(), /Claude is already first/);
+  key('down'); key('down'); key('enter'); await settle();
+  assert.deepEqual(settings()[1].scheduler.accountOrder.providers, ['claude', 'zai', 'codex', 'kimi']);
+  assert.match(frame(), /› {3}2 {2}GLM/, 'the cursor follows the provider it moved');
+  key('enter'); await settle();
+  assert.deepEqual(am.scheduler.accountOrder, { version: 1, first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'] }, 'the running router has it');
+  for (let i = 0; i < 4; i++) key('down');
+  key('enter'); await settle();
+  assert.deepEqual(settings().at(-1), { scheduler: { orderedChoice: true } });
+  key('down'); key('down'); key('enter'); await settle();
+  assert.deepEqual(settings().at(-1), { scheduler: { wideBusyWait: true } });
   key('esc');
-  assert.match(frame(), /s Order of choice {2}2 of 3 switches on/);
+  assert.match(frame(), /s Account order {2}cloud first · GLM, Claude, ChatGPT, Kimi \+2 switches · local/);
+  key('s'); key('r'); await settle();
+  assert.deepEqual(settings().at(-1), { scheduler: { accountOrder: { version: 1, first: 'local', providers: shipped } } }, 'r brings the default order back and leaves the switches');
+});
+
+test('a failed save leaves the order, the cursor and the router as they were, and says so', async () => {
+  const { key, frame, am } = terminal({ reject: true });
+  key('s'); key('down'); key('down'); key('enter'); await settle();
+  assert.equal(am.scheduler.accountOrder, undefined);
+  assert.match(frame(), /Could not save: fixture disk full/);
+  assert.match(frame(), /› {3}2 {2}ChatGPT/);
+});
+
+test('the order row fits 80 columns with every place and both switches on; a mode that changes the order says so', () => {
+  for (const first of ['local', 'cloud', 'any']) {
+    const t = terminal({ scheduler: { orderedChoice: true, wideBusyWait: true, accountOrder: { version: 1, first, providers: ['zai', 'claude', 'codex', 'kimi'] } } });
+    const row = t.frame().split('\n').find(l => l.includes('s Account order'));
+    assert.ok(row.length <= 80 && row.trimEnd().endsWith('local') && !row.includes('…'), row);
+    t.key('s');
+    assert.match(t.frame(), /Balance all treats every provider alike: only the first line applies\./);
+  }
 });
 
 // ── the pin ───────────────────────────────────────────────────────────────────────────
@@ -685,7 +718,7 @@ test('the cloud\'s table is shown as cloud, one value, and no override is offere
 });
 
 test('a capacity notice is on the routing screen while it is true', () => {
-  const { am, frame } = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' }, accounts: [oauth('a1'), glm('g1')] });
+  const { am, frame } = terminal({ scheduler: { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } }, accounts: [oauth('a1'), glm('g1')] });
   Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
   am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
   assert.match(frame(), /Unused Claude → GLM Never: 1 GLM idle, 1 waiting · g to change/);
@@ -851,7 +884,7 @@ test('(3) the notice reads the cells the panel draws, and a cloud\'s custom tabl
   Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
   t.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
   assert.deepEqual(t.tui._unusedCapacityNotices(), ['team cloud: Claude → GLM Never, 1 idle there · set on the cloud']);
-  const local = terminal({ scheduler: { routingMode: 'sticky' }, accounts: [oauth('a1'), glm('g1')] });
+  const local = terminal({ scheduler: { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } }, accounts: [oauth('a1'), glm('g1')] });
   Object.assign(local.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
   local.am.queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
   assert.deepEqual(local.tui._unusedCapacityNotices(), ['Claude → GLM Never: 1 GLM idle, 1 waiting · g to change']);
@@ -956,7 +989,7 @@ test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and swit
   assert.match(fresh, /w Count the week on · default/);
   assert.match(fresh, /e Per-person routing on · default/);
   t.key('w'); await settle();
-  t.key('s'); t.key('enter'); await settle();
+  t.key('s'); for (let n = 0; n < 5; n++) t.key('down'); t.key('enter'); await settle();
   const list = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
   assert.match(list, /› on {2}Keep a chat on its account first · local/, 'a switch turned on is this pool\'s own setting');
   t.key('esc');                                     // back to the main rows
@@ -965,7 +998,7 @@ test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and swit
   assert.match(changed, /w Count the week off · local/);
   // The per-person switch is read by the pool's router from its own config source, which this
   // fixture does not wire: its off/local tag is covered by the pool-level per-person tests.
-  assert.match(changed, /s Order of choice {2}1 of 3 switches on · local/);
+  assert.match(changed, /s Account order {2}local first · Claude, ChatGPT, GLM, Kimi \+1 switch · local/);
   const on = terminal({ scheduler: { providers: { zai: { ...PEAK, peakCap: 0.25 } } } });
   const claude = terminal();                   // no peak entry for Claude: read from its own settings
   claude.key(']'); claude.key(']'); claude.key(']');
@@ -1031,7 +1064,7 @@ test('(12) the header reads the table\'s cells while a table is in force, and th
     ).tui;
   assert.match(strip(n._tableCrossProviderText()), /Cross-provider: GLM when out · Kimi when out/, 'each provider is named from its cell');
   const legacy = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' } }).tui;
-  assert.match(strip(legacy._crossProviderText()), /Cross-provider: never/);
+  assert.match(strip(legacy._crossProviderText()), /Cross-provider: GLM: when-exhausted \/ Kimi: never/);
   assert.equal(legacy.am.scheduler.moveTable, undefined);
 });
 
@@ -1068,7 +1101,7 @@ test('(13) a failed pin-end save does not overwrite a pin set meanwhile, and nev
 });
 
 test('(14) unused-capacity notices appear once on the routing screen and do not push the controls off at 80x24', () => {
-  const t = terminal({ scheduler: { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' }, accounts: [oauth('a1'), glm('g1')] });
+  const t = terminal({ scheduler: { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } }, accounts: [oauth('a1'), glm('g1')] });
   Object.assign(t.am.accounts[1].quota, { providerSes: 0.2, providerSesReset: Date.now() + HOUR, providerWk: 0.2 });
   am0(t).queueState.waiting.push({ queuedAt: Date.now(), requestInfo: { profile: 'all' } });
   const lines = t.frame().split('\n');
@@ -1136,17 +1169,17 @@ test('(B2) maxpool status prints Claude → GLM and Claude → Kimi from the rep
   const { routingSettingsStatusLines, readReportedSettings } = await import('../src/routing-settings.js');
   const status = new AccountManager([], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never',
     moveTable: newInstallMoveTable(), moveTableDefaults: 1 }).getStatus();
-  // The g/k keys still say never; the table says When out. The status must say what routes.
-  assert.equal(status.routingSettings.claudeToGlm.value, 'never');
+  // The k key still says never; the table says When out. The status must say what routes.
+  assert.equal(status.routingSettings.claudeToKimi.value, 'never');
   const lines = routingSettingsStatusLines(status);
   assert.equal(lines[0], 'Routing mode:   One account per session · default table (default)');
-  assert.equal(lines[1], 'Claude → GLM:   When out (default)');
-  assert.equal(lines[2], 'Claude → Kimi:  When out (default)');
+  assert.equal(lines[2], 'Claude → GLM:   When out (default)');
+  assert.equal(lines[3], 'Claude → Kimi:  When out (default)');
   const custom = new AccountManager([], 0.9, { routingMode: 'prefer-kimi', crossProviderFallbackPolicy: 'never' });
   custom.scheduler.moveTable = { version: 1, from: 'prefer-kimi', cells: withCell(balance(), 'claude', 'zai', 'anytime') };
   const customLines = routingSettingsStatusLines(custom.getStatus());
   assert.equal(customLines[0], 'Routing mode:   Custom (started from Prefer Kimi) (local)');
-  assert.equal(customLines[1], 'Claude → GLM:   Anytime (local)');
+  assert.equal(customLines[2], 'Claude → GLM:   Anytime (local)');
   assert.ok(customLines.some(l => l.startsWith('Move-over table (local)')), 'the full custom table is still listed');
   assert.equal(readReportedSettings(status).moveTable.cells.claude.zai, 'when-out');
 });

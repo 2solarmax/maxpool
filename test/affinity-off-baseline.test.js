@@ -1,7 +1,7 @@
 // PER-PERSON ROUTING — the switch (owner 2026-12-10, SC 9). routing.perPerson.enabled:false
-// must reproduce today's account choices exactly. affinity-baseline.json was recorded by
-// running test/fixtures/affinity-scenarios.js against origin/main 4f62a6a (v1.24.136),
-// before this feature existed; these tests replay it on the new code.
+// must reproduce the account choices made without the feature. affinity-baseline.json was
+// recorded from test/fixtures/affinity-scenarios.js on v1.24.136, before the feature existed,
+// and again on 2026-12-26, when the account order changed the choices on purpose.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -15,7 +15,7 @@ const BASELINE = JSON.parse(readFileSync(new URL('./fixtures/affinity-baseline.j
 const quiet = (fn) => { const o = console.log; const e = console.error; console.log = () => {}; console.error = () => {}; try { return fn(); } finally { console.log = o; console.error = e; } };
 const wire = (cfgFn) => m => m.setPerPersonSource({ getConfig: cfgFn, getClientNames: () => new Set(['max', 'ahmed']) });
 
-test('OFF equals the 4f62a6a picks, for named, unattributed and unknown callers', () => {
+test('OFF equals the recorded picks, for named, unattributed and unknown callers', () => {
   const off = quiet(() => runAffinityScenarios(AccountManager, wire(() => ({ enabled: false }))));
   assert.equal(off.length, BASELINE.length);
   assert.ok(BASELINE.length >= 48, 'the scenario set covers 4 modes x 6 callers x idle/busy');
@@ -25,7 +25,7 @@ test('OFF equals the 4f62a6a picks, for named, unattributed and unknown callers'
   }
 });
 
-test('ON: unattributed and unknown callers still get the 4f62a6a picks; named people do not', () => {
+test('ON: unattributed and unknown callers still get the recorded picks; named people do not', () => {
   const on = quiet(() => runAffinityScenarios(AccountManager, wire(() => ({ enabled: true }))));
   let named = 0;
   for (let i = 0; i < on.length; i++) {

@@ -85,7 +85,7 @@ test('X5: provider weekly-critical unlocks via providerWkReset (prereset)', () =
   const am = amWith([
     oauth('ok', { priority: 0 }),
     { name: 'glm', type: 'provider', provider: 'zai', authToken: 'z', upstream: 'https://z', profiles: ['all'], priority: 0, modelMap: { default: 'glm-5.2' }, claudeFallback: 'when-exhausted' },
-  ], { crossProviderFallbackPolicy: 'when-exhausted' });
+  ], { routingMode: 'balance' });   // both compete on score
   am.accounts[1].quota.providerWk = 0.96;
   am.accounts[1].quota.providerWkReset = Date.now() + 45 * 60_000;
   const lease = am.acquireAccount({ profile: 'all' });

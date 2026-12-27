@@ -73,12 +73,13 @@ test('HOLD is only for a WARM conversation: a stored copy older than the cache w
   assert.notEqual(pick(m).name, 'a1', 'cold copy: nothing to protect');
 });
 
-test('HOLD does not apply in sticky mode to a request with a terminal id (its own binding decides)', () => {
+test('sticky mode, a terminal with no account of its own now: the warm chat stays, up to the depth ceiling', () => {
   const m = claude3({ routingMode: 'sticky' }); const a1 = byName(m, 'a1');
   served(m, a1); loadHolder(a1);
-  // Sticky's score loop runs only when the binding decided to leave; no binding here, so
-  // the loop scores freely and the hold must not interfere.
-  assert.notEqual(pick(m).name, 'a1');
+  assert.equal(pick(m).name, 'a1');
+  assert.ok(!m.sessionBindings.has('s'), 'the turn does not make it the terminal\'s account');
+  loadHolderPastCeiling(a1);
+  assert.notEqual(pick(m).name, 'a1', 'past the ceiling the loop scores freely');
 });
 
 test('HOLD applies in sticky mode to a request with no terminal id, and only on a Claude account', () => {

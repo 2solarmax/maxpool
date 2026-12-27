@@ -46,7 +46,7 @@ async function rig(onMsg, { probeFn = MISS } = {}) {
   const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${remotePort}`, key: 'mp-max' }, { probeFn });
   await link.poll();
   am.setPoolLinks([link]);
-  am.accounts.find(a => a.name === 'key').activeWeight = 500;   // a cloud row is the natural pick
+  am.scheduler.accountOrder = { version: 1, first: 'cloud', providers: ['claude', 'codex', 'zai', 'kimi'] };   // a cloud row is the natural pick
   const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: `http://127.0.0.1:${upPort}`, queue: { enabled: false } });
   const port = await listen(proxy);
   return {

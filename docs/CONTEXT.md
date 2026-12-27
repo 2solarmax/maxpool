@@ -31,6 +31,27 @@ separately in the team workspace. Shipped by 2solarmax/maxpool#85.
 
 ---
 
+## 2026-12-26 — the account order is each user's own setting
+
+`scheduler.accountOrder` (src/account-order.js): what comes first, local or cloud, and the order of
+the providers in each place. Owner's default for everyone: local, then cloud; Claude, ChatGPT, GLM
+in each (Kimi last is ours). Unset means the default, so existing installs get it too. Before, the
+order was the `priority` each account row was created with, and linked GLM and Kimi rows had none, so
+they ranked level with Claude. That number now only ranks an account against its siblings.
+
+- It places new chats and chats that must move. An account that holds a chat's cache competes on
+  score wherever it is on the list; without that, a chat would be re-sent in full each time an
+  account higher up freed. A terminal's account is overruled the same way (`_warmElsewhere`), and a
+  `When out` cell does not send back a chat that is warm where it is.
+- A local account at its in-flight limit has no room for a new chat (`_localRowDeep`, any provider).
+  Local-first would otherwise pile every new chat on a few local accounts.
+- `When out` in the move-over table is judged in the place the order reaches first.
+- An unset Claude → GLM reads When out instead of Never, on every install (`unsetFallback`).
+
+**Providers can continue each other's chats, in every direction.** Older notes here and in the code
+said otherwise. Mac pool, 2026-12-26 13:22 to 19:19 UTC: chats went on in both directions, and 294 of
+297 refused turns were followed by a good one in the same chat.
+
 ## 2026-12-26 — a sticky pool keeps a chat that has no terminal id
 
 Supersedes the sentence on sticky mode in the 2026-12-23 entry. Sticky mode binds a terminal
@@ -39,8 +60,8 @@ switched off the affinity bonus and the Claude warm hold, so every turn of such 
 placed anew: across accounts, and between Claude and GLM (11,551 such moves from 2026-12-25
 10:00 to 12-26 10:15 UTC). Such a request now gets the bonus and the hold the other modes use,
 with the same load cap, depth ceiling and release gates. A request with a terminal id keeps its
-binding, as before. A thread that GLM answers is still refused once, on its next turn: GLM
-holds no thread. The busy wait's size threshold is left alone: it explained 0.4 to 0.9% of the
+binding, as before. After a GLM reply the client is asked once to send the whole chat, which it
+does at once; any provider then continues it. The busy wait's size threshold is left alone: it explained 0.4 to 0.9% of the
 refused turns that could be followed (2026-12-20 to 12-25).
 
 ## 2026-12-23 — a continued turn is placed as its own chat
@@ -54,8 +75,8 @@ continues now names its chat (`ThreadOwners.threadConversation`), on this pool a
 one that only relays the reply over a link. The reply is recorded when its id is read,
 because the client can send the next turn before the upstream closes the last one.
 
-This does not pin a thread to its account (rejected 2026-09-11): a chat that routing
-moves still costs one refusal and one full resend. Three things still move one. Sticky
+This does not pin a thread to its account (rejected 2026-09-11): a chat can move to any
+account of any provider, and the first turn after a move is sent again in full. Three things still move one. Sticky
 mode reads no chat id, only the terminal header, so a sticky pool serving clients without
 one keeps rotating its own rows. The busy wait is judged by the body's size, so a small
 continued turn of a large chat leaves a busy row at once. Reply ids live in memory, so the

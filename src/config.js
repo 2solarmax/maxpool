@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { InvalidCapacityDrain, parseCapacityDrain } from './capacity-drain.js';
 import { SCHEMA_VERSION as CAPACITY_SCHEMA_VERSION } from './capacity-ledger.js';
 import { MOVE_TABLE_VERSION, newInstallMoveTable, readMoveTable } from './move-table.js';
+import { validAccountOrder } from './account-order.js';
 
 export function getConfigPath() {
   if (process.env.MAXPOOL_CONFIG) return process.env.MAXPOOL_CONFIG;
@@ -114,27 +115,22 @@ export function createDefaultConfig() {
       weeklyExhaustedThreshold: 1,
       // Cross-PROVIDER fallback policy for 'cc all' (profile=all): whether a session
       // may be served by a provider family other than its home (Claude → GLM/Kimi).
-      //   'never'         — (DEFAULT) a Claude Code session stays on Anthropic; no
-      //                     GLM/Kimi fallback. Routing Claude→providers proved unreliable
-      //                     (the coding legs 403/429 + ignore the model id), so it's OFF
-      //                     by default — re-enable here or via the TUI 'f' key.
-      //   'when-exhausted'— home family preferred; a Claude session falls to GLM/Kimi
-      //                     only once all Claude accounts are unavailable.
-      //   'always'        — providers peer with Claude for a Claude/unknown session.
-      // A GLM/Kimi-origin session NEVER routes to Anthropic under ANY policy — that
-      // direction 400s on the non-`srvtoolu_` tool-use id and is unfixable. Toggle
-      // live in the TUI (Routing sub-mode, 'f' key).
+      //   'never'         — a Claude chat waits for Claude.
+      //   'when-exhausted'— it goes to the provider once Claude accounts are unavailable.
+      //   'always'        — providers peer with Claude.
+      // Set per provider below or on the routing screen; this legacy key is only what an
+      // unset provider inherits, and for GLM an inherited 'never' reads as
+      // 'when-exhausted' (move-table.js, unsetFallback): GLM is in the default account order.
+      // Every provider can continue a chat another one started. Maxpool repairs what
+      // Anthropic would refuse in a GLM/Kimi reply (thinking blocks, server-tool ids).
       crossProviderFallbackPolicy: 'never',
       // The OTHER cross direction (independent of the policy above): may a provider-origin
       // (GLM/Kimi) session cross to the OTHER provider (GLM↔Kimi)? Default ON — reliable,
       // both legs accept each other's ids. Only has effect under policy:'never'.
       providerCrossFallback: true,
-      // Per-provider Claude→provider control (TUI routing: g = GLM, k = Kimi). Same values
-      // as the policy above; unset inherits it. Default 'never' — a Claude session that
-      // finishes on a provider comes back with thinking blocks Anthropic rejects (Maxpool
-      // repairs that automatically, but a provider server-tool call is unrepairable).
-      // Left EMPTY: an unset provider inherits the policy above, so off-by-default holds
-      // without shadowing it. The TUI writes an entry here only when you steer one
+      // Per-provider Claude→provider control (the routing screen's table). Same values as
+      // the policy above.
+      // Left EMPTY: an unset provider inherits the policy above. The TUI writes an entry here only when you steer one
       // provider differently from the other.
       // Peak-hour governance defaults (2026-08-18). Fresh installs get the block ON
       // DISK; existing installs inherit it at load (see the migration in loadConfig).
@@ -372,6 +368,7 @@ export function applySettingsChange(diskConfig, { scheduler, providers, top, ui,
   if (clearMoveTable !== undefined && clearMoveTable !== true) throw new TypeError('clearMoveTable must be true');
   if (clearMoveTable && scheduler && Object.hasOwn(scheduler, 'moveTable')) throw new TypeError('A save cannot both set and clear the move-over table');
   if (scheduler && Object.hasOwn(scheduler, 'moveTable') && !readMoveTable(scheduler)) throw new TypeError('Not a complete move-over table');
+  if (scheduler && Object.hasOwn(scheduler, 'accountOrder') && !validAccountOrder(scheduler.accountOrder)) throw new TypeError('Not a complete account order');
   if (scheduler || providers || clearMoveTable) {
     const next = { ...diskConfig.scheduler, ...scheduler };
     for (const [key, fields] of Object.entries(providers || {})) {

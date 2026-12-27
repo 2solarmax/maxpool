@@ -41,7 +41,8 @@ const LEGACY_WEEKLY_EXHAUSTED_DEFAULT = 0.999;
 const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
-import { readMoveTable, cellOf, cellsFor, sameCells, sessionThresholdOf } from './move-table.js';
+import { readMoveTable, cellOf, cellsFor, sameCells, sessionThresholdOf, unsetFallback } from './move-table.js';
+import { readAccountOrder } from './account-order.js';
 import { readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
@@ -376,7 +377,7 @@ const DEFAULT_SCHEDULER = {
   //
   // SUPERSEDED by `routingMode` below — kept for backward-compat migration only. An
   // old config carrying `crossProviderFallbackPolicy` but no `routingMode` is upgraded
-  // at boot: 'always' → 'balance', 'when-exhausted'/'never' → 'prefer-claude'. The
+  // at boot: 'always' → 'balance', 'when-exhausted' → 'prefer-claude', 'never' → 'sticky'. The
   // per-provider `providers[<key>].claudeFallback` field still controls the same thing
   // for its one provider under the legacy modes.
   crossProviderFallbackPolicy: 'never',
@@ -406,13 +407,10 @@ const DEFAULT_SCHEDULER = {
   // PER-PROVIDER Claude→provider control. One knob per provider so GLM and Kimi are
   // steered independently (their reliability and quota differ). Each takes the same
   // 'never' | 'when-exhausted' | 'always'. Undefined ⇒ inherit crossProviderFallbackPolicy,
-  // so an existing config upgrades to byte-identical behavior. Default 'never': letting a
-  // Claude session finish on a provider contaminates its transcript (BOTH providers emit
-  // thinking blocks Anthropic rejects — measured 2026-07-25), and while Maxpool now repairs
-  // that automatically, a provider server-tool call is NOT repairable.
-  // Ships EMPTY on purpose: an unset provider INHERITS crossProviderFallbackPolicy (whose
-  // default is already 'never'), so off-by-default holds without a per-provider entry
-  // shadowing the global one. Seeding explicit values here would mean cycling the global
+  // where 'never' reads as 'when-exhausted' for GLM (move-table.js, unsetFallback). A chat can
+  // move between providers either way: what Anthropic would refuse in a GLM or Kimi reply
+  // (thinking blocks, server-tool ids) is repaired before the chat is sent to it.
+  // Ships EMPTY on purpose: seeding explicit values here would mean cycling the global
   // policy silently did nothing — the two-gate trap.
   providers: {},
 };
@@ -447,6 +445,13 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 // `priority < bestPriority` is false for Infinity vs Infinity and an all-peaked pool
 // would select nothing.
 const PEAK_TIER_STRIDE = 1_000_000;
+// ACCOUNT ORDER (account-order.js), as one number: place, then provider, then the account's own
+// `priority` among the accounts of its provider. The whole of it stays below one peak tier.
+const PLACE_STRIDE = 100_000;
+const PROVIDER_STRIDE = 1_000;
+// What each provider's accounts are created with. Only a `priority` a user set differently
+// says anything about one account against its siblings.
+const FAMILY_PRIORITY = { claude: 0, zai: 10, kimi: 20, codex: 30 };
 
 // Memo for _pressureEligibleRoutes, keyed on the requestInfo object (one selection
 // pass = one requestInfo instance).
@@ -1481,7 +1486,9 @@ export class AccountManager {
 
     const weight = Math.max(1, Number(requestInfo.weight) || 1);
     const upstreamThrottleProbe = isClaudeAccount(account) && !account.remote && this._claimUpstreamThrottleProbe();
-    if (requestInfo.sessionKey) {
+    // A turn served beside the terminal's account (its chat is warm there) does not re-home the
+    // terminal: the next new chat would drag the terminal's other chats along.
+    if (requestInfo.sessionKey && requestInfo._besideBinding !== account.name) {
       // Same clock the selection above used, so the peak-failover guard can never
       // disagree with the peak tier that caused the move (defaults to real time).
       this._bindSession(requestInfo.sessionKey, account, requestInfo.model, requestInfo.now);
@@ -1495,7 +1502,9 @@ export class AccountManager {
     const poolSendAt = Date.now();
     this.notePoolSend(account, poolSendAt);
     // Non-null only when this acquire moved the session off its prior account.
-    const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
+    // A chat kept beside the terminal's account was last answered by the account it is kept on.
+    const cameFrom = requestInfo._besideBinding ?? prevCurrentName;
+    const migratedFromName = (cameFrom && account.name !== cameFrom) ? cameFrom : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
     // seq orders leases against a limit decrease (once per burst); depthAtStart is the
@@ -1638,7 +1647,7 @@ export class AccountManager {
       if (!this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: !!critUnlock, model: this._availabilityModel(a, requestInfo), now })) continue;
       // A row already at the pin-busy depth is left for the conversations it holds: the picker
       // falls back to its no-room tiers rather than piling more onto it.
-      if ((this._softCooling(a, now) || this._pinBusyForNew(a, now) || this._providerRowDeep(a)) && !this._holdsRequest(a, requestInfo)) continue;
+      if ((this._softCooling(a, now) || this._pinBusyForNew(a, now) || this._localRowDeep(a)) && !this._holdsRequest(a, requestInfo)) continue;
       list.push({
         account: a, critUnlock, priority: this._effectivePriority(a, requestInfo, now),
         score: this._scoreAccount(a, requestInfo, scoringCtx, critUnlock),
@@ -1838,10 +1847,7 @@ export class AccountManager {
 
   /** LINK (Mac side): is the picked cloud row this conversation's warm holder? */
   linkPickIsWarm(account, requestInfo = {}) {
-    if (!account) return false;
-    const key = this._affinityKey(requestInfo);
-    if (!key || this.conversationLastAccount.get(key) !== account.name) return false;
-    return Date.now() - (this.conversationLastServedAt.get(key) || 0) <= this._cacheAffinityWindowMs();
+    return Boolean(account) && this._servedRecentlyOn(account, requestInfo);
   }
 
   /** LINK (Mac side): the cloud served a negotiated request on another of its rows. Move the
@@ -1871,7 +1877,7 @@ export class AccountManager {
     try { ri?._service?.reroute?.(to.name); } catch { /* analytics only */ }
     // This attempt's pending placement (the same object the request holds) names the row.
     if (lease.ppPending && !lease.ppPending.done && lease.ppPending.account === from) lease.ppPending.account = to;
-    if (ri?.sessionKey && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
+    if (ri?.sessionKey && ri._besideBinding !== from.name && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
     return true;
   }
 
@@ -4078,9 +4084,14 @@ export class AccountManager {
     // conversation's last account (_cacheAffinity, owner 2026-11-08). Warmup-pull still works under the non-sticky modes because it keys on
     // `_isWarming`, not on a binding.
     const isStickyMode = this.scheduler.routingMode === 'sticky';
-    const bound = isStickyMode
+    const terminalBound = isStickyMode
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
+    const beside = isStickyMode && requestInfo.sessionKey && this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now);
+    requestInfo._besideBinding = beside?.name ?? null;   // acquireAccount: this turn does not re-home the terminal
+    const bound = beside || terminalBound;
+    // A chat leaving an account it is warm on is compared without the local/cloud place.
+    const leavingWarm = Boolean(bound) && this._servedRecentlyOn(bound, requestInfo);
     // PER-PERSON (sticky): the binding is not accepted when the per-person step would place
     // this turn elsewhere (a new chat with own/unassigned room; a borrowed chat's one return).
     const stickyPpCtx = bound ? this._perPersonSelectContext(requestInfo, now) : null;
@@ -4129,13 +4140,15 @@ export class AccountManager {
     for (const weeklyOptions of weeklyPasses) {
       if (placement) placement.candidates.length = 0;
       const ppCands = ppCtx ? [] : null;
-      const orderCands = (this.scheduler.localFirst || this.scheduler.orderedChoice) ? [] : null;
+      const orderCands = this.scheduler.orderedChoice ? [] : null;
       best = null;
       bestScore = Infinity;
       bestPriority = Infinity;
       let homeCand = null;   // the home account as a candidate THIS pass, scored as holder
       let holdCand = null;   // the warm Claude holder as a candidate THIS pass (CLAUDE WARM HOLD)
       let coolBest = null;   // best soft-cooled account (review r2 A): used only if nothing else fits
+      let heldBest = null;   // best account holding this chat's live cache (its own, or a GLM sibling)
+      let rival = null;      // best other account with the local/cloud place left out
 
       for (let i = 0; i < this.accounts.length; i++) {
         const idx = (this.nextIndex + i) % this.accounts.length;
@@ -4167,7 +4180,7 @@ export class AccountManager {
         // on their own ticks and all saw it free in the same instant, and nothing limited a
         // row that had not refused yet; this keeps the depth bounded before the first refusal.
         if ((this._softCooling(account, now) || this._pinBusyForNew(account, now)
-          || this._providerRowDeep(account, requestInfo)) && !this._holdsRequest(account, requestInfo)) {
+          || this._localRowDeep(account, requestInfo)) && !this._holdsRequest(account, requestInfo)) {
           if (!coolBest || priority < coolBest.priority || (priority === coolBest.priority && score < coolBest.score)) {
             coolBest = { account, priority, score, critUnlock };
           }
@@ -4176,6 +4189,16 @@ export class AccountManager {
         if (placement) placement.candidates.push({ account, priority, score });
         if (ppCands) ppCands.push({ account, priority, score, critUnlock });
         if (orderCands) orderCands.push({ account, priority, score, critUnlock });
+        if (this._holdsLiveCache(account, requestInfo, critUnlock)) {
+          if (!heldBest || priority < heldBest.priority || (priority === heldBest.priority && score < heldBest.score)) {
+            heldBest = { account, priority, score, critUnlock };
+          }
+          continue;
+        }
+        const placeless = this._effectivePriority(account, requestInfo, now, true);
+        if (!rival || placeless < rival.placeless || (placeless === rival.placeless && score < rival.score)) {
+          rival = { account, priority, score, critUnlock, placeless };
+        }
         if (priority < bestPriority || (priority === bestPriority && score < bestScore)) {
           bestPriority = priority;
           bestScore = score;
@@ -4183,6 +4206,22 @@ export class AccountManager {
           if (critUnlock) bestUnlockMap.set(account.name, critUnlock); else bestUnlockMap.delete(account.name);
         }
       }
+
+      // THE ORDER PLACES NEW CHATS: an account that holds this chat's cache competes with the
+      // best other account on score, wherever the order puts it, so a chat under way is not
+      // pulled to an account higher on the list each time one frees up (every such move
+      // re-writes the whole chat). The local/cloud place is left out of this comparison, so a
+      // busy local holder still gives its chat to an idle cloud account of the same provider.
+      // A provider in its peak hours still gives way.
+      const warmPick = heldBest && (!rival || this._effectivePriority(heldBest.account, requestInfo, now, true) < rival.placeless
+        || (heldBest.score < rival.score && this._peakTier(heldBest.account, now) <= this._peakTier(rival.account, now)))
+        ? heldBest : (heldBest || leavingWarm ? rival : null);
+      if (warmPick) {
+        best = warmPick.account; bestPriority = warmPick.priority; bestScore = warmPick.score;
+        if (warmPick.critUnlock) bestUnlockMap.set(best.name, warmPick.critUnlock); else bestUnlockMap.delete(best.name);
+      }
+      // For the two holds below: their account against the pick, whichever place each is in.
+      const notBehindPick = (account) => this._effectivePriority(account, requestInfo, now, true) <= this._effectivePriority(best, requestInfo, now, true);
 
       // Deprioritised, never benched: with no other candidate, the soft-cooled one serves.
       if (!best && coolBest) {
@@ -4204,7 +4243,7 @@ export class AccountManager {
           homeNote = `home=${home.name}:returned`;
         } else if (home.stale) {
           homeNote = `home=${home.name}:skipped(stale-${Math.round(home.ageMs / 60_000)}m)`;
-        } else if (homeCand && homeCand.priority <= bestPriority && homeCand.score < bestScore) {
+        } else if (homeCand && notBehindPick(homeCand.account) && homeCand.score < bestScore) {
           // `<=`, not `===`: a soft-cooled HOME is skipped from the best-pick above but
           // still recorded in homeCand — home at equal-or-better priority wins even then
           // (review r3 R3-5: soft-cooldown must never override return-home).
@@ -4216,7 +4255,7 @@ export class AccountManager {
           // R3-5: a soft-cooled home that did NOT win as holder: name the soft cooldown
           // (it kept home out of the best-pick) instead of an `outscored:` line computed
           // as if home had competed there.
-          homeNote = `home=${home.name}:skipped(soft-cooled;${homeCand.priority > bestPriority ? 'priority-tier' : `holder-score ${homeCand.score.toFixed(1)}>=pick ${bestScore.toFixed(1)}`})`;
+          homeNote = `home=${home.name}:skipped(soft-cooled;${!notBehindPick(homeCand.account) ? 'priority-tier' : `holder-score ${homeCand.score.toFixed(1)}>=pick ${bestScore.toFixed(1)}`})`;
         } else {
           let why = 'unknown';
           try { why = this._moveReason(home.name, best, requestInfo, excludedIndexes, scoringCtx, weeklyOptions, bestUnlockMap.get(best.name) || null, now, true); } catch (e) { why = `error:${e.message}`; }
@@ -4237,7 +4276,7 @@ export class AccountManager {
       if (best && holdCand && best !== holdCand.account
         && isClaudeAccount(holdCand.account) && isClaudeAccount(best)
         && !(home && best.name === home.name)
-        && holdCand.priority <= bestPriority
+        && notBehindPick(holdCand.account)
         // DEPTH CEILING (red team F1): the hold never stacks a holder past a ceiling —
         // "regardless of score", not "regardless of depth". The ceiling counts in-flight
         // REQUESTS (this pool's own leases, this turn included), not conversation size:
@@ -4256,12 +4295,6 @@ export class AccountManager {
         }
       }
 
-      // MAC BEFORE CLOUD (design 5.2, scheduler.localFirst — off by default): among the
-      // candidates this pass accepted, a local account beats a cloud copy of the same
-      // provider in the same priority tier. Never against the chat's warm holder or the home
-      // return just chose: keeping the chat on its account comes first (design 5, step 1).
-      const keptHere = (holdCand && best === holdCand.account) || (home && requestInfo.returnedHome && best?.name === home.name)
-        || (best && this._holdsRequest(best, requestInfo));
       // The warm hold let go of its holder (depth ceiling or a release gate): the order step
       // must not put the chat straight back on it.
       const holdDeclined = Boolean(holdCand && best !== holdCand.account
@@ -4272,12 +4305,6 @@ export class AccountManager {
         if (requestInfo.returnedHome && requestInfo.returnedHome.name !== best.name) requestInfo.returnedHome = null;
         requestInfo._moveWhy = why;
       };
-      if (orderCands && this.scheduler.localFirst && best?.remote && !keptHere) {
-        const local = orderCands.filter(c => !c.account.remote && accountFamily(c.account) === accountFamily(best) && c.priority === bestPriority)
-          .sort((x, y) => x.score - y.score)[0];
-        if (local) swapTo(local, 'mac-first');
-      }
-
       // ORDER OF CHOICE (design 5, scheduler.orderedChoice — off by default): inside the chat's
       // OWN provider, its current account and then this person's own accounts outrank the
       // provider order. Across providers the table and the mode decide, as without the switch,
@@ -4449,6 +4476,23 @@ export class AccountManager {
     return null;
   }
 
+  /** The account that holds THIS chat's warm cache, when it is another provider's or in the
+   *  other place than the terminal's account: a new chat of the terminal, or its first account
+   *  coming back, does not pull a chat under way across. Inside one provider and one place the
+   *  terminal's account decides, as before. */
+  _warmElsewhere(bound, profile, excludedIndexes, requestInfo, now) {
+    if (this.identityHealth?.degraded || !requestInfo.affinityKey) return null;   // no per-chat key
+    const name = this.conversationLastAccount.get(requestInfo.affinityKey);
+    if (!name || name === bound?.name || !this._servedRecently(requestInfo.affinityKey)) return null;
+    const holder = this._eligibleBoundAccount(name, profile, excludedIndexes, { allowWeeklyReserve: true, now }, requestInfo);
+    if (!holder) return null;
+    // The terminal has no account of its own now (it is out): the chat keeps its warm one, up
+    // to the in-flight ceiling of every other hold.
+    if (!bound) return (holder.inFlight || 0) < this._warmHoldMaxInFlight(holder, null) ? holder : null;
+    if (accountFamily(holder) === accountFamily(bound) && Boolean(holder.remote) === Boolean(bound.remote)) return null;
+    return this._peakTier(holder, now) > this._peakTier(bound, now) ? null : holder;
+  }
+
   _eligibleBoundAccount(accountName, profile, excludedIndexes = new Set(), options = {}, requestInfo = {}) {
     if (!accountName) return null;
     const account = this.accounts.find(a => a.name === accountName);
@@ -4460,17 +4504,14 @@ export class AccountManager {
   }
 
   _bindSession(sessionKey, account, model = null, now = Date.now()) {
-    const priority = this._priority(account);
     const binding = this._sessionBinding(sessionKey) || {
       homeName: account.name,
-      homePriority: priority,
       currentName: account.name,
     };
 
     // PEAK FAILOVER GUARD (2026-08-18): a move forced by peak suppression is a
     // FAILOVER, not a by-choice rebalance — keep homeName so the session returns to
-    // its home once the window closes. Without this, `priority < homePriority`
-    // (oauth 0 < provider 10) permanently re-homes every sticky GLM session live at
+    // its home once the window closes. Without this, Claude ranking above GLM permanently re-homes every sticky GLM session live at
     // 06:00 UTC, and it never returns after 10:00 — an SC2 violation. Mirrors the
     // CHOICE-vs-FAILOVER distinction the equal-priority branch below already encodes.
     // Both legs need the previous home, so it is resolved once here.
@@ -4479,10 +4520,14 @@ export class AccountManager {
     // Lower-priority leg: only a move ONTO a non-peak account is peak-driven.
     const peakFailover = oldHomeInPeak && this._peakTier(account, now) === 0;
 
-    if (!binding.homeName || (priority < binding.homePriority && !peakFailover)) {
+    // Compared by the provider order now in force, wherever each account is, so a changed
+    // order applies to terminals bound before it.
+    const rankOf = (a) => this._effectivePriority(a, {}, now, true) % PEAK_TIER_STRIDE;
+    const priority = rankOf(account);
+    const homePriority = oldHome ? rankOf(oldHome) : Infinity;
+    if (!binding.homeName || (priority < homePriority && !peakFailover)) {
       binding.homeName = account.name;
-      binding.homePriority = priority;
-    } else if (priority === binding.homePriority && account.name !== binding.homeName) {
+    } else if (priority === homePriority && account.name !== binding.homeName) {
       // Same-priority move. If the previous home is still AVAILABLE we left it by
       // CHOICE (session rebalancing off a hot-but-usable account) → re-home, so
       // _boundAccount (which prefers homeName) doesn't snap the session straight
@@ -4508,10 +4553,8 @@ export class AccountManager {
     const binding = this.sessionBindings.get(sessionKey);
     if (!binding) return null;
     if (typeof binding === 'string') {
-      const account = this.accounts.find(a => a.name === binding);
       const normalized = {
         homeName: binding,
-        homePriority: account ? this._priority(account) : Infinity,
         currentName: binding,
       };
       this.sessionBindings.set(sessionKey, normalized);
@@ -4521,12 +4564,15 @@ export class AccountManager {
   }
 
   _hasHigherPriorityAvailable(boundAccount, profile, excludedIndexes = new Set(), requestInfo = {}) {
-    const boundPriority = this._priority(boundAccount);
+    // A terminal leaves its account for one higher in the account order, not while this chat's
+    // copy there is still warm.
+    if (this._servedRecentlyOn(boundAccount, requestInfo)) return false;
+    const boundPriority = this._effectivePriority(boundAccount, requestInfo);
     return this.accounts.some(account => {
       if (account.index === boundAccount.index) return false;
       if (excludedIndexes.has(account.index)) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
-      const priority = this._priority(account);
+      const priority = this._effectivePriority(account, requestInfo);
       return priority < boundPriority && this._isAvailable(account, { allowWeeklyReserve: true, model: this._availabilityModel(account, requestInfo) });
     });
   }
@@ -4990,12 +5036,11 @@ export class AccountManager {
       && depth >= Math.max(1, a._remotePinLimit - 1));
   }
 
-  /** A local provider row already at the pin-busy depth: NEW placements should prefer any
-   *  other row. Placement-scoped only, like _pinBusyForNew — a conversation the row holds
+  /** A local account already at the pin-busy depth has no room for a NEW chat: it goes to the
+   *  next account in the order. Placement-scoped only, like _pinBusyForNew — a conversation the row holds
    *  keeps its place, and with no other candidate the row still serves. */
-  _providerRowDeep(a) {
-    return Boolean(a.type === 'provider' && !a.remote
-      && (a.inFlight || 0) >= this._pinBusyLimit(a));
+  _localRowDeep(a) {
+    return Boolean(!a.remote && (a.inFlight || 0) >= this._pinBusyLimit(a));
   }
 
   /** A cloud row's in-flight depth NOW, as best this pool can tell (review 2026-11-16,
@@ -5284,6 +5329,13 @@ export class AccountManager {
     return this._requestedProvider(requestInfo);
   }
 
+  /** Has a provider already served this chat (here, or on the pool that linked it)? The
+   *  provider record is the one that survives a restart; the origin is in memory only. */
+  _chatStarted(requestInfo = {}) {
+    const key = this._providerConversationKey(requestInfo);
+    return Boolean(requestInfo.linkOrigin || this._effectiveIncompatible(requestInfo).incompatible || (key && (this.conversationOrigin.get(key) || this.conversationProvider.has(key))));
+  }
+
   /** The provider a request itself names: a real refusal's home, a named provider, a Codex
    *  profile, else Claude. Never the account that serves it. */
   _requestedProvider(requestInfo = {}) {
@@ -5299,71 +5351,62 @@ export class AccountManager {
     return (p === 'never' || p === 'always') ? p : 'when-exhausted';
   }
 
-  // Selection priority with the 'always' cross-provider policy applied: a provider
-  // account peers with oauth (priority 0) for an Anthropic/unknown session so a
-  // Claude session load-balances across Claude+GLM+Kimi rather than using providers
-  // only as last-resort. 'never'/'when-exhausted' keep the provider's own priority
-  // (10/20) → fallback-only. A foreign session is provider-only regardless.
-  _effectivePriority(account, requestInfo = {}, now = Date.now()) {
-    // PEAK TIER (2026-08-18): a stride added AFTER the mode layer, so a peak provider
-    // ranks strictly below every non-peak account in EVERY routing mode with no
-    // per-mode branch. Tier 0 returns base IDENTICALLY — off-peak behaviour is
-    // byte-identical to the pre-peak implementation (SC2 by construction).
+  /** Where the account order (account-order.js) puts this account for this request, as one
+   *  number: lower is chosen first. `ignorePlace` leaves out local against cloud. */
+  _effectivePriority(account, requestInfo = {}, now = Date.now(), ignorePlace = false) {
+    // PEAK TIER (2026-08-18): a stride added AFTER the order, so a peak provider ranks
+    // strictly below every non-peak account in EVERY routing mode with no per-mode branch.
     // The critical unlock deliberately does NOT touch this axis: priority dominates
     // score, so any unlock tier here would block same-family relief entirely. The
     // unlock's cross-class posture is enforced by the CONGESTION gate instead (an
     // idle provider has headroom → no pressure unlock → provider keeps serving), and
     // by the score cost (21 > reserve's max 19).
-    const base = this._basePriority(account, requestInfo);
-    const tier = this._peakTier(account, now);
-    return tier === 0 ? base : base + tier * PEAK_TIER_STRIDE;
+    const { rank, shared } = this._providerRank(account, requestInfo);
+    // A provider that shares its rank with another competes on score alone.
+    const own = shared || account.remote ? 0
+      : Math.max(-499, Math.min(499, this._priority(account) - (FAMILY_PRIORITY[accountFamily(account)] ?? 0)));
+    return (ignorePlace ? 0 : this._placeRank(account) * PLACE_STRIDE) + rank * PROVIDER_STRIDE + own
+      + this._peakTier(account, now) * PEAK_TIER_STRIDE;
   }
 
-  _basePriority(account, requestInfo = {}) {
-    const legacy = this._legacyBasePriority(account, requestInfo);
-    const policy = this._movePolicy(account);
-    if (!policy || this._effectiveIncompatible(requestInfo).incompatible) return legacy;
-    const origin = this._chatProvider(requestInfo);
-    const family = accountFamily(account);
-    if (family === origin || !policy.edited.has(`${origin}>${family}`) || policy.cells[origin]?.[family] !== 'anytime') return legacy;
-    // Anytime: the other provider competes with the chat's own provider on score.
-    let own = Infinity;
-    for (const a of this.accounts) if (accountFamily(a) === origin) own = Math.min(own, this._legacyBasePriority(a, requestInfo));
-    return Number.isFinite(own) ? Math.min(legacy, own) : legacy;
+  /** The order in force, re-read when the terminal saves another one. */
+  _accountOrder() {
+    const raw = this.scheduler.accountOrder;
+    if (!this._accountOrderCache || this._accountOrderCache.raw !== raw) this._accountOrderCache = { raw, order: readAccountOrder(this.scheduler) };
+    return this._accountOrderCache.order;
   }
 
-  _legacyBasePriority(account, requestInfo = {}) {
-    const base = Number.isFinite(account.priority) ? account.priority : 0;
+  /** 0 for the place that comes first, 1 for the other; 0 for both without a preference. */
+  _placeRank(account) {
+    const { first } = this._accountOrder();
+    return first === 'any' || (first === 'cloud') === Boolean(account.remote) ? 0 : 1;
+  }
+
+  /** The provider's place in the order for this request: { rank, shared }. The routing mode
+   *  changes it: Balance puts every provider on one rank, Prefer <provider> puts that one
+   *  first. Move-over cells on Anytime put the chat's own provider and those providers on one
+   *  rank, the best any of them has. */
+  _providerRank(account, requestInfo = {}) {
     const mode = this.scheduler.routingMode;
-    const incompatible = this._effectiveIncompatible(requestInfo).incompatible;
-    // An incompatible session is pinned to its provider family — no mode overrides that.
-    if (incompatible) {
-      const isHome = (account.type === 'provider')
-        && (mode === 'prefer-zai' ? account.provider === 'zai'
-          : mode === 'prefer-kimi' ? account.provider === 'kimi' : true);
-      return isHome ? 0 : base;
-    }
-    // Balance: every account peers at priority 0. Accounts are ranked by score alone.
-    if (mode === 'balance') return 0;
-    // Prefer-* modes: the preferred family sits at 0, everything else at its base
-    // priority (10 for GLM, 20 for Kimi). So the preferred family is chosen first and
-    // the others only when every preferred account is unavailable (the score loop's
-    // pass-1 admits reserve accounts, so a loaded preferred account DOES give way).
-    if (mode === 'prefer-claude') {
-      return isClaudeAccount(account) ? 0 : base;
-    }
-    if (mode === 'prefer-zai') {
-      return account.provider === 'zai' ? 0 : base;
-    }
-    if (mode === 'prefer-kimi') {
-      return account.provider === 'kimi' ? 0 : base;
-    }
-    // Sticky: legacy behaviour — the 'always' policy promoted providers to 0.
-    if (account.type === 'provider'
-        && this._claudeFallbackFor(account.provider) === 'always') {
-      return 0;
-    }
-    return base;
+    if (mode === 'balance') return { rank: 0, shared: true };
+    const front = { 'prefer-claude': 'claude', 'prefer-zai': 'zai', 'prefer-kimi': 'kimi' }[mode];
+    const { providers } = this._accountOrder();
+    const rankOf = (family) => {
+      if (family === front) return 0;
+      const i = providers.indexOf(family);
+      return 1 + (i < 0 ? providers.length : i);
+    };
+    const family = accountFamily(account);
+    const alone = { rank: rankOf(family), shared: false };
+    if (this._effectiveIncompatible(requestInfo).incompatible) return alone;
+    const origin = this._chatProvider(requestInfo);
+    const policy = this._movePolicy(account);
+    const anytime = (to) => to !== origin && (policy?.edited.has(`${origin}>${to}`)
+      ? policy.cells[origin]?.[to] === 'anytime'
+      : mode === 'sticky' && (to === 'zai' || to === 'kimi') && this._claudeFallbackFor(to) === 'always');
+    if (family !== origin && !anytime(family)) return alone;
+    const partners = providers.filter(p => anytime(p) && this.accounts.some(a => a.enabled !== false && accountFamily(a) === p));
+    return partners.length ? { rank: Math.min(rankOf(origin), ...partners.map(rankOf)), shared: true } : alone;
   }
 
   setProviderRoutingMode(mode) {
@@ -5397,12 +5440,12 @@ export class AccountManager {
     };
   }
 
-  /** Claude→provider policy for ONE provider. Falls back to the legacy global policy when
-   *  unset, so an existing config keeps its exact behavior on upgrade. */
+  /** Claude→provider policy for ONE provider. Unset follows the legacy global policy, except
+   *  that GLM is in the default account order and so takes chats by default (unsetFallback). */
   _claudeFallbackFor(providerKey) {
     const per = this.scheduler.providers?.[providerKey]?.claudeFallback;
     const valid = new Set(['never', 'when-exhausted', 'always']);
-    return valid.has(per) ? per : this._crossProviderFallbackPolicy();
+    return valid.has(per) ? per : unsetFallback(providerKey, this._crossProviderFallbackPolicy());
   }
 
   /** Peak settings setter (TUI + config writes). Validates, spread-preserves sibling
@@ -5557,7 +5600,7 @@ export class AccountManager {
     if (table) {
       const refused = this._effectiveIncompatible(requestInfo);
       const unknownHome = refused.incompatible && !refused.homeProvider && account.type === 'provider';
-      const decision = this._moveDecision(table, family, requestInfo);
+      const decision = this._moveDecision(table, account, requestInfo);
       if (decision === 'deny' && !unknownHome) {
         // A table refusal is about this chat, never the row: a linked pool must not cool it.
         // A pool that named the chat's provider reads 'table' (this chat, this time); an older
@@ -5685,29 +5728,40 @@ export class AccountManager {
     try { return run(); } finally { this._moveScan = previous; }
   }
 
-  /** What an edited table says about moving this chat to `family`: 'legacy' when the cell
+  /** What an edited table says about moving this chat to `account`: 'legacy' when the cell
    *  is not edited (the mode and keys decide, through their own code), else 'allow' or
    *  'deny'. Inside one provider the table says nothing. */
-  _moveDecision(table, family, ri) {
+  _moveDecision(table, account, ri) {
+    const family = accountFamily(account);
     const scan = this._moveScan?.ri === ri ? this._moveScan : null;
     const origin = scan?.origin ?? this._chatProvider(ri);
     if (origin === family || !table.edited.has(`${origin}>${family}`)) return 'legacy';
-    return this._moveAllowed(table, family, ri, scan, origin) ? 'allow' : 'deny';
+    return this._moveAllowed(table, account, ri, scan, origin) ? 'allow' : 'deny';
   }
 
   /** The cell's answer for a chat of `origin`, a different provider; `scan` is the selection
    *  this question belongs to, or null outside one. Asked by _moveDecision only. */
-  _moveAllowed(table, family, ri, scan, origin) {
-    const cell = cellOf(table.cells, origin, family);
+  _moveAllowed(table, account, ri, scan, origin) {
+    const cell = cellOf(table.cells, origin, accountFamily(account));
     if (cell !== 'when-out') return cell === 'anytime';
     if (!scan || scan.checking) return true; // shape-only queries outside selection
-    if (scan.room == null) {
+    // The table is about chats that move. A chat no provider has served yet is placed by the
+    // account order. A cloud row is still checked: the serving pool checks it again.
+    if (!account.remote && ri.pinAccount == null && !this._chatStarted(ri)) return true;
+    // A chat already warm on this account is not moving: the cell does not send it back.
+    if (this._warmOn(account, ri)) return true;
+    // "Out" is judged where the order would look first: local GLM comes before cloud Claude
+    // when local accounts come first, so only local Claude has to be out for it.
+    const place = this._placeRank(account);
+    scan.room ??= [];
+    if (scan.room[place] == null) {
       scan.checking = true;
       try {
         // A linked pin names a destination, not the complete inventory of its
         // origin. Check that inventory without permitting a different pin.
         const probe = ri.pinAccount == null ? ri : { ...ri, pinAccount: null, pinSetActive: null, queueAdmitted: true };
-        scan.room = this.accounts.some(a => accountFamily(a) === origin && !scan.excluded.has(a.index)
+        scan.room[place] = this.accounts.some(a => accountFamily(a) === origin && !scan.excluded.has(a.index)
+          && this._placeRank(a) <= place
           && !(ri.pinAccount != null && a.remote)
           && this._matchesRequest(a, ri.profile || 'claude', probe)
           && !this._recentlyRefusedBusy(a, scan.now)
@@ -5718,7 +5772,7 @@ export class AccountManager {
             model: this._availabilityModel(a, ri), now: scan.now }));
       } finally { scan.checking = false; }
     }
-    return !scan.room;
+    return !scan.room[place];
   }
 
   rememberMessageRoute(id, provider, model) {
@@ -6345,10 +6399,33 @@ export class AccountManager {
   /** Does `account` hold this conversation's WARM Claude cache — it served the last
    *  turn, within the cache window? (The sticky busy wait is only worth it then.) */
   holdsWarmConversation(account, requestInfo = {}) {
-    if (!isClaudeAccount(account)) return false;
+    return isClaudeAccount(account) && this._servedRecentlyOn(account, requestInfo);
+  }
+
+  /** The same for an account of any provider: it served this chat's last turn, within the
+   *  cache window. */
+  _servedRecentlyOn(account, requestInfo = {}) {
     const key = this._affinityKey(requestInfo);
-    if (!key || this.conversationLastAccount.get(key) !== account.name) return false;
+    return Boolean(key) && this.conversationLastAccount.get(key) === account.name && this._servedRecently(key);
+  }
+
+  /** The same, counting accounts that share the last one's cache (GLM accounts do). */
+  _warmOn(account, requestInfo = {}) {
+    const key = this._affinityKey(requestInfo);
+    const last = key && this.conversationLastAccount.get(key);
+    if (!last || !this._servedRecently(key)) return false;
+    return last === account.name || Boolean(sharesProviderCache(this.accounts.find(a => a.name === last), account));
+  }
+
+  _servedRecently(key) {
     return Date.now() - (this.conversationLastServedAt.get(key) || 0) <= this._cacheAffinityWindowMs();
+  }
+
+  /** Is this chat's cache on `account` still worth keeping it there against the account order?
+   *  The affinity bonus alone never ages: a chat idle past the cache window is placed anew. */
+  _holdsLiveCache(account, requestInfo, criticalUnlock = null, holderName = undefined) {
+    if (this._cacheAffinity(account, requestInfo, criticalUnlock, holderName) <= 0) return false;
+    return requestInfo.retrySameAccountName === account.name || this._servedRecently(this._affinityKey(requestInfo));
   }
 
   /** Does sticky mode's own binding decide for this request? It binds a TERMINAL, so a
@@ -6685,7 +6762,9 @@ export class AccountManager {
     }
     const gate = this._affinityRelease(last, unlock);
     if (gate) return `released:${gate}`;
-    if (this._effectivePriority(last, requestInfo, now) > this._effectivePriority(best, requestInfo, now)) return 'released:priority-tier';
+    // The order moves a chat only off an account that no longer holds its cache, or one in peak hours.
+    if (this._effectivePriority(last, requestInfo, now) > this._effectivePriority(best, requestInfo, now)
+      && (!this._holdsLiveCache(last, requestInfo, unlock, holder) || this._peakTier(last, now) > this._peakTier(best, now))) return 'released:priority-tier';
     // The warm hold was live and only its in-flight ceiling let go (recorded at the ceiling check).
     const wc = requestInfo.warmHoldCeiling;
     if (wc && wc.holder === lastName && !asHolder) return `released:hold-ceiling(inflight=${wc.n}/${wc.m})`;
@@ -9725,7 +9804,6 @@ export class AccountManager {
         this.addAccount({
           name: internalName, type: ra.type === 'oauth' ? 'oauth' : (ra.type === 'provider' ? 'provider' : ra.type),
           provider: ra.provider, profiles: ra.type === 'provider' ? ['all'] : ['claude', 'all'],
-          priority: ra.provider === 'codex' ? 30 : undefined,
           configSourced: true, runtime: false,
         });
         a = this.accounts[this.accounts.length - 1];

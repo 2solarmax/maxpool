@@ -121,13 +121,13 @@ test('direct: continued turns of interleaved chats go to the account that holds 
 });
 
 /** An edge pool linked to a cloud pool in its own thread; no accounts of its own unless named. */
-async function linked(upPort, { mode, perPerson, owned = [], own = [], hold = true }) {
+async function linked(upPort, { mode, perPerson, owned = [], own = [], hold = true, order }) {
   const cloud = new Worker(new URL('./thread-cloud-worker.js', import.meta.url), {
     workerData: { accounts: NAMES.map(oauth), upstream: `http://127.0.0.1:${upPort}`, perPerson: { enabled: perPerson }, owned },
   });
   clouds.push(cloud);
   const [cloudPort] = await once(cloud, 'message');
-  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode, ...(hold ? {} : { claudeWarmHold: false, cacheAffinityBonus: 0 }) });
+  const am = new AccountManager(own.map(oauth), 0.9, { routingMode: mode, ...(order ? { accountOrder: order } : {}), ...(hold ? {} : { claudeWarmHold: false, cacheAffinityBonus: 0 }) });
   const link = new PoolLink({ name: 'team', url: `http://127.0.0.1:${cloudPort}`, key: 'mp-max' });
   await link.poll();
   am.setPoolLinks([link]);
@@ -167,7 +167,8 @@ test('sticky, no terminal id: a chat stays on the account that holds its thread'
 
 test('sticky, no terminal id, own accounts beside a linked pool: no continued turn is refused', { timeout: 30_000 }, async () => {
   const up = await anthropic();
-  const p = await linked(up.port, { ...cloudDecides, hold: true, own: ['m1', 'm2'] });
+  // No preference between local and cloud, so both pools get chats.
+  const p = await linked(up.port, { ...cloudDecides, hold: true, own: ['m1', 'm2'], order: { version: 1, first: 'any', providers: ['claude', 'codex', 'zai', 'kimi'] } });
   try {
     assert.deepEqual(await playChats(p.port), []);
     const logins = new Set(up.calls.map(c => c.login));

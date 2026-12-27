@@ -300,7 +300,7 @@ test('each settings action saves exactly what it changed', async t => {
   t.after(() => { if (override !== undefined) process.env.MAXPOOL_STICKY_BUSY_BUDGET_MS = override; });
   const zai = { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'fixture', upstream: 'http://127.0.0.1:9' };
   const scheduler = { routingMode: 'sticky', weeklyAwareScoring: true, stickyBusyBudgetMs: 60000,
-    providers: { zai: { peakWindows: [{ days: [1], startMin: 540, endMin: 600 }], peakCap: 1, peakDepreference: true } } };
+    providers: { zai: { claudeFallback: 'never', peakWindows: [{ days: [1], startMin: 540, endMin: 600 }], peakCap: 1, peakDepreference: true } } };
   // From the routing screen, by key; automatic updates by their own action.
   const cases = [
     ['a mode', tui => chooseMode(tui, 'balance'), { scheduler: { routingMode: 'balance' }, clearMoveTable: true }],
@@ -325,7 +325,7 @@ test('each settings action saves exactly what it changed', async t => {
   }
   // A cell change asks first: nothing is saved before the answer.
   const saves = [];
-  const am = new AccountManager([zai], 0.9, { routingMode: 'sticky' });
+  const am = new AccountManager([zai], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   const tui = new TUI({ accountManager: am, config: { scheduler: {} }, saveConfig: async (_c, _a, settings) => { saves.push(settings); } });
   tui._addLog = () => {};
   press(tui, 'm', 'g', 'enter', 'down', 'enter');

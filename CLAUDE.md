@@ -44,6 +44,11 @@ Five named modes replace the old opaque `crossProviderFallbackPolicy`:
 | `prefer-kimi` | Kimi first; others overflow. |
 | `sticky` | Session stays on the account it started on. The only mode where the per-provider `claudeFallback` knob matters. |
 
+Which account a NEW chat gets comes from the user's own account order (`scheduler.accountOrder`,
+`src/account-order.js`; default local before cloud, then Claude, ChatGPT, GLM, Kimi). A mode changes
+only the provider part of it. Every provider can continue a chat another one started: never write
+that GLM or Claude "cannot continue" the other's chat (`docs/CONTEXT.md`, 2026-12-26).
+
 TUI: `m` on the normal screen opens the routing screen; `f` does nothing there. On the
 routing screen `m` or `f` opens the list of these modes: up/down chooses, Enter applies (it asks
 y/n first when the mode would replace an edited table or a new install's default table), Esc goes

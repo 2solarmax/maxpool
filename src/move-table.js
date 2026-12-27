@@ -1,8 +1,9 @@
 // The move-over table: where a chat may go when its provider runs out (routing-settings
 // design, sections 3.1, 3.4, 8.2 and 10.1). One cell per ordered pair of providers:
 //   never     the chat waits for its own provider, even if another provider is idle
-//   when-out  the chat moves only when no account of its own provider can take it now
-//   anytime   the chat may move on any turn, when the order of choice prefers it
+//   when-out  the chat moves only when no account of its own provider can take it now; with
+//             local accounts first, a move to a local account needs only the local ones out
+//   anytime   the chat may move on any turn: the two providers share one place in the order
 //
 // NOTHING CHANGES UNTIL A CELL IS EDITED. An install without `scheduler.moveTable` is routed
 // exactly as before: the mode and the keys g, k and o decide, through the code that has
@@ -59,8 +60,8 @@ export function presetMoveTable(mode, g = 'never', k = 'never', o = undefined) {
 
 /** The table design 10.1 chose for a NEW install: Claude → GLM and Claude → Kimi When out,
  *  GLM ↔ Kimi and ChatGPT → GLM and Kimi Never, every other cell as the shipped sticky
- *  default has it. New installs only: an install that existed before this release keeps
- *  every value including the ones it never set (8.1). */
+ *  default has it. New installs only: an install that existed before that release keeps the
+ *  values it had (8.1), except an unset Claude → GLM (unsetFallback). */
 export function newInstallMoveTable() {
   const cells = presetMoveTable('sticky');
   cells.claude.zai = W;
@@ -116,10 +117,18 @@ function resolvedMode(scheduler) {
   return legacy === 'always' ? 'balance' : legacy === 'when-exhausted' ? 'prefer-claude' : 'sticky';
 }
 
+/** What an unset `g` or `k` means: the legacy cross-provider policy, except that a legacy
+ *  Never, which every config was created with, reads as When out for GLM. GLM is the third
+ *  provider of the default account order (owner 2026-12-26), so it has to be reachable
+ *  without a setting; Never set for GLM itself still holds. */
+export function unsetFallback(provider, legacyPolicy) {
+  return provider === 'zai' && legacyPolicy === 'never' ? 'when-exhausted' : legacyPolicy;
+}
+
 const isFallback = (v) => v === 'never' || v === 'when-exhausted' || v === 'always';
 
 /** The values of the keys g, k and o as the router reads them. An unset `g` or `k`
- *  inherits the legacy cross-provider policy; an unset `o` is 'cross-provider'. */
+ *  follows unsetFallback(); an unset `o` is 'cross-provider'. */
 function legacyKeys(scheduler) {
   // The router's defaults carry crossProviderFallbackPolicy 'never', so a raw scheduler that
   // does not spell it out reads as Never; only another value reads as when-exhausted.
@@ -127,7 +136,7 @@ function legacyKeys(scheduler) {
   const policy = legacy === undefined || legacy === 'never' ? 'never' : legacy === 'always' ? 'always' : 'when-exhausted';
   const per = (p) => {
     const v = scheduler?.providers?.[p]?.claudeFallback;
-    return isFallback(v) ? v : policy;
+    return isFallback(v) ? v : unsetFallback(p, policy);
   };
   const codex = scheduler?.providers?.codex?.sessionRouting ?? scheduler?.sessionRouting;
   return { g: per('zai'), k: per('kimi'), o: codex === 'same-provider' ? 'same-provider' : 'cross-provider' };

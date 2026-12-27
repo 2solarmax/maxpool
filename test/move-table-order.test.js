@@ -122,9 +122,9 @@ test('parity: with no table saved, all 765 recorded decisions are unchanged', ()
 
 test('the order switches are off unless set: an install that never set them reads false', () => {
   const am = new AccountManager([oauth('a1')], 0.9, {});
-  for (const k of ['orderedChoice', 'localFirst', 'wideBusyWait']) assert.notEqual(am.scheduler[k], true, `${k} is off by default`);
+  for (const k of ['orderedChoice', 'wideBusyWait']) assert.notEqual(am.scheduler[k], true, `${k} is off by default`);
   const s = am.routingSettings();
-  for (const k of ['orderedChoice', 'localFirst', 'wideBusyWait']) assert.equal(s[k]?.value, false, `${k} reports off`);
+  for (const k of ['orderedChoice', 'wideBusyWait']) assert.equal(s[k]?.value, false, `${k} reports off`);
 });
 
 test('an equal table is not applied: the legacy router decides, decision for decision', () => {
@@ -215,21 +215,6 @@ test('ordered choice on and no table: a legacy install keeps its picks', () => {
   };
   assert.equal(run({ routingMode: 'balance', orderedChoice: true }), run({ routingMode: 'balance' }));
   assert.equal(run({ routingMode: 'prefer-zai', orderedChoice: true }), run({ routingMode: 'prefer-zai' }));
-});
-
-test('Mac before cloud on: a local account beats a cloud copy of the same provider and tier', () => {
-  const remote = { link: { name: 'team', status: null } };
-  const cloud = oauth('c1', { remote, remoteLinkUsable: true, accountUuid: 'U-cloud' });
-  cloud.remote.link.lastOkAt = Date.now();
-  const am = new AccountManager([oauth('a1'), cloud], 0.9, { routingMode: 'balance' });
-  ready(am);
-  const off = turn(am, { sessionKey: 'x', affinityKey: 'x:h' });
-  am.scheduler.localFirst = true;
-  const on = turn(am, { sessionKey: 'y', affinityKey: 'y:h' });
-  assert.equal(on, 'claude');
-  assert.equal(am.accounts[0].inFlight + am.accounts[1].inFlight, 0);
-  assert.ok(['claude'].includes(off));
-  assert.equal(am.accounts[1].inFlight, 0);
 });
 
 // ── 4. the pin ─────────────────────────────────────────────────────────────────
@@ -389,7 +374,7 @@ test('a cloud pin refused by the cloud\'s table is refused per chat (table), nev
 });
 
 test('the order steps never pull a chat off its warm holder or home', () => {
-  const am = new AccountManager([oauth('a1'), oauth('a2')], 0.9, { routingMode: 'balance', localFirst: true, orderedChoice: true });
+  const am = new AccountManager([oauth('a1'), oauth('a2')], 0.9, { routingMode: 'balance', orderedChoice: true });
   ready(am);
   const first = turn(am);
   const held = am.conversationLastAccount.get('chat:h');
@@ -524,7 +509,9 @@ test('a new-install cloud with its DEFAULT table: the status says sticky with th
 test('the writer and the reader agree: "custom" exactly when the pool\'s router applies an edited table', () => {
   for (const [scheduler, want] of [
     [{ routingMode: 'sticky' }, false],
-    [{ routingMode: 'sticky', moveTable: { version: 1, from: 'sticky', cells: presetMoveTable('sticky') } }, false],
+    [{ routingMode: 'sticky', moveTable: { version: 1, from: 'sticky', cells: presetMoveTable('sticky', 'when-exhausted') } }, false],
+    // Never saved for GLM is an edit: an unset key reads When out.
+    [{ routingMode: 'sticky', moveTable: { version: 1, from: 'sticky', cells: presetMoveTable('sticky') } }, true],
     [{ routingMode: 'sticky', moveTableDefaults: 1, moveTable: { version: 1, from: 'sticky', cells: newInstallMoveTable().cells } }, false],
     [{ routingMode: 'sticky', moveTableDefaults: 1 }, true],
     // A new install that replaced its default table with a preset: no table saved, yet it has departed from its start.

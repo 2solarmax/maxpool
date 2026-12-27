@@ -46,7 +46,7 @@ test('throttled cools every cloud row of that link at once and moves to a local 
   const { am, port, cleanup } = await bootLink(remote, { enabled: false }, { localAccounts: [local], upstreamHandler });
   const localRow = am.accounts.find(a => a.name === 'local');
   try {
-    localRow.activeWeight = 500;   // the cloud rows are the natural pick
+    am.scheduler.accountOrder = { version: 1, first: 'cloud', providers: ['claude', 'codex', 'zai', 'kimi'] };   // the cloud rows are the natural pick
     const r = await postTurn(port, bigBody(2_000, true));
     assert.equal(r.status, 200, r.text.slice(0, 200));
     assert.equal(remote.hits.length, 1, `one refusal, then off the link: ${remote.hits.join(', ')}`);
