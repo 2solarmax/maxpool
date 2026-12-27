@@ -285,8 +285,10 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       const events = upstream.ok && streaming;
       const headers = codexResponseHeaders(upstream, events);
       const buffer = events ? null : await boundedBody(upstream, controller);
-      if (held && !upstream.ok && linkCannotServe(upstream.status, withJsonBody(buffer))) {
-        held.reply = { status: upstream.status, headers, buffer };
+      const refusal = held && !upstream.ok && withJsonBody(buffer);
+      if (refusal && linkCannotServe(upstream.status, refusal)) {
+        // A limit or an unknown model is an answer for the client; a broken link is not.
+        held.reply = { status: upstream.status, headers, buffer, answers: upstream.status !== 401 && shouldRetry(upstream.status, refusal) };
         return upstream.status;
       }
       hooks.onRequestFirstByte?.(reqId);
@@ -383,6 +385,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
             const held = {};
             const status = await toCloud(cloud, held);
             if (!held.reply) return status;
+            if (draining) return handoff(res);
             cloud = null;
             cloudRefusal = held.reply;
           }
@@ -400,9 +403,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
             continue;
           }
           if (ctx.service) ctx.service.denied ||= capacityDenial(manager.nextRetryForRequest?.(info, excluded));
-          // The pool's own limit says when to come back; its other failures matter only when
-          // there is no local account to speak for.
-          if (cloudRefusal && (cloudRefusal.status === 429 || !localCandidates().length)) {
+          if (cloudRefusal && (cloudRefusal.answers || !localCandidates().length)) {
             if (!cloudRefusal.buffer) return routeError(res, 502, 'codex_link_error', 'The linked pool could not complete the Codex request.');
             res.writeHead(cloudRefusal.status, cloudRefusal.headers);
             res.end(cloudRefusal.buffer);

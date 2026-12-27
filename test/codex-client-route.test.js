@@ -615,7 +615,8 @@ test('a local refusal sends a new Codex chat to the linked pool; a refusal there
 
 test('a linked pool that is gone, broken or without Codex does not cost a new chat its local reset or answer', async t => {
   const failed = (status, code) => () => new Response(JSON.stringify({ error: { code, message: 'no' } }), { status, headers: { 'content-type': 'application/json' } });
-  for (const [name, upstream, resets, status] of [['gone', null, 1, 200], ['broken', failed(503, 'overloaded'), 1, 200], ['no reset left', failed(503, 'overloaded'), 0, 429], ['bad request', failed(400, 'invalid_request'), 1, 400]]) {
+  for (const [name, upstream, resets, status] of [['gone', null, 1, 200], ['broken', failed(503, 'overloaded'), 1, 200], ['no reset left', failed(503, 'overloaded'), 0, 429], ['bad request', failed(400, 'invalid_request'), 1, 400],
+    ['unknown model', failed(400, 'model_not_supported'), 0, 400], ['gone, no local account', null, 0, 502]]) {
     const cloud = await createFixture(t, { accounts: [native('a')], upstream: upstream || (() => streamed()) });
     let spent = 0;
     const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => (mac.calls.length === 1 ? refusal(429) : streamed()),
@@ -629,9 +630,12 @@ test('a linked pool that is gone, broken or without Codex does not cost a new ch
     mac.am.accounts[0].autoRedeemReset = true;
     mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
     if (!upstream) { cloud.server.closeAllConnections(); cloud.server.close(); }
+    if (status === 502) mac.am.accounts[0].enabled = false;
     const served = await response(mac.url, body, { 'thread-id': name, 'x-client-request-id': name }); const text = await served.text();
     assert.equal(served.status, status, `${name}: ${text}`);
     assert.equal(spent, status === 200 ? 1 : 0, name);
     if (status === 429) assert.match(text, /No eligible local Codex account/);
+    if (name === 'unknown model') assert.match(text, /model_not_supported/);
+    if (status === 502) assert.match(text, /codex_link_error/);
   }
 });
