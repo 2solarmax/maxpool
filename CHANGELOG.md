@@ -5,6 +5,35 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.164] - 2026-12-27
+
+### Added
+
+- Give the app its own icon
+- Each user sets the account order; local accounts first by default
+
+### Changed
+
+- Declare require in the slow-connect helper for lint
+- Build on GitHub's Intel Macs, arm64 ones are not being assigned
+- The When out cases of the account order run on the table itself
+
+### Documentation
+
+- Say how to rebuild the icon from its drawing
+- Record the gate's longer first-address wait
+
+### Fixed
+
+- A slow connection is no longer dropped after 250 ms and retried
+- Wait 2.5 s per address, so a heartbeat survives a network with silent IPv6
+- Do not take an overloaded Mac for a lost Wi-Fi
+- A chat idle past the cache window follows the account order again
+- A chat stays where the order placed it; a terminal's new chats follow the order
+- A warm chat is compared without the local/cloud place
+- A warm chat stays when its terminal's own account runs out
+- A turn beside its terminal's account is no migration and never re-homes it
+
 ## [1.24.163] - 2026-12-26
 
 ### Changed
