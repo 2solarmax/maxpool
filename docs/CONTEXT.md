@@ -47,7 +47,7 @@ all clients.
   Claude → GLM Never does not keep it off GLM. One that Claude has been
   serving stays a Claude chat. Its list holds in every routing mode, and Anytime cells do not level it.
 - Codex keeps its own route, ChatGPT only. A new conversation that no local account can take goes to
-  the linked pool; a banked reset is spent only if that pool refuses it too. The link's id is then its
+  the first linked pool by name; a banked reset is spent only if that pool refuses it too. The link's id is then its
   remembered owner, so it never changes pool, and a failed status poll does not refuse its turns. A linked turn is never passed on again.
 - With GLM or Kimi ranked above Claude, a shipped `When out` cell asks whether Claude has room before a
   chat that Claude served moves there: the order alone no longer keeps it off that provider.

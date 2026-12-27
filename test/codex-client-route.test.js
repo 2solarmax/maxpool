@@ -567,6 +567,18 @@ test('a new Codex chat takes a local account first, then the linked pool, and st
   assert.equal(mac.calls.length, 1);
 });
 
+test('with two linked pools a new Codex chat takes the first by name, and the same one next time', async t => {
+  const beta = await createFixture(t, { upstream: () => streamed() });
+  const alpha = await createFixture(t, { upstream: () => streamed() });
+  const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => refusal(429) });
+  mac.am.poolLinks = ['beta', 'alpha'].map(name => ({ name, key: 'team-key', url: new URL((name === 'beta' ? beta : alpha).url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }));
+  for (const thread of ['one', 'two']) {
+    const r = await response(mac.url, body, { 'thread-id': thread, 'x-client-request-id': thread }); await r.text();
+    assert.equal(r.status, 200);
+  }
+  assert.deepEqual([mac.calls.length, alpha.calls.length, beta.calls.length], [1, 2, 0], 'the local account rests after its 429');
+});
+
 test('a banked reset is spent for a new Codex chat only after the linked pool refused it too', async t => {
   const order = [];
   const cloud = await createFixture(t, { accounts: [native('a')], upstream() { order.push('cloud'); return refusal(429); } });
@@ -599,4 +611,27 @@ test('a local refusal sends a new Codex chat to the linked pool; a refusal there
   const again = await response(mac.url); await again.text();
   assert.equal(again.status, 429);
   assert.equal(mac.calls.length, 1, 'the local account is still resting and got nothing back');
+});
+
+test('a linked pool that is gone, broken or without Codex does not cost a new chat its local reset or answer', async t => {
+  const failed = (status, code) => () => new Response(JSON.stringify({ error: { code, message: 'no' } }), { status, headers: { 'content-type': 'application/json' } });
+  for (const [name, upstream, resets, status] of [['gone', null, 1, 200], ['broken', failed(503, 'overloaded'), 1, 200], ['no reset left', failed(503, 'overloaded'), 0, 429], ['bad request', failed(400, 'invalid_request'), 1, 400]]) {
+    const cloud = await createFixture(t, { accounts: [native('a')], upstream: upstream || (() => streamed()) });
+    let spent = 0;
+    const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => (mac.calls.length === 1 ? refusal(429) : streamed()),
+      hooks: { redeemCodexForRequest() {
+        if (!resets) return { redeemed: false };
+        spent++;
+        Object.assign(mac.am.accounts[0], { rateLimitedUntil: null, cooldownUntil: null, status: 'active' });
+        mac.am.applyCodexUsageData(0, { sevenDay: { utilization: 0, resetAt: Date.now() + 3600000 }, modelBuckets: [] });
+        return { redeemed: true, accountName: 'mine' };
+      } } });
+    mac.am.accounts[0].autoRedeemReset = true;
+    mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
+    if (!upstream) { cloud.server.closeAllConnections(); cloud.server.close(); }
+    const served = await response(mac.url, body, { 'thread-id': name, 'x-client-request-id': name }); const text = await served.text();
+    assert.equal(served.status, status, `${name}: ${text}`);
+    assert.equal(spent, status === 200 ? 1 : 0, name);
+    if (status === 429) assert.match(text, /No eligible local Codex account/);
+  }
 });
