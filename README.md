@@ -217,7 +217,7 @@ Routing changes do not move requests already in flight.
 - An account at its in-flight limit, its pause point or its usage cap has no room; the next one on the list takes the chat.
 - A chat under way stays on its account while that account can take it. The order decides again when it cannot.
 - **Balance all** ignores the provider order, and **Prefer Claude / GLM / Kimi** puts that provider first. Local and cloud keep their order in every mode.
-- The table on the routing screen still decides where a chat may go at all. **Never** bars a provider wherever the order puts it. **When out** looks at the chat's own provider in the place the order reaches first: with local accounts first, a Claude chat goes to a local GLM account once the local Claude accounts are out, even if a cloud Claude account has room.
+- The table on the routing screen still decides where a chat may go at all. **Never** bars a provider wherever the order puts it. **When out** is about a chat under way: a new one starts on the first account in the order, so with GLM above Claude new Claude Code chats start on GLM. It looks at the chat's own provider in the place the order reaches first: with local accounts first, a Claude chat goes to a local GLM account once the local Claude accounts are out, even if a cloud Claude account has room.
 - A provider in its peak hours goes behind every other account.
 - Only accounts the request may use are considered: a session without `x-maxpool-profile: all` does not use GLM or Kimi.
 - Claude chats use GLM unless you set Claude → GLM to Never. Kimi needs Claude → Kimi set to When out or Anytime, except on an install created since v1.24.157, where it already is.

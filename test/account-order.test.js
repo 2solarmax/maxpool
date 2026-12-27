@@ -226,6 +226,18 @@ test('a chat served beside its terminal\'s account does not become the terminal\
   assert.equal(turn(am, 'three', terminal), 'L-claude', 'and the chat warm there is not re-sent');
 });
 
+test('a terminal whose own account runs out does not take along a chat that is warm on another one', () => {
+  const am = pool({ routingMode: 'sticky' }, { locals: ['claude', 'codex'], clouds: ['claude'] });
+  const terminal = { sessionKey: 'T' };
+  pause(am, 'L-claude'); pause(am, 'L-codex');
+  assert.equal(turn(am, 'one', terminal), 'C-claude');
+  for (const name of ['L-claude', 'L-codex']) Object.assign(am.accounts.find(a => a.name === name).quota, quota('claude', 0.2));
+  assert.equal(turn(am, 'two', terminal), 'L-claude');
+  pause(am, 'L-claude');
+  assert.equal(turn(am, 'one', terminal), 'C-claude', 'still warm in the cloud');
+  assert.equal(turn(am, 'three', terminal), 'L-codex', 'a new chat follows the order');
+});
+
 test('after a restart a chat already under way is held to its When out cell, a new one is placed by the order', () => {
   for (const [record, want] of [[[], 'L-zai'], [[['chat:h', 'claude']], 'L-claude']]) {
     const am = pool({ ...TABLE, accountOrder: order('local', ['zai', 'claude', 'codex', 'kimi']) });

@@ -194,7 +194,7 @@ export function controlLines(ctx) {
 export function cellChoiceLines(pair, current, pick) {
   const out = [` ${bold(`${PROVIDER_LABEL[pair.from]} → ${PROVIDER_LABEL[pair.to]}`)}  ${dim('up/down choose · Enter next · Esc cancel')}`];
   CELL_VALUES.forEach((v, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${CELL_LABEL[v]}${v === current ? dim('  (in force)') : ''}`));
-  out.push(...wrap('Never: waits for its own provider. When out: moves only when its own provider is out (its local accounts, for a move to a local account, when local comes first). Anytime: may move on any turn.'));
+  out.push(...wrap('Never: waits for its own provider. When out: a chat under way moves only when its own provider is out (its local accounts, for a move to a local account, when local comes first). Anytime: may move on any turn.'));
   return out;
 }
 

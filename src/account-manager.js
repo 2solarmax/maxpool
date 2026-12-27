@@ -4085,7 +4085,7 @@ export class AccountManager {
     const terminalBound = isStickyMode
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
-    const beside = terminalBound && this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now);
+    const beside = isStickyMode && requestInfo.sessionKey && this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now);
     requestInfo._besideBinding = beside?.name ?? null;   // acquireAccount: this turn does not re-home the terminal
     const bound = beside || terminalBound;
     // A chat leaving an account it is warm on is compared without the local/cloud place.
@@ -4481,9 +4481,13 @@ export class AccountManager {
   _warmElsewhere(bound, profile, excludedIndexes, requestInfo, now) {
     if (this.identityHealth?.degraded || !requestInfo.affinityKey) return null;   // no per-chat key
     const name = this.conversationLastAccount.get(requestInfo.affinityKey);
-    if (!name || name === bound.name || !this._servedRecently(requestInfo.affinityKey)) return null;
+    if (!name || name === bound?.name || !this._servedRecently(requestInfo.affinityKey)) return null;
     const holder = this._eligibleBoundAccount(name, profile, excludedIndexes, { allowWeeklyReserve: true, now }, requestInfo);
-    if (!holder || (accountFamily(holder) === accountFamily(bound) && Boolean(holder.remote) === Boolean(bound.remote))) return null;
+    if (!holder) return null;
+    // The terminal has no account of its own now (it is out): the chat keeps its warm one, up
+    // to the in-flight ceiling of every other hold.
+    if (!bound) return (holder.inFlight || 0) < this._warmHoldMaxInFlight(holder, null) ? holder : null;
+    if (accountFamily(holder) === accountFamily(bound) && Boolean(holder.remote) === Boolean(bound.remote)) return null;
     return this._peakTier(holder, now) > this._peakTier(bound, now) ? null : holder;
   }
 
