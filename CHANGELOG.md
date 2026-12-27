@@ -5,6 +5,25 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.165] - 2026-12-27
+
+### Added
+
+- Z Code gets GLM first; the provider list follows the client that asks
+- A new Codex chat falls back to the linked pool; Claude stays, last, for Z Code
+
+### Changed
+
+- An idle Claude chat asks whether Claude has room
+
+### Fixed
+
+- The linked pool refuses before a reset is spent; Z Code's list holds in every mode
+- A linked pool that cannot serve does not cost a new chat its local reset
+- An unknown model is answered as such after both pools refused it
+- The local account's own answer is kept when the linked pool cannot serve
+- A linked pool failing with a non-JSON body is held too; screen and README texts match the order
+
 ## [1.24.164] - 2026-12-27
 
 ### Added
