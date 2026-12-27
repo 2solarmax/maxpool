@@ -42,7 +42,7 @@ const WINDOW_ADVANCE_EPSILON_MS = 60_000;
 import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
 import { readMoveTable, cellOf, cellsFor, sameCells, sessionThresholdOf, unsetFallback } from './move-table.js';
-import { readAccountOrder } from './account-order.js';
+import { providersFor, readAccountOrder } from './account-order.js';
 import { readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
@@ -1487,8 +1487,9 @@ export class AccountManager {
     const weight = Math.max(1, Number(requestInfo.weight) || 1);
     const upstreamThrottleProbe = isClaudeAccount(account) && !account.remote && this._claimUpstreamThrottleProbe();
     // A turn served beside the terminal's account (its chat is warm there) does not re-home the
-    // terminal: the next new chat would drag the terminal's other chats along.
-    if (requestInfo.sessionKey && requestInfo._besideBinding !== account.name) {
+    // terminal: the next new chat would drag the terminal's other chats along. Nor does the
+    // account it moves on to from there.
+    if (requestInfo.sessionKey && !requestInfo._besideBinding) {
       // Same clock the selection above used, so the peak-failover guard can never
       // disagree with the peak tier that caused the move (defaults to real time).
       this._bindSession(requestInfo.sessionKey, account, requestInfo.model, requestInfo.now);
@@ -1877,7 +1878,7 @@ export class AccountManager {
     try { ri?._service?.reroute?.(to.name); } catch { /* analytics only */ }
     // This attempt's pending placement (the same object the request holds) names the row.
     if (lease.ppPending && !lease.ppPending.done && lease.ppPending.account === from) lease.ppPending.account = to;
-    if (ri?.sessionKey && ri._besideBinding !== from.name && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
+    if (ri?.sessionKey && !ri._besideBinding && this.sessionBindings.has(ri.sessionKey)) this._bindSession(ri.sessionKey, to, ri.model, ri.now);
     return true;
   }
 
@@ -5343,6 +5344,7 @@ export class AccountManager {
     if (refusal.incompatible && (refusal.homeProvider === 'zai' || refusal.homeProvider === 'kimi')) return refusal.homeProvider;
     if (requestInfo.onlyProvider) return requestInfo.onlyProvider;
     if ((requestInfo.profile || '') === 'codex' || requestInfo.nativeCodexClient) return 'codex';
+    if (requestInfo.client === 'zcode') return 'zai';
     return 'claude';
   }
 
@@ -5376,6 +5378,11 @@ export class AccountManager {
     return this._accountOrderCache.order;
   }
 
+  _rankedAboveClaude(provider) {
+    const { providers } = this._accountOrder();
+    return providers.indexOf(provider) < providers.indexOf('claude');
+  }
+
   /** 0 for the place that comes first, 1 for the other; 0 for both without a preference. */
   _placeRank(account) {
     const { first } = this._accountOrder();
@@ -5390,7 +5397,7 @@ export class AccountManager {
     const mode = this.scheduler.routingMode;
     if (mode === 'balance') return { rank: 0, shared: true };
     const front = { 'prefer-claude': 'claude', 'prefer-zai': 'zai', 'prefer-kimi': 'kimi' }[mode];
-    const { providers } = this._accountOrder();
+    const providers = providersFor(this._accountOrder(), requestInfo.client);
     const rankOf = (family) => {
       if (family === front) return 0;
       const i = providers.indexOf(family);
@@ -5594,6 +5601,7 @@ export class AccountManager {
 
   _isRequestCompatible(account, profile, requestInfo = {}) {
     const family = accountFamily(account);
+    if (requestInfo.client === 'zcode' && family === 'claude' && account.type !== 'pool') return false;   // account-order.js
     const table = this._movePolicy(account);
     // An edited cell decides this move; every other move follows the mode and keys as before.
     let opened = false;
@@ -5686,7 +5694,16 @@ export class AccountManager {
       // preference; an available Claude account always wins on priority.
       if (mode === 'prefer-claude') return true;
       // Sticky: the legacy per-provider gate applies — this is the mode it was written for.
-      if (this._claudeFallbackFor(account.provider) === 'never') return false;
+      // It is about chats of other providers: a Z Code chat is GLM's own.
+      const fallback = requestInfo.client === 'zcode' && family === 'zai' ? 'always' : this._claudeFallbackFor(account.provider);
+      if (fallback === 'never') return false;
+      // When out, for a provider the user ranks above Claude: the order no longer keeps a
+      // Claude chat under way off it, so ask whether Claude has room, as an edited cell does.
+      if (fallback === 'when-exhausted' && this._rankedAboveClaude(account.provider)
+        && this._chatProvider(requestInfo) === 'claude' && this._chatStarted(requestInfo)) {
+        const scan = this._moveScan?.ri === requestInfo ? this._moveScan : null;
+        return this._moveAllowed({ cells: { claude: { [family]: 'when-out' } } }, account, requestInfo, scan, 'claude');
+      }
     }
     return true;
   }
@@ -5722,7 +5739,8 @@ export class AccountManager {
   // newly freed slots. A scan only looks at own-family candidates, so does not
   // depend on whether any cross-family destination has room.
   _withMoves(ri, excluded, now, run) {
-    if (!this._moveTable() && !this.accounts.some(a => a.remote && this._movePolicy(a))) return run();
+    if (!this._moveTable() && !this._rankedAboveClaude('zai') && !this._rankedAboveClaude('kimi')
+      && !this.accounts.some(a => a.remote && this._movePolicy(a))) return run();
     const previous = this._moveScan;
     this._moveScan = { ri, excluded, now, origin: this._chatProvider(ri) };
     try { return run(); } finally { this._moveScan = previous; }

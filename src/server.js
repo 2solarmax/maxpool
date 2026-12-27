@@ -9,7 +9,7 @@ import { ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES } from './adaptive-limit.js';
 import { CLAIM_FRESH_MS, weeklyLimitReached } from './reset-policy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
+import { clientApp, normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
 import { appendEventLog } from './event-log.js';
 import { atomicConfigUpdate } from './config.js';
 import { HOP_HEADER, nextHopCount, safeText } from './pool-link.js';
@@ -1118,6 +1118,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (!canQueueBufferedBody) {
           requestInfo.queueBlockedReason = `request body ${body.length} bytes exceeds queue.maxQueuedBodyBytes ${maxQueuedBodyBytes}`;
         }
+        requestInfo.client = clientApp(req.headers);
+        // Z Code cannot be told to send a profile, and without one a request may use Claude
+        // accounts only. Set on the headers, so a linked pool reads the same.
+        if (requestInfo.client === 'zcode' && !headerValue(req.headers, 'x-maxpool-profile')) req.headers['x-maxpool-profile'] = 'all';
         requestInfo.profile = getMaxpoolProfile(req.headers);
         if (requestInfo.profile === 'codex' || requestInfo.openAIModel) requestInfo.onlyProvider = 'codex';
         const explicitProvider = headerValue(req.headers, 'x-maxpool-provider');
@@ -6319,6 +6323,8 @@ function servedModelFor(account, requestedModel) {
 
 function mappedModel(originalModel, account) {
   if (account.model) return account.model;
+  // A GLM model asked for by name (Z Code) is what a GLM account gets; the map is for Claude names.
+  if (account.provider === 'zai' && /^glm-/i.test(String(originalModel || ''))) return originalModel;
   const map = account.modelMap || {};
   const model = String(originalModel || '').toLowerCase();
   if (model.includes('haiku')) return map.haiku || map.default || originalModel;

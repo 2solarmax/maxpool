@@ -31,6 +31,22 @@ separately in the team workspace. Shipped by 2solarmax/maxpool#85.
 
 ---
 
+## 2026-12-27 — the client that asks chooses the provider list
+
+`requestInfo.client` (`clientApp`, src/client-identity.js) is `zcode` for Z Code and null for everyone
+else; Codex keeps its own route, which is ChatGPT only. `providersFor` (src/account-order.js) gives Z
+Code GLM first, then the shared list, or the list saved for it in `scheduler.accountOrder.zcode`.
+Local against cloud is one choice for all clients.
+
+- A Z Code request with no profile header gets profile `all`, set on its headers so a linked pool reads
+  the same. Without that it could use Claude accounts only.
+- No Claude account serves Z Code: Anthropic allows subscription credentials in its own apps only, and
+  a GLM model name means nothing to Claude. No header or identity is changed to get around that.
+- A Z Code chat belongs to GLM (`_requestedProvider`), so it reads the GLM row of the move-over table,
+  and Claude → GLM Never does not keep it off GLM.
+- With GLM or Kimi ranked above Claude, `When out` asks whether Claude has room also when the cell is the
+  shipped one: the order no longer keeps a Claude chat under way off that provider.
+
 ## 2026-12-26 — the account order is each user's own setting
 
 `scheduler.accountOrder` (src/account-order.js): what comes first, local or cloud, and the order of
