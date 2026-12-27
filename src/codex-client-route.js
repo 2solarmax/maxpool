@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { nativeCodexHeaders, nativeCodexOwnerIdentity, normalizeNativeCodexModel, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexRateLimit, codexWeeklyRefusal, codexConcurrencyRefusal } from './codex-quota.js';
 import { HOP_HEADER } from './pool-link.js';
-import { PEER_BASE, LINKED_BASE, codexLinks, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
+import { PEER_BASE, LINKED_BASE, codexLinks, isCodexLinkId, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
 import { finishInference, capacityDenial, noteRoutingUsage, noteResponsesEvidence } from './routing-service-analytics.js';
 
 export const CODEX_CLIENT_BASE_PATH = '/maxpool/codex/v1';
@@ -329,6 +329,21 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       ctx.service = manager.routingService.begin({ session });
     }
     const owner = key && manager.nativeCodexOwner(key);
+    // Local ChatGPT accounts first, then the cloud's (owner 2026-12-27): a conversation that
+    // found no local account started on the linked pool, and stays there.
+    const cloud = peerCaller ? [] : codexLinks(manager);
+    const toCloud = async (to) => {
+      if (key) manager.rememberNativeCodexOwner(key, to.id);
+      const status = await relay(req, res, path, reqId, ctx, to, body, streaming);
+      if (key && !owner && status >= 400) manager.forgetNativeCodexOwner(key, to.id);
+      if (ctx.service && status) ctx.service.terminal = status < 400 ? 'completed' : 'failed';
+      return status;
+    };
+    const ownerLink = owner && cloud.find(l => l.id === owner);
+    if (ownerLink) return toCloud(ownerLink);
+    if (owner && !peerCaller && isCodexLinkId(manager, owner)) {
+      return routeError(res, 503, 'codex_link_unavailable', 'The linked pool that holds this conversation is offline.', { 'retry-after': '5' });
+    }
     if (!owner && (path === SEARCH_PATH || accountBound(req, data))) {
       return routeError(res, 409, 'previous_response_not_found', 'This Codex state has no owner in MaxPool. Start a new conversation on this route.');
     }
@@ -354,6 +369,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
         if (draining) return handoff(res);
         const lease = manager.acquireAccount(info, excluded);
         if (!lease) {
+          if (!owner && cloud.length === 1) return await toCloud(cloud[0]);
           if (owner && !manager.accounts.some(account => nativeCodexOwnerIdentity(account) === owner)) {
             return routeError(res, 409, 'conversation_owner_unavailable',
               'The owning local Codex account is no longer in the pool. Add it back to resume this conversation.');
@@ -454,7 +470,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
               // the handoff begins and freezes reservations.
               if (key) manager.forgetNativeCodexOwner(key, identity);
               excluded.add(account.index);
-              if (manager.hasAvailableRoute(info, excluded)) continue;
+              if (cloud.length === 1 || manager.hasAvailableRoute(info, excluded)) continue;
             }
             if (!draining && upstream.status === 429 && await redeemForRequest(req, res, info)) {
               if (controller.signal.aborted) return null;

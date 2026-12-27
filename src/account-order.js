@@ -6,9 +6,10 @@
 // Clients differ in the provider list only (owner 2026-12-27); local against cloud is one
 // choice for all. Claude Code and any unknown client follow `providers`. Codex has its own
 // route and can use ChatGPT accounts only, so it needs no list. Z Code follows `zcode`: GLM
-// first, then the rest as in `providers`, unless the user saved another order for it. Claude
-// is not on that list: Anthropic allows subscription accounts in its own apps only
-// (https://code.claude.com/docs/en/legal-and-compliance, read 2026-12-27).
+// first, then the rest as in `providers` with Claude last, unless the user saved another order
+// for it. Claude is last because Anthropic means subscription accounts for its own apps
+// (https://code.claude.com/docs/en/legal-and-compliance, read 2026-12-27); before this list a Z
+// Code request could use nothing else, so it is not taken away.
 //
 // The order places new chats and chats that have to move. A chat under way stays on its
 // account while that account can take it, whatever its place on the list
@@ -19,7 +20,6 @@ export const DEFAULT_ACCOUNT_ORDER = Object.freeze({
   version: ACCOUNT_ORDER_VERSION, first: 'local', providers: Object.freeze(['claude', 'codex', 'zai', 'kimi']),
 });
 
-const ZCODE_PROVIDERS = ['zai', 'codex', 'kimi'];
 const permutationOf = (list, all) => Array.isArray(list) && list.length === all.length && all.every(p => list.includes(p));
 
 /** A complete order: a known place, every provider exactly once, and the same for Z Code's
@@ -27,7 +27,7 @@ const permutationOf = (list, all) => Array.isArray(list) && list.length === all.
 export function validAccountOrder(o) {
   const all = DEFAULT_ACCOUNT_ORDER.providers;
   return Boolean(o) && typeof o === 'object' && o.version === ACCOUNT_ORDER_VERSION && ORDER_PLACES.includes(o.first)
-    && permutationOf(o.providers, all) && (o.zcode === undefined || permutationOf(o.zcode, ZCODE_PROVIDERS));
+    && permutationOf(o.providers, all) && (o.zcode === undefined || permutationOf(o.zcode, all));
 }
 
 /** The order in force: the saved one, else the default. Always a private copy. */
@@ -39,7 +39,7 @@ export function readAccountOrder(scheduler) {
 /** The provider list this client's chats follow. */
 export function providersFor(order, client) {
   if (client !== 'zcode') return order.providers;
-  return order.zcode ?? ['zai', ...order.providers.filter(p => p !== 'zai' && ZCODE_PROVIDERS.includes(p))];
+  return order.zcode ?? ['zai', ...order.providers.filter(p => p !== 'zai' && p !== 'claude'), 'claude'];
 }
 
 export function sameAccountOrder(a, b) {

@@ -43,6 +43,7 @@ import { peakWindowState, DEFAULT_PEAK_CAP } from './peak-window.js';
 import { describeRoutingSettings, readReportedSettings } from './routing-settings.js';
 import { readMoveTable, cellOf, cellsFor, sameCells, sessionThresholdOf, unsetFallback } from './move-table.js';
 import { providersFor, readAccountOrder } from './account-order.js';
+import { isGlmModel } from './client-identity.js';
 import { readCloudLimits, readCloudAccountLimits, QuotaObservations, fiveHourReading } from './owned-limits.js';
 import {
   sanitizeLimitsConfig, limitBounds, newLimitState, currentLimit, provenLimitOf, applyRefusal, applySuccess,
@@ -4089,7 +4090,8 @@ export class AccountManager {
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
     const beside = isStickyMode && requestInfo.sessionKey && this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now);
-    requestInfo._besideBinding = beside?.name ?? null;   // acquireAccount: this turn does not re-home the terminal
+    // acquireAccount: this turn does not re-home the terminal, nor does a retry of it elsewhere.
+    requestInfo._besideBinding = beside?.name ?? requestInfo._besideBinding ?? null;
     const bound = beside || terminalBound;
     // A chat leaving an account it is warm on is compared without the local/cloud place.
     const leavingWarm = Boolean(bound) && this._servedRecentlyOn(bound, requestInfo);
@@ -5313,7 +5315,7 @@ export class AccountManager {
     const saved = readMoveTable(s);
     const preset = cellsFor({ ...s, moveTable: undefined });
     const table = saved && preset && !sameCells(saved.cells, preset) ? withEdits(saved, preset) : null;
-    this._moveTableCache = { s, raw: s.moveTable, mode: s.routingMode, keys: _legacyKeyStamp(s), table };
+    this._moveTableCache = { s, raw: s.moveTable, mode: s.routingMode, keys: _legacyKeyStamp(s), table, preset };
     return table;
   }
 
@@ -5378,9 +5380,21 @@ export class AccountManager {
     return this._accountOrderCache.order;
   }
 
-  _rankedAboveClaude(provider) {
+  /** Does this provider rank above Claude while the shipped Claude → provider cell says When out? */
+  _whenOutAboveClaude(provider) {
+    const mode = this.scheduler.routingMode;
+    if (mode === 'balance' || mode === 'prefer-claude') return false;
     const { providers } = this._accountOrder();
-    return providers.indexOf(provider) < providers.indexOf('claude');
+    if (providers.indexOf(provider) > providers.indexOf('claude')) return false;
+    this._moveTable();
+    return this._moveTableCache.preset?.claude?.[provider] === 'when-out';
+  }
+
+  /** Was this chat last answered by a Claude account, or first, after a restart? */
+  _servedByClaude(requestInfo) {
+    const last = this.conversationLastAccount.get(this._affinityKey(requestInfo));
+    const account = last && this.accounts.find(a => a.name === last);
+    return (account ? accountFamily(account) : this.conversationProvider.get(this._providerConversationKey(requestInfo))) === 'claude';
   }
 
   /** 0 for the place that comes first, 1 for the other; 0 for both without a preference. */
@@ -5405,7 +5419,7 @@ export class AccountManager {
     };
     const family = accountFamily(account);
     const alone = { rank: rankOf(family), shared: false };
-    if (this._effectiveIncompatible(requestInfo).incompatible) return alone;
+    if (requestInfo.client === 'zcode' || this._effectiveIncompatible(requestInfo).incompatible) return alone;   // Z Code's list is strict
     const origin = this._chatProvider(requestInfo);
     const policy = this._movePolicy(account);
     const anytime = (to) => to !== origin && (policy?.edited.has(`${origin}>${to}`)
@@ -5601,7 +5615,8 @@ export class AccountManager {
 
   _isRequestCompatible(account, profile, requestInfo = {}) {
     const family = accountFamily(account);
-    if (requestInfo.client === 'zcode' && family === 'claude' && account.type !== 'pool') return false;   // account-order.js
+    // Claude has no model by a GLM name: it would answer 404.
+    if (requestInfo.client === 'zcode' && family === 'claude' && isGlmModel(requestInfo.model)) return false;
     const table = this._movePolicy(account);
     // An edited cell decides this move; every other move follows the mode and keys as before.
     let opened = false;
@@ -5688,6 +5703,14 @@ export class AccountManager {
     // gate only applies under 'sticky' — the old behaviour it was written for.
     if (account.type === 'provider') {
       const mode = this.scheduler.routingMode;
+      // When out, for a provider the user ranks above Claude: the order no longer keeps a chat
+      // Claude has served off it, so ask whether Claude has room, as an edited cell does. A
+      // linked pin is not asked: the pool that sent it placed the chat by its own order.
+      if (this._whenOutAboveClaude(family) && requestInfo.pinAccount == null
+        && this._chatProvider(requestInfo) === 'claude' && this._servedByClaude(requestInfo)) {
+        const scan = this._moveScan?.ri === requestInfo ? this._moveScan : null;
+        return this._moveAllowed({ cells: { claude: { [family]: 'when-out' } } }, account, requestInfo, scan, 'claude');
+      }
       // Balance and prefer-{zai,kimi}: providers are always eligible (scored, not gated).
       if (mode === 'balance' || mode === 'prefer-zai' || mode === 'prefer-kimi') return true;
       // Prefer-claude: providers serve as overflow. Still eligible — priority handles the
@@ -5695,15 +5718,7 @@ export class AccountManager {
       if (mode === 'prefer-claude') return true;
       // Sticky: the legacy per-provider gate applies — this is the mode it was written for.
       // It is about chats of other providers: a Z Code chat is GLM's own.
-      const fallback = requestInfo.client === 'zcode' && family === 'zai' ? 'always' : this._claudeFallbackFor(account.provider);
-      if (fallback === 'never') return false;
-      // When out, for a provider the user ranks above Claude: the order no longer keeps a
-      // Claude chat under way off it, so ask whether Claude has room, as an edited cell does.
-      if (fallback === 'when-exhausted' && this._rankedAboveClaude(account.provider)
-        && this._chatProvider(requestInfo) === 'claude' && this._chatStarted(requestInfo)) {
-        const scan = this._moveScan?.ri === requestInfo ? this._moveScan : null;
-        return this._moveAllowed({ cells: { claude: { [family]: 'when-out' } } }, account, requestInfo, scan, 'claude');
-      }
+      if (!(requestInfo.client === 'zcode' && family === 'zai') && this._claudeFallbackFor(account.provider) === 'never') return false;
     }
     return true;
   }
@@ -5739,7 +5754,7 @@ export class AccountManager {
   // newly freed slots. A scan only looks at own-family candidates, so does not
   // depend on whether any cross-family destination has room.
   _withMoves(ri, excluded, now, run) {
-    if (!this._moveTable() && !this._rankedAboveClaude('zai') && !this._rankedAboveClaude('kimi')
+    if (!this._moveTable() && !this._whenOutAboveClaude('zai') && !this._whenOutAboveClaude('kimi')
       && !this.accounts.some(a => a.remote && this._movePolicy(a))) return run();
     const previous = this._moveScan;
     this._moveScan = { ri, excluded, now, origin: this._chatProvider(ri) };

@@ -18,6 +18,8 @@ export function clientApp(headers = {}) {
   return headers['x-zcode-app-version'] || /^ZCode\//i.test(String(headers['user-agent'] || '')) ? 'zcode' : null;
 }
 
+export const isGlmModel = (model) => /^glm-/i.test(String(model || ''));
+
 /** Stable per-account seed: the Claude account uuid, else the row name (NOT the
  *  provider key — z.ai key rotation would silently change the identity; the name
  *  survives rotation). Same account on two pools → same identity. */

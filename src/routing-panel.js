@@ -206,7 +206,7 @@ const modeOverOrder = (mode) => (mode === 'balance' ? 'Balance all treats every 
   : { 'prefer-claude': 'Prefer Claude puts Claude first, then this list.', 'prefer-zai': 'Prefer GLM puts GLM first, then this list.',
     'prefer-kimi': 'Prefer Kimi puts Kimi first, then this list.' }[mode] ?? null);
 
-/** The account order editor: the place on the first line, the four providers, Z Code's three, then the two
+/** The account order editor: the place on the first line, the four providers, Z Code's four, then the two
  *  switches that keep a chat on its account. `pick` counts through all of them. */
 export function orderLines(order, switches, pick, { mode, tags = {} } = {}) {
   const out = [` ${bold('Account order')}${tags.order ? ` ${tags.order}` : ''}`,
@@ -215,7 +215,7 @@ export function orderLines(order, switches, pick, { mode, tags = {} } = {}) {
   out.push(` ${mark(0)} ${PLACE_ROW[order.first]}`);
   order.providers.forEach((p, i) => out.push(` ${mark(i + 1)}   ${i + 1}  ${PROVIDER_LABEL[p]}`));
   const zcode = providersFor(order, 'zcode');
-  out.push(` ${dim('Codex uses ChatGPT accounts only. Z Code has its own list, without Claude:')}`);
+  out.push(` ${dim('Codex uses ChatGPT accounts only. Z Code has its own list:')}`);
   zcode.forEach((p, i) => out.push(` ${mark(1 + order.providers.length + i)}   ${i + 1}  ${PROVIDER_LABEL[p]}`));
   const note = modeOverOrder(mode);
   if (note) out.push(` ${yellow(note)}`);

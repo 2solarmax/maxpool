@@ -585,13 +585,13 @@ test('s opens the account order: Enter changes the place, moves a provider up, f
   key('enter'); await settle();
   assert.deepEqual(am.scheduler.accountOrder, { version: 1, first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'] }, 'the running router has it');
   for (let i = 0; i < 4; i++) key('down');
-  assert.match(frame(), /Z Code has its own list, without Claude:\n.*› {3}1 {2}GLM\n.*2 {2}ChatGPT\n.*3 {2}Kimi/);
+  assert.match(frame(), /Z Code has its own list:\n.*› {3}1 {2}GLM\n.*2 {2}ChatGPT\n.*3 {2}Kimi\n.*4 {2}Claude/);
   key('enter'); await settle();
   assert.match(frame(), /GLM is already first/);
   key('down'); key('enter'); await settle();
-  assert.deepEqual(settings().at(-1), { scheduler: { accountOrder: { version: 1, first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'], zcode: ['codex', 'zai', 'kimi'] } } });
+  assert.deepEqual(settings().at(-1), { scheduler: { accountOrder: { version: 1, first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'], zcode: ['codex', 'zai', 'kimi', 'claude'] } } });
   assert.match(frame(), /› {3}1 {2}ChatGPT/, 'the cursor follows it');
-  for (let i = 0; i < 3; i++) key('down');
+  for (let i = 0; i < 4; i++) key('down');
   key('enter'); await settle();
   assert.deepEqual(settings().at(-1), { scheduler: { orderedChoice: true } });
   key('down'); key('down'); key('enter'); await settle();
@@ -996,7 +996,7 @@ test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and swit
   assert.match(fresh, /w Count the week on · default/);
   assert.match(fresh, /e Per-person routing on · default/);
   t.key('w'); await settle();
-  t.key('s'); for (let n = 0; n < 8; n++) t.key('down'); t.key('enter'); await settle();
+  t.key('s'); for (let n = 0; n < 9; n++) t.key('down'); t.key('enter'); await settle();
   const list = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
   assert.match(list, /› on {2}Keep a chat on its account first · local/, 'a switch turned on is this pool\'s own setting');
   t.key('esc');                                     // back to the main rows

@@ -30,10 +30,10 @@ const quota = (f, used, now = Date.now()) => (f === 'zai' || f === 'kimi'
   ? { providerSes: used, providerSesReset: now + 4 * HOUR, providerWk: 0.2, providerWkReset: now + 96 * HOUR }
   : { unified5h: used, unified5hReset: now + 4 * HOUR, unified7d: 0.2, unified7dReset: now + 72 * HOUR });
 const NO_PEAK = { zai: { peakWindows: [] }, kimi: { peakWindows: [], claudeFallback: 'when-exhausted' } };
-function pool(scheduler = {}, { locals = FAMILIES, clouds = FAMILIES } = {}) {
+function pool(scheduler = {}, { locals = FAMILIES, clouds = FAMILIES, settings } = {}) {
   const am = new AccountManager(locals.map(f => ({ ...local[f] })), 0.9, { providers: NO_PEAK, ...scheduler });
   for (const a of am.accounts) Object.assign(a.quota, quota(a.name.slice(2), 0.2));
-  quiet(() => am.syncRemoteMirrors({ name: 'team', url: 'http://y', key: 'k', lastOkAt: Date.now(), status: { accounts: clouds.map(f => ({
+  quiet(() => am.syncRemoteMirrors({ name: 'team', url: 'http://y', key: 'k', lastOkAt: Date.now(), status: { ...(settings ? { routingSettings: settings } : {}), accounts: clouds.map(f => ({
     name: `C-${f}`, type: f === 'zai' || f === 'kimi' ? 'provider' : 'oauth', provider: f === 'claude' ? 'anthropic' : f, enabled: true, status: 'active',
     ...(f === 'codex' ? { codexAuth: 'native', codexModels: MODELS } : {}), quota: quota(f, 0.2) })) } }));
   return am;
@@ -60,8 +60,12 @@ function drain(am, over) {
 const ZCODE = { client: 'zcode', model: 'GLM-5.3' };
 const order = (providers, zcode) => ({ version: 1, first: 'local', providers, ...(zcode ? { zcode } : {}) });
 
-test('Z Code: GLM first, local before cloud, and never a Claude account', () => {
+test('Z Code: GLM first, Claude last, local before cloud; a GLM model never goes to Claude', () => {
   assert.deepEqual(drain(pool(), ZCODE), ['L-zai', 'L-codex', 'L-kimi', 'C-zai', 'C-codex', 'C-kimi']);
+  assert.deepEqual(drain(pool(), { client: 'zcode', model: 'claude-sonnet-5-6' }), ['L-zai', 'L-codex', 'L-kimi', 'L-claude', 'C-zai', 'C-codex', 'C-kimi', 'C-claude']);
+  // A linked pool that reports a table with GLM → Claude on Anytime does not lift Claude to GLM's place.
+  const cells = { claude: { zai: 'anytime', kimi: 'anytime', codex: 'anytime' }, zai: { claude: 'anytime', kimi: 'anytime', codex: 'anytime' }, kimi: { claude: 'anytime', zai: 'anytime', codex: 'anytime' }, codex: { claude: 'anytime', zai: 'anytime', kimi: 'anytime' } };
+  assert.equal(drain(pool({}, { locals: [], settings: { version: 1, mode: { value: 'custom', source: 'local' }, moveTable: { value: { version: 1, from: 'sticky', cells }, source: 'local' } } }), { client: 'zcode', model: 'claude-sonnet-5-6' }).join(), 'C-zai,C-codex,C-kimi,C-claude');
   assert.equal(turn(pool({}, { locals: ['claude'], clouds: ['claude'] }), 'x', ZCODE), null);
 });
 
@@ -73,20 +77,20 @@ test('Claude Code and an unknown client follow the shared order', () => {
   assert.equal(clientApp(), null);
 });
 
-test('Codex: a local ChatGPT account, then a cloud one, and nothing else', () => {
+test('Codex models on the Claude route: a local ChatGPT account, then a cloud one, and nothing else', () => {
   assert.deepEqual(drain(pool(), { onlyProvider: 'codex', openAIModel: 'gpt-6.2-sol' }), ['L-codex', 'C-codex']);
 });
 
 test('Z Code takes the rest from the shared order, until it has a list of its own', () => {
-  assert.deepEqual(providersFor(order(['kimi', 'claude', 'codex', 'zai']), 'zcode'), ['zai', 'kimi', 'codex']);
+  assert.deepEqual(providersFor(order(['kimi', 'claude', 'codex', 'zai']), 'zcode'), ['zai', 'kimi', 'codex', 'claude']);
   const own = withProviderUp(readAccountOrder(), 1, 'zcode');
-  assert.deepEqual(own, order(['claude', 'codex', 'zai', 'kimi'], ['codex', 'zai', 'kimi']));
+  assert.deepEqual(own, order(['claude', 'codex', 'zai', 'kimi'], ['codex', 'zai', 'kimi', 'claude']));
   assert.deepEqual(readAccountOrder({ accountOrder: JSON.parse(JSON.stringify(own)) }), own, 'it survives the config file');
   const am = pool({ accountOrder: own });
   assert.deepEqual([turn(am, undefined, ZCODE), turn(am)], ['L-codex', 'L-claude']);
-  for (const bad of [[], ['zai'], ['zai', 'claude', 'kimi'], ['zai', 'zai', 'kimi'], 'zai']) assert.equal(validAccountOrder(order(['claude', 'codex', 'zai', 'kimi'], bad)), false);
+  for (const bad of [[], ['zai'], ['zai', 'claude', 'kimi'], ['zai', 'zai', 'kimi', 'codex'], 'zai']) assert.equal(validAccountOrder(order(['claude', 'codex', 'zai', 'kimi'], bad)), false);
   const lines = routingSettingsStatusLines({ routingSettings: describeRoutingSettings(am), switchThreshold: 0.9 });
-  assert.ok(lines.includes('  in Z Code:    ChatGPT, GLM, Kimi'), lines.join('\n'));
+  assert.ok(lines.includes('  in Z Code:    ChatGPT, GLM, Kimi, Claude'), lines.join('\n'));
 });
 
 test('Claude → GLM Never is about Claude chats: Z Code still gets GLM', () => {
@@ -97,8 +101,9 @@ test('Claude → GLM Never is about Claude chats: Z Code still gets GLM', () => 
 
 test('GLM above Claude: new chats start on GLM, a Claude chat gone cold moves there only when Claude is out', () => {
   const fresh = createDefaultConfig().scheduler;
-  for (const scheduler of [fresh, {}]) {
-    const am = pool({ ...scheduler, providers: NO_PEAK, accountOrder: order(['zai', 'claude', 'codex', 'kimi']) });
+  for (const scheduler of [fresh, {}, { routingMode: 'prefer-kimi' }]) {
+    const am = pool({ ...scheduler, providers: NO_PEAK, accountOrder: order(['zai', 'claude', 'codex', 'kimi']) }, { locals: ['claude', 'zai'] });
+    if (scheduler.routingMode === 'prefer-kimi') set(am, 'C-kimi', 1);
     assert.equal(turn(am), 'L-zai');
     set(am, 'L-zai', 1);
     assert.equal(turn(am, 'chat'), 'L-claude');
@@ -111,7 +116,19 @@ test('GLM above Claude: new chats start on GLM, a Claude chat gone cold moves th
   }
 });
 
-test('a chat that leaves an account beside its terminal\'s does not become the terminal\'s account', () => {
+test('GLM above Claude: a chat that started on GLM stays there after an idle hour, and a linked pin is not asked', () => {
+  const am = pool({ accountOrder: order(['zai', 'claude', 'codex', 'kimi']) }, { locals: ['claude', 'zai'] });
+  assert.equal(turn(am, 'born'), 'L-zai');
+  am.conversationLastServedAt.set('born:h', Date.now() - 2 * HOUR);
+  assert.equal(turn(am, 'born'), 'L-zai');
+  set(am, 'L-zai', 1);
+  assert.equal(turn(am, 'pinned'), 'L-claude');
+  set(am, 'L-zai', 0.2);
+  am.conversationLastServedAt.set('pinned:h', Date.now() - 2 * HOUR);
+  assert.equal(turn(am, 'pinned', { pinAccount: 'L-zai', pinHop: '1', linkOrigin: 'claude' }), 'L-zai');
+});
+
+test('a retry of a chat beside its terminal\'s account does not change the terminal\'s account', () => {
   const am = pool({ routingMode: 'sticky' }, { locals: ['claude'], clouds: ['claude', 'zai'] });
   const terminal = { sessionKey: 'T' };
   assert.equal(turn(am, 'home', terminal), 'L-claude');
@@ -119,13 +136,14 @@ test('a chat that leaves an account beside its terminal\'s does not become the t
   assert.equal(turn(am, 'side', terminal), 'C-claude');
   set(am, 'L-claude', 0.2);
   assert.equal(turn(am, 'home', terminal), 'L-claude');
-  assert.equal(turn(am, 'side', terminal), 'C-claude');
   const before = { ...am.sessionBindings.get('T') };
-  // The side chat starts this turn beside L-claude, on C-claude, and is moved on from there.
-  const move = am._selectNext;
-  am._selectNext = (...args) => { move.apply(am, args); return am.accounts.find(a => short(a.name) === 'C-zai'); };
-  assert.equal(turn(am, 'side', terminal), 'C-zai');
-  am._selectNext = move;
+  const ri = { affinityKey: 'side:h', conversationHash: 'side', model: 'claude-opus-5-5', weight: 3, bodyBytes: 20_000, profile: 'all', path: '/v1/messages', now: Date.now(), ...terminal };
+  const first = quiet(() => am.acquireAccount(ri));
+  assert.equal(short(first.account.name), 'C-claude');
+  quiet(() => am.releaseAccount(first, { status: 529, success: false }));
+  set(am, 'L-claude', 1);
+  const second = quiet(() => am.acquireAccount(ri, new Set([first.account.index])));
+  assert.equal(short(second.account.name), 'C-zai');
   assert.deepEqual(am.sessionBindings.get('T'), before);
 });
 
@@ -145,7 +163,7 @@ test('through the server: Z Code reaches GLM with no profile header and gets the
   const [cp, gp] = [await listen(servers[0]), await listen(servers[1])];
   const map = { opus: 'glm-5.3', sonnet: 'glm-5.3', haiku: 'glm-5.3', default: 'glm-5.3' };
   const am = new AccountManager([{ ...local.claude, upstream: `http://127.0.0.1:${cp}` }, { ...local.zai, upstream: `http://127.0.0.1:${gp}`, modelMap: map }], 0.9, { providers: NO_PEAK });
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: `http://127.0.0.1:${cp}` });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: `http://127.0.0.1:${cp}`, queue: { countTokensMaxWaitMs: 200 } });
   const port = await listen(proxy);
   const send = async (model, headers) => {
     const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', signal: AbortSignal.timeout(20_000),
@@ -158,5 +176,12 @@ test('through the server: Z Code reaches GLM with no profile header and gets the
     await send('claude-opus-5-5', { 'user-agent': 'ZCode/4.2.1' });
     await send('claude-opus-5-5', { 'user-agent': 'claude-cli/2.1.400 (external, cli)' });
     assert.deepEqual(seen, [['glm', 'GLM-5.3-Flash'], ['glm', 'glm-5.3'], ['claude', 'claude-opus-5-5']]);
+    await send('glm-4.7', { 'user-agent': 'claude-cli/2.1.400 (external, cli)', 'x-maxpool-profile': 'all', 'x-maxpool-provider': 'zai' });
+    assert.deepEqual(seen.at(-1), ['glm', 'glm-5.3'], 'any other client gets the account\'s own GLM model, as before');
+    am.accounts[1].enabled = false;
+    const res = await fetch(`http://127.0.0.1:${port}/v1/messages/count_tokens`, { method: 'POST', signal: AbortSignal.timeout(20_000),
+      headers: { 'x-api-key': 'tc-test', 'content-type': 'application/json', 'user-agent': 'ZCode/4.2.1' },
+      body: JSON.stringify({ model: 'GLM-5.3', messages: [{ role: 'user', content: 'hi' }] }) });
+    assert.match(await res.text(), /No GLM, ChatGPT or Kimi account can take this Z Code request/);
   } finally { for (const s of [proxy, ...servers]) await close(s); }
 });
