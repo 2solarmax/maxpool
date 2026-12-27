@@ -4183,7 +4183,7 @@ export class AccountManager {
         // on their own ticks and all saw it free in the same instant, and nothing limited a
         // row that had not refused yet; this keeps the depth bounded before the first refusal.
         if ((this._softCooling(account, now) || this._pinBusyForNew(account, now)
-          || this._localRowDeep(account, requestInfo)) && !this._holdsRequest(account, requestInfo)) {
+          || this._localRowDeep(account)) && !this._holdsRequest(account, requestInfo)) {
           if (!coolBest || priority < coolBest.priority || (priority === coolBest.priority && score < coolBest.score)) {
             coolBest = { account, priority, score, critUnlock };
           }
@@ -4247,7 +4247,7 @@ export class AccountManager {
         } else if (home.stale) {
           homeNote = `home=${home.name}:skipped(stale-${Math.round(home.ageMs / 60_000)}m)`;
         } else if (homeCand && notBehindPick(homeCand.account) && homeCand.score < bestScore) {
-          // `<=`, not `===`: a soft-cooled HOME is skipped from the best-pick above but
+          // A soft-cooled HOME is skipped from the best-pick above but
           // still recorded in homeCand — home at equal-or-better priority wins even then
           // (review r3 R3-5: soft-cooldown must never override return-home).
           best = homeCand.account;

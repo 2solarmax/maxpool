@@ -619,6 +619,7 @@ test('a linked pool that cannot serve costs a new chat neither its local reset n
   // [name, local answer, cloud answer (null: gone), a reset is banked, status, code in the reply]
   for (const [name, localAnswer, cloudAnswer, banked, status, code] of [
     ['gone', limit, null, true, 200], ['broken', limit, failed(503, 'overloaded'), true, 200],
+    ['broken-html', limit, () => new Response('<html>503</html>', { status: 503, headers: { 'content-type': 'text/html' } }), true, 200],
     ['broken, no reset', limit, failed(503, 'overloaded'), false, 429, 'local_limit'],
     ['bad request', limit, failed(400, 'invalid_request'), true, 400, 'invalid_request'],
     ['model unknown to the cloud only', limit, model, false, 429, 'local_limit'],

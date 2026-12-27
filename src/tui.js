@@ -2962,9 +2962,9 @@ export class TUI {
     { id: 'prefer-claude', label: 'Prefer Claude',
       help: 'Claude first; GLM/Kimi pick up the overflow when Claude is loaded.' },
     { id: 'prefer-zai', label: 'Prefer GLM',
-      help: 'GLM and Claude share first place; the score picks between them. Kimi and ChatGPT take the overflow.' },
+      help: 'GLM first; the others follow your account order.' },
     { id: 'prefer-kimi', label: 'Prefer Kimi',
-      help: 'Kimi and Claude share first place; the score picks between them. GLM and ChatGPT take the overflow.' },
+      help: 'Kimi first; the others follow your account order.' },
     { id: 'sticky', label: 'One account per session',
       help: 'Each session stays on the account it started on. No spreading.' },
   ];

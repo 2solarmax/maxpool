@@ -616,7 +616,7 @@ test('the order row fits 80 columns with every place and both switches on; a mod
     const row = t.frame().split('\n').find(l => l.includes('s Account order'));
     assert.ok(row.length <= 80 && row.trimEnd().endsWith('local') && !row.includes('…'), row);
     t.key('s');
-    assert.match(t.frame(), /Balance all treats every provider alike: only the first line applies\./);
+    assert.match(t.frame(), /Balance all: only the first line applies\. Z Code keeps its own list\./);
   }
 });
 

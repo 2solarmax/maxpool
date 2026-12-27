@@ -202,7 +202,7 @@ export function cellChoiceLines(pair, current, pick) {
 const PLACE_ROW = { local: 'Local accounts, then cloud', cloud: 'Cloud accounts, then local', any: 'Local and cloud together' };
 
 /** What a routing mode does to the provider list, or null when it leaves it alone. */
-const modeOverOrder = (mode) => (mode === 'balance' ? 'Balance all treats every provider alike: only the first line applies.'
+const modeOverOrder = (mode) => (mode === 'balance' ? 'Balance all: only the first line applies. Z Code keeps its own list.'
   : { 'prefer-claude': 'Prefer Claude puts Claude first, then this list.', 'prefer-zai': 'Prefer GLM puts GLM first, then this list.',
     'prefer-kimi': 'Prefer Kimi puts Kimi first, then this list.' }[mode] ?? null);
 

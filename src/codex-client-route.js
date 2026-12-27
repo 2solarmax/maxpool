@@ -285,8 +285,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       const events = upstream.ok && streaming;
       const headers = codexResponseHeaders(upstream, events);
       const buffer = events ? null : await boundedBody(upstream, controller);
-      const refusal = held && !upstream.ok && withJsonBody(buffer);
-      if (refusal && linkCannotServe(upstream.status, refusal)) {
+      if (held && !upstream.ok && linkCannotServe(upstream.status, withJsonBody(buffer))) {
         held.reply = { status: upstream.status, headers, buffer };
         return upstream.status;
       }
