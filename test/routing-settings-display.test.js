@@ -251,6 +251,7 @@ test('maxpool status names each routing setting\'s source; an older pool shows o
   assert.deepEqual(routingSettingsStatusLines(status), [
     'Routing mode:   One account per session (default)',
     'Account order:  local first · Claude, ChatGPT, GLM, Kimi (default)',
+    '  in Z Code:    GLM, ChatGPT, Kimi, Claude',
     'Claude → GLM:   when out (default)',
     'Claude → Kimi:  never (default)',
     'Pause point:    90% for Claude and ChatGPT (default)',

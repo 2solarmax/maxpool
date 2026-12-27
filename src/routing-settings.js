@@ -15,7 +15,7 @@
 
 import { resolveStickyBusyBudget } from './account-manager.js';
 import { DEFAULT_PEAK_PROVIDERS } from './peak-window.js';
-import { DEFAULT_ACCOUNT_ORDER, readAccountOrder, sameAccountOrder, validAccountOrder } from './account-order.js';
+import { DEFAULT_ACCOUNT_ORDER, providersFor, readAccountOrder, sameAccountOrder, validAccountOrder } from './account-order.js';
 import { isCustomTable, isDefaultTable, MOVE_MODES, MOVE_ROWS, cellsFor, readMoveTable, validCells } from './move-table.js';
 
 export const ROUTING_SETTINGS_VERSION = 1;
@@ -23,6 +23,8 @@ export const PROVIDER_LABEL = { claude: 'Claude', zai: 'GLM', kimi: 'Kimi', code
 export const PLACE_LABEL = { local: 'local first', cloud: 'cloud first', any: 'any place' };
 /** `local first · Claude, ChatGPT, GLM, Kimi` */
 export const accountOrderText = (o) => `${PLACE_LABEL[o.first]} · ${o.providers.map(p => PROVIDER_LABEL[p]).join(', ')}`;
+/** Z Code's own list: `GLM, ChatGPT, Kimi` */
+export const zcodeOrderText = (o) => providersFor(o, 'zcode').map(p => PROVIDER_LABEL[p]).join(', ');
 export const CELL_LABEL = { never: 'Never', 'when-out': 'When out', anytime: 'Anytime' };
 
 const SHIPPED = {
@@ -161,7 +163,7 @@ export function routingSettingsStatusLines(data) {
     ? s.moveTable?.from && MODE[s.moveTable.from] ? `Custom (started from ${MODE[s.moveTable.from]})` : 'Custom'
     : `${MODE[s.mode?.value]}${s.defaultTable ? ' \u00b7 default table' : ''}`;
   const lines = [`Routing mode:   ${v(s.mode, modeText)}`];
-  if (s.accountOrder) lines.push(`Account order:  ${v(s.accountOrder, accountOrderText(s.accountOrder.value))}`);
+  if (s.accountOrder) lines.push(`Account order:  ${v(s.accountOrder, accountOrderText(s.accountOrder.value))}`, `  in Z Code:    ${zcodeOrderText(s.accountOrder.value)}`);
   const pause = `Pause point:    ${v(s.pausePoint, `${Math.round((s.pausePoint?.value || 0) * 100)}% for Claude and ChatGPT`)}`;
   // The cells whenever a table is saved or the mode is custom: they are what routes.
   if (s.moveTable?.source === 'local' || s.defaultTable || custom) {

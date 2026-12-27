@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { nativeCodexHeaders, nativeCodexOwnerIdentity, normalizeNativeCodexModel, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexRateLimit, codexWeeklyRefusal, codexConcurrencyRefusal } from './codex-quota.js';
 import { HOP_HEADER } from './pool-link.js';
-import { PEER_BASE, LINKED_BASE, codexLinks, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
+import { PEER_BASE, LINKED_BASE, codexLinks, codexLinkById, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
 import { finishInference, capacityDenial, noteRoutingUsage, noteResponsesEvidence } from './routing-service-analytics.js';
 
 export const CODEX_CLIENT_BASE_PATH = '/maxpool/codex/v1';
@@ -192,6 +192,10 @@ function shouldRetry(status, data) {
   );
 }
 
+/** The linked pool could not take the turn: it refused, broke, or has no Codex account. */
+const linkCannotServe = (status, data) => status >= 500 || shouldRetry(status, data)
+  || data?.error?.code === 'codex_route_unavailable';
+
 export function createCodexClientRoute(manager, config, hooks, redeemForRequest) {
   const fetchImpl = hooks.fetchNativeCodex || fetch;
   const catalogCache = new WeakMap();
@@ -266,7 +270,8 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     return 200;
   }
 
-  async function relay(req, res, path, reqId, ctx, link, body, streaming) {
+  /** With `held`, an answer that the pool cannot serve is left there, not sent to the client. */
+  async function relay(req, res, path, reqId, ctx, link, body, streaming, held = null) {
     const controller = new AbortController();
     const abort = () => { if (!res.writableFinished) controller.abort(); };
     res.once('close', abort);
@@ -280,6 +285,10 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       const events = upstream.ok && streaming;
       const headers = codexResponseHeaders(upstream, events);
       const buffer = events ? null : await boundedBody(upstream, controller);
+      if (held && !upstream.ok && linkCannotServe(upstream.status, withJsonBody(buffer))) {
+        held.reply = { status: upstream.status, headers, buffer };
+        return upstream.status;
+      }
       hooks.onRequestFirstByte?.(reqId);
       res.writeHead(upstream.status, headers);
       if (events) await consumeStream(upstream, res, controller, () => {});
@@ -288,6 +297,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     } catch {
       if (res.destroyed) return null;
       if (res.headersSent) { res.destroy(); return null; }
+      if (held) { held.reply = { status: 502 }; return 502; }
       return routeError(res, 502, 'codex_link_error', 'The linked pool could not complete the Codex request.');
     } finally {
       res.off('close', abort);
@@ -329,6 +339,22 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       ctx.service = manager.routingService.begin({ session });
     }
     const owner = key && manager.nativeCodexOwner(key);
+    // Local ChatGPT accounts first, then the cloud's (owner 2026-12-27): a conversation that
+    // found no local account started on the linked pool, and stays there.
+    const links = peerCaller || owner ? [] : codexLinks(manager).sort((a, b) => a.name.localeCompare(b.name));
+    let cloud = links[0] ?? null;   // several: the first by name, the same one each time
+    let cloudRefusal = null;
+    let localRefusal = null;        // the last local account's answer, while the cloud is still to be asked
+    const toCloud = async (to, held) => {
+      if (key) manager.rememberNativeCodexOwner(key, to.id);
+      const status = await relay(req, res, path, reqId, ctx, to, body, streaming, held);
+      if (key && !owner && status >= 400) manager.forgetNativeCodexOwner(key, to.id);
+      if (ctx.service && status) ctx.service.terminal = status < 400 ? 'completed' : 'failed';
+      return status;
+    };
+    // Its own pool answers for it even if the last status poll failed.
+    const ownerLink = owner && !peerCaller && codexLinkById(manager, owner);
+    if (ownerLink) return toCloud(ownerLink);
     if (!owner && (path === SEARCH_PATH || accountBound(req, data))) {
       return routeError(res, 409, 'previous_response_not_found', 'This Codex state has no owner in MaxPool. Start a new conversation on this route.');
     }
@@ -354,11 +380,19 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
         if (draining) return handoff(res);
         const lease = manager.acquireAccount(info, excluded);
         if (!lease) {
+          if (cloud) {
+            const held = {};
+            const status = await toCloud(cloud, held);
+            if (!held.reply) return status;
+            if (draining) return handoff(res);
+            cloud = null;
+            cloudRefusal = held.reply;
+          }
           if (owner && !manager.accounts.some(account => nativeCodexOwnerIdentity(account) === owner)) {
             return routeError(res, 409, 'conversation_owner_unavailable',
               'The owning local Codex account is no longer in the pool. Add it back to resume this conversation.');
           }
-          if (!owner && !localCandidates().length) {
+          if (!owner && !cloudRefusal && !localCandidates().length) {
             return routeError(res, 400, 'codex_route_unavailable',
               'No local Codex account is enabled. Choose Direct or reselect Pool in Maxbar to check for a linked account.');
           }
@@ -368,6 +402,16 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
             continue;
           }
           if (ctx.service) ctx.service.denied ||= capacityDenial(manager.nextRetryForRequest?.(info, excluded));
+          // The local account's own answer, as without a linked pool; the cloud's when it is a limit
+          // that will lift and the local one is not, or when there is no local account.
+          const refusal = cloudRefusal?.status === 429 && localRefusal?.status !== 429 ? cloudRefusal
+            : localRefusal || (localCandidates().length ? null : cloudRefusal);
+          if (refusal) {
+            if (!refusal.buffer) return routeError(res, 502, 'codex_link_error', 'The linked pool could not complete the Codex request.');
+            res.writeHead(refusal.status, refusal.headers);
+            res.end(refusal.buffer);
+            return refusal.status;
+          }
           return routeError(res, 429, 'rate_limit_exceeded',
             'No eligible local Codex account is available for this model or conversation.', { 'retry-after': '5' });
         }
@@ -454,6 +498,12 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
               // the handoff begins and freezes reservations.
               if (key) manager.forgetNativeCodexOwner(key, identity);
               excluded.add(account.index);
+              if (cloud) {
+                const headers = codexResponseHeaders(upstream, false);
+                if (retry) headers['retry-after'] ||= String(retry);
+                localRefusal = { status: upstream.status, headers, buffer };
+                continue;
+              }
               if (manager.hasAvailableRoute(info, excluded)) continue;
             }
             if (!draining && upstream.status === 429 && await redeemForRequest(req, res, info)) {

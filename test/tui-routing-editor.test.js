@@ -585,6 +585,13 @@ test('s opens the account order: Enter changes the place, moves a provider up, f
   key('enter'); await settle();
   assert.deepEqual(am.scheduler.accountOrder, { version: 1, first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'] }, 'the running router has it');
   for (let i = 0; i < 4; i++) key('down');
+  assert.match(frame(), /Z Code has its own list:\n.*› {3}1 {2}GLM\n.*2 {2}ChatGPT\n.*3 {2}Kimi\n.*4 {2}Claude/);
+  key('enter'); await settle();
+  assert.match(frame(), /GLM is already first/);
+  key('down'); key('enter'); await settle();
+  assert.deepEqual(settings().at(-1), { scheduler: { accountOrder: { version: 1, first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'], zcode: ['codex', 'zai', 'kimi', 'claude'] } } });
+  assert.match(frame(), /› {3}1 {2}ChatGPT/, 'the cursor follows it');
+  for (let i = 0; i < 4; i++) key('down');
   key('enter'); await settle();
   assert.deepEqual(settings().at(-1), { scheduler: { orderedChoice: true } });
   key('down'); key('down'); key('enter'); await settle();
@@ -609,7 +616,7 @@ test('the order row fits 80 columns with every place and both switches on; a mod
     const row = t.frame().split('\n').find(l => l.includes('s Account order'));
     assert.ok(row.length <= 80 && row.trimEnd().endsWith('local') && !row.includes('…'), row);
     t.key('s');
-    assert.match(t.frame(), /Balance all treats every provider alike: only the first line applies\./);
+    assert.match(t.frame(), /Balance all: only the first line applies\. Z Code keeps its own list\./);
   }
 });
 
@@ -989,7 +996,7 @@ test('(10) source tags on the peak, busy-wait, weekly-aware, per-person and swit
   assert.match(fresh, /w Count the week on · default/);
   assert.match(fresh, /e Per-person routing on · default/);
   t.key('w'); await settle();
-  t.key('s'); for (let n = 0; n < 5; n++) t.key('down'); t.key('enter'); await settle();
+  t.key('s'); for (let n = 0; n < 9; n++) t.key('down'); t.key('enter'); await settle();
   const list = t.frame().replace(/\x1b\[[0-9;]*m/g, '');
   assert.match(list, /› on {2}Keep a chat on its account first · local/, 'a switch turned on is this pool\'s own setting');
   t.key('esc');                                     // back to the main rows
@@ -1173,13 +1180,13 @@ test('(B2) maxpool status prints Claude → GLM and Claude → Kimi from the rep
   assert.equal(status.routingSettings.claudeToKimi.value, 'never');
   const lines = routingSettingsStatusLines(status);
   assert.equal(lines[0], 'Routing mode:   One account per session · default table (default)');
-  assert.equal(lines[2], 'Claude → GLM:   When out (default)');
-  assert.equal(lines[3], 'Claude → Kimi:  When out (default)');
+  assert.equal(lines[3], 'Claude → GLM:   When out (default)');
+  assert.equal(lines[4], 'Claude → Kimi:  When out (default)');
   const custom = new AccountManager([], 0.9, { routingMode: 'prefer-kimi', crossProviderFallbackPolicy: 'never' });
   custom.scheduler.moveTable = { version: 1, from: 'prefer-kimi', cells: withCell(balance(), 'claude', 'zai', 'anytime') };
   const customLines = routingSettingsStatusLines(custom.getStatus());
   assert.equal(customLines[0], 'Routing mode:   Custom (started from Prefer Kimi) (local)');
-  assert.equal(customLines[2], 'Claude → GLM:   Anytime (local)');
+  assert.equal(customLines[3], 'Claude → GLM:   Anytime (local)');
   assert.ok(customLines.some(l => l.startsWith('Move-over table (local)')), 'the full custom table is still listed');
   assert.equal(readReportedSettings(status).moveTable.cells.claude.zai, 'when-out');
 });

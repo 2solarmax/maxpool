@@ -9,7 +9,7 @@ import { ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES } from './adaptive-limit.js';
 import { CLAIM_FRESH_MS, weeklyLimitReached } from './reset-policy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
+import { clientApp, isGlmModel, normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
 import { appendEventLog } from './event-log.js';
 import { atomicConfigUpdate } from './config.js';
 import { HOP_HEADER, nextHopCount, safeText } from './pool-link.js';
@@ -1118,6 +1118,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (!canQueueBufferedBody) {
           requestInfo.queueBlockedReason = `request body ${body.length} bytes exceeds queue.maxQueuedBodyBytes ${maxQueuedBodyBytes}`;
         }
+        requestInfo.client = clientApp(req.headers);
+        // Z Code cannot be told to send a profile, and without one a request may use Claude
+        // accounts only. Set on the headers, so a linked pool reads the same.
+        if (requestInfo.client === 'zcode' && !headerValue(req.headers, 'x-maxpool-profile')) req.headers['x-maxpool-profile'] = 'all';
         requestInfo.profile = getMaxpoolProfile(req.headers);
         if (requestInfo.profile === 'codex' || requestInfo.openAIModel) requestInfo.onlyProvider = 'codex';
         const explicitProvider = headerValue(req.headers, 'x-maxpool-provider');
@@ -2433,7 +2437,7 @@ async function forwardRequest(
     }
   }
   const upstreamBody = openAIRequest ? JSON.stringify(openAIRequest.body)
-    : rewriteBodyForAccount(body, account, { identity: requestInfo.accountIdentity });
+    : rewriteBodyForAccount(body, account, { identity: requestInfo.accountIdentity, client: requestInfo.client });
   const upstreamHeaders = openAI ? {
     authorization: `Bearer ${account.credential}`,
     ...(nativeCodex ? nativeCodexHeaders(account) : {}),
@@ -3551,7 +3555,7 @@ async function forwardRequest(
     if (SERVED_ROUTE_PROVIDERS.has(account.provider)) {
       responseHeaders[SERVED_PROVIDER_HEADER] = account.provider;
       if (!responseHeaders[SERVED_MODEL_HEADER]) {
-        const sent = servedModelFor(account, requestInfo.model);
+        const sent = servedModelFor(account, requestInfo.model, requestInfo.client);
         if (sent) responseHeaders[SERVED_MODEL_HEADER] = sent;
       }
     }
@@ -4238,6 +4242,11 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
   if (isCodexOnlyRequest(accountManager, requestInfo)) {
     const wait = willRecoverSoon && retryAfter > 0 ? ` Try again in about ${formatRetryDuration(retryAfter)}.` : '';
     return `No Codex account can serve this request right now.${wait}`;
+  }
+
+  if (requestInfo.client === 'zcode' && isGlmModel(requestInfo.model)) {
+    const wait = willRecoverSoon && retryAfter > 0 ? ` Try again in about ${formatRetryDuration(retryAfter)}.` : '';
+    return `No GLM, ChatGPT or Kimi account can take this Z Code request right now.${wait}`;
   }
 
   const incompat = accountManager._effectiveIncompatible?.(requestInfo) || { incompatible: false, homeProvider: null };
@@ -6246,7 +6255,7 @@ function describeBodyShape(buf) {
 const threadOwners = new ThreadOwners();
 const THREAD_GATE_ENABLED = process.env.MAXPOOL_THREAD_GATE !== '0';
 
-function rewriteBodyForAccount(body, account, { identity = false } = {}) {
+function rewriteBodyForAccount(body, account, { identity = false, client = null } = {}) {
   const needsProviderSanitize = account.type === 'provider';
   // Identity first, on the RAW string: splicing only the metadata.user_id value keeps
   // every other byte identical (a parse→serialize round-trip corrupts >2^53 integers
@@ -6263,7 +6272,7 @@ function rewriteBodyForAccount(body, account, { identity = false } = {}) {
   try {
     const json = JSON.parse(body.toString());
     if (!json || typeof json !== 'object' || !json.model) return body;
-    if (account.model || account.modelMap) json.model = mappedModel(json.model, account);
+    if (account.model || account.modelMap) json.model = mappedModel(json.model, account, client);
     if (needsProviderSanitize) sanitizeBlocksForProvider(json);
     return Buffer.from(JSON.stringify(json));
   } catch {
@@ -6311,14 +6320,16 @@ const SERVED_MODEL_HEADER = 'x-maxpool-served-model';
 
 /** The model id this pool sends upstream for a provider row — the same mapping the body
  *  rewrite applies. Null when the row has no mapping (the client's name passes through). */
-function servedModelFor(account, requestedModel) {
+function servedModelFor(account, requestedModel, client) {
   if (account.model) return account.model;
-  if (account.modelMap && requestedModel) return mappedModel(requestedModel, account);
+  if (account.modelMap && requestedModel) return mappedModel(requestedModel, account, client);
   return null;
 }
 
-function mappedModel(originalModel, account) {
+function mappedModel(originalModel, account, client) {
   if (account.model) return account.model;
+  // Z Code names real GLM models; the map is for Claude names.
+  if (client === 'zcode' && account.provider === 'zai' && isGlmModel(originalModel)) return originalModel;
   const map = account.modelMap || {};
   const model = String(originalModel || '').toLowerCase();
   if (model.includes('haiku')) return map.haiku || map.default || originalModel;

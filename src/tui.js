@@ -16,7 +16,7 @@ import { sendLoginToPool } from './cloud-login.js';
 import { sendProviderToPool } from './cloud-login.js';
 import { describeLinkError } from './pool-link.js';
 import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
-import { accountOrderText, readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
+import { accountOrderText, zcodeOrderText, readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
 import { DEFAULT_PEAK_CAP } from './peak-window.js';
 import { readCloudLimits } from './owned-limits.js';
@@ -2240,7 +2240,7 @@ export class TUI {
     return this._panelWrite(async () => {
       if (!await this._saveSettings({ scheduler: { accountOrder: order } })) return false;
       this.am.scheduler.accountOrder = order;
-      this._addLog(`Account order: ${accountOrderText(order)}`);
+      this._addLog(`Account order: ${accountOrderText(order)}; in Z Code: ${zcodeOrderText(order)}`);
       return true;
     });
   }
@@ -2367,18 +2367,21 @@ export class TUI {
       }
       case 'order': {
         const order = this._accountOrder();
-        const providers = order.providers.length;
+        const shared = order.providers.length;
+        const zcode = accountOrder.providersFor(order, 'zcode');
+        const lists = shared + zcode.length;
         if (k === 'up') st.pick = Math.max(0, st.pick - 1);
-        else if (k === 'down') st.pick = Math.min(providers + SWITCHES.length, st.pick + 1);
+        else if (k === 'down') st.pick = Math.min(lists + SWITCHES.length, st.pick + 1);
         else if (k === 'esc' || k === 'q') st.view = 'main';
         else if (k === 'r') return this._saveAccountOrder(accountOrder.readAccountOrder());
         else if (k !== 'enter') return;
         else if (st.pick === 0) return this._saveAccountOrder(accountOrder.withNextPlace(order));
-        else if (st.pick > providers) { const sw = SWITCHES[st.pick - providers - 1]; return this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
-        else if (st.pick === 1) st.notice = `${PROVIDER_LABEL[order.providers[0]]} is already first`;
+        else if (st.pick > lists) { const sw = SWITCHES[st.pick - lists - 1]; return this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
+        else if (st.pick === 1 || st.pick === shared + 1) st.notice = `${PROVIDER_LABEL[st.pick === 1 ? order.providers[0] : zcode[0]]} is already first`;
         else {
           const at = st.pick;
-          return this._saveAccountOrder(accountOrder.withProviderUp(order, at - 1)).then(ok => { if (ok) st.pick = at - 1; });   // the cursor follows it
+          const next = at > shared ? accountOrder.withProviderUp(order, at - shared - 1, 'zcode') : accountOrder.withProviderUp(order, at - 1);
+          return this._saveAccountOrder(next).then(ok => { if (ok) st.pick = at - 1; });   // the cursor follows it
         }
         return;
       }
@@ -2959,9 +2962,9 @@ export class TUI {
     { id: 'prefer-claude', label: 'Prefer Claude',
       help: 'Claude first; GLM/Kimi pick up the overflow when Claude is loaded.' },
     { id: 'prefer-zai', label: 'Prefer GLM',
-      help: 'GLM and Claude share first place; the score picks between them. Kimi and ChatGPT take the overflow.' },
+      help: 'GLM first; the others follow your account order.' },
     { id: 'prefer-kimi', label: 'Prefer Kimi',
-      help: 'Kimi and Claude share first place; the score picks between them. GLM and ChatGPT take the overflow.' },
+      help: 'Kimi first; the others follow your account order.' },
     { id: 'sticky', label: 'One account per session',
       help: 'Each session stays on the account it started on. No spreading.' },
   ];

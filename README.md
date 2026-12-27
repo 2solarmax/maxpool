@@ -219,7 +219,10 @@ Routing changes do not move requests already in flight.
 - **Balance all** ignores the provider order, and **Prefer Claude / GLM / Kimi** puts that provider first. Local and cloud keep their order in every mode.
 - The table on the routing screen still decides where a chat may go at all. **Never** bars a provider wherever the order puts it. **When out** is about a chat under way: a new one starts on the first account in the order, so with GLM above Claude new Claude Code chats start on GLM. It looks at the chat's own provider in the place the order reaches first: with local accounts first, a Claude chat goes to a local GLM account once the local Claude accounts are out, even if a cloud Claude account has room.
 - A provider in its peak hours goes behind every other account.
-- Only accounts the request may use are considered: a session without `x-maxpool-profile: all` does not use GLM or Kimi.
+- **The app that asks changes the provider list, not local against cloud.** Claude Code and any other client follow your list.
+  - **Codex** uses ChatGPT accounts only: a new chat takes a local account, and the first linked pool by name when no local one can. It stays where it started.
+  - **Z Code** gets GLM first, then the rest of your list with Claude last; the same screen gives it a list of its own, used in every routing mode. MaxPool knows Z Code by the headers it sends, so it needs no profile header. A GLM account gets the GLM model Z Code named, and such a request never goes to Claude, which has no such model. Kimi still needs Claude → Kimi set to When out or Anytime. Claude is last because [Anthropic](https://code.claude.com/docs/en/legal-and-compliance) means subscription accounts for its own apps.
+- Only accounts the request may use are considered: a session without `x-maxpool-profile: all` does not use GLM or Kimi, unless it comes from Z Code.
 - Claude chats use GLM unless you set Claude → GLM to Never. Kimi needs Claude → Kimi set to When out or Anytime, except on an install created since v1.24.157, where it already is.
 
 **Account sharing** (team pools with `proxy.clients`). `x` on the routing screen (`m`) lists how the pool can share its accounts between people; Enter sets one. On the serving machine, `maxpool per-person <policy>` does the same:
@@ -252,7 +255,7 @@ claude
 
 The proxy also understands an optional internal header profile:
 
-- default/absent `x-maxpool-profile`: Claude accounts only
+- default/absent `x-maxpool-profile`: Claude accounts only (a Z Code request counts as `all`)
 - `x-maxpool-profile: all`: every provider, in the account order
 
 Provider fallback credentials can be supplied per Claude Code process with `ANTHROPIC_CUSTOM_HEADERS`. Maxpool strips all `x-maxpool-*` headers before forwarding upstream.
@@ -628,7 +631,7 @@ The weekly usage bar shows raw upstream utilization and reset timing. Reset-awar
 8. Anthropic's server-side 429 and 529 responses first fail over across every eligible Claude account; only a request-wide set of matching failures with no concurrent Claude success promotes to the shared circuit breaker. One real request probes recovery after `retry-after`, then queued work resumes automatically
 9. Queued streaming requests receive SSE heartbeats, preventing Claude Code's client timeout from abandoning temporary waits
 10. Transient network errors (connection reset, timeout) fail over before the stream starts; if every eligible route has a network failure, the proxy returns `503 connection_unavailable` instead of a quota error
-11. In the `all` profile only, accounts are tried in the account order: by default local before cloud, and in each place Claude, ChatGPT, GLM, Kimi
+11. Accounts are tried in the account order, among those the request may use: by default local before cloud, and in each place Claude, ChatGPT, GLM, Kimi
 12. If all eligible accounts/providers are temporarily unavailable for a temporary reason (5h/session limit, provider cooldown, short 429), the proxy queues the request and retries when one recovers
 13. Repeated upstream 5xx/overload failures use the shorter `capacityMaxWaitMs` cap, not the long quota wait
 14. Weekly (7d) exhaustion is held and retried like a 5h cap, up to `weeklyMaxWaitMs`, but only when an account's real reset lands inside the window; if the soonest reset is beyond it (or unknown), it returns 429 promptly with an honest message naming the soonest reset rather than spinning. Non-retryable 4xx errors still fail fast
