@@ -8,6 +8,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { providersFor, readAccountOrder, validAccountOrder, withProviderUp } from '../src/account-order.js';
 import { clientApp } from '../src/client-identity.js';
 import { createDefaultConfig } from '../src/config.js';
+import { newInstallMoveTable } from '../src/move-table.js';
 import { describeRoutingSettings, routingSettingsStatusLines } from '../src/routing-settings.js';
 import { createProxyServer } from '../src/server.js';
 
@@ -97,6 +98,25 @@ test('Claude → GLM Never is about Claude chats: Z Code still gets GLM', () => 
   const never = { providers: { ...NO_PEAK, zai: { peakWindows: [], claudeFallback: 'never' } } };
   assert.equal(turn(pool(never), 'z', ZCODE), 'L-zai');
   assert.equal(turn(pool({ ...never, accountOrder: order(['zai', 'claude', 'codex', 'kimi']) }), 'c'), 'L-claude');
+});
+
+test('Z Code\'s list holds in every routing mode', () => {
+  for (const routingMode of ['balance', 'prefer-claude', 'prefer-kimi', 'prefer-zai', 'sticky']) {
+    assert.deepEqual(drain(pool({ routingMode }, { clouds: [] }), { client: 'zcode', model: 'claude-sonnet-5-6' }), ['L-zai', 'L-codex', 'L-kimi', 'L-claude'], routingMode);
+  }
+});
+
+test('a Z Code chat that Claude was serving before this release stays a Claude chat', () => {
+  const table = newInstallMoveTable();
+  table.cells.zai.claude = 'never';
+  const am = pool({ routingMode: 'sticky', moveTable: table, moveTableDefaults: 1 }, { locals: ['claude', 'zai'], clouds: [] });
+  const chat = { client: 'zcode', model: 'claude-opus-5-5' };
+  set(am, 'L-zai', 1);
+  assert.equal(turn(am, 'old', { model: chat.model }), 'L-claude');   // the release before knew no Z Code
+  am.conversationOrigin.clear();                                       // restarted into this one
+  set(am, 'L-zai', 0.2);
+  assert.equal(turn(am, 'old', chat), 'L-claude');
+  assert.equal(turn(am, 'new', chat), 'L-zai');
 });
 
 test('GLM above Claude: new chats start on GLM, a Claude chat gone cold moves there only when Claude is out', () => {

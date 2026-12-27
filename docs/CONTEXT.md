@@ -44,10 +44,11 @@ all clients.
   taking them away would cut off a Z Code chat that runs on one now. A GLM model name never goes to
   Claude. No header or identity is changed for any of this.
 - A Z Code chat belongs to GLM (`_requestedProvider`): it reads the GLM row of the move-over table, and
-  Claude → GLM Never does not keep it off GLM. Its list is strict: Anytime cells do not level it.
+  Claude → GLM Never does not keep it off GLM. One that Claude has been
+  serving stays a Claude chat. Its list holds in every routing mode, and Anytime cells do not level it.
 - Codex keeps its own route, ChatGPT only. A new conversation that no local account can take goes to
-  the linked pool, before a banked reset is spent. The link's id is then its remembered owner, so it
-  never changes pool. A linked turn is never passed on again.
+  the linked pool; a banked reset is spent only if that pool refuses it too. The link's id is then its
+  remembered owner, so it never changes pool, and a failed status poll does not refuse its turns. A linked turn is never passed on again.
 - With GLM or Kimi ranked above Claude, a shipped `When out` cell asks whether Claude has room before a
   chat that Claude served moves there: the order alone no longer keeps it off that provider.
 

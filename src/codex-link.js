@@ -15,8 +15,14 @@ function linkAddress(link) {
   } catch { return null; }
 }
 
-/** Is this the id of a configured link, online or not? */
-export const isCodexLinkId = (manager, id) => (manager.poolLinks || []).some(link => linkAddress(link)?.id === id);
+/** A configured link by its id, whatever the last status poll said. */
+export function codexLinkById(manager, id) {
+  for (const link of manager.poolLinks || []) {
+    const address = link.key && linkAddress(link);
+    if (address?.id === id) return { ...address, key: link.key, name: link.name };
+  }
+  return null;
+}
 
 export function codexLinks(manager) {
   const links = [];

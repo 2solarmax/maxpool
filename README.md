@@ -221,7 +221,7 @@ Routing changes do not move requests already in flight.
 - A provider in its peak hours goes behind every other account.
 - **The app that asks changes the provider list, not local against cloud.** Claude Code and any other client follow your list.
   - **Codex** uses ChatGPT accounts only: a new chat takes a local account, and the linked pool when no local one can. It stays where it started.
-  - **Z Code** gets GLM first, then the rest of your list with Claude last; the same screen gives it a list of its own. MaxPool knows Z Code by the headers it sends, so it needs no profile header. A GLM account gets the GLM model Z Code named, and such a request never goes to Claude, which has no such model. Kimi still needs Claude → Kimi set to When out or Anytime. Claude is last because [Anthropic](https://code.claude.com/docs/en/legal-and-compliance) means subscription accounts for its own apps.
+  - **Z Code** gets GLM first, then the rest of your list with Claude last; the same screen gives it a list of its own, used in every routing mode. MaxPool knows Z Code by the headers it sends, so it needs no profile header. A GLM account gets the GLM model Z Code named, and such a request never goes to Claude, which has no such model. Kimi still needs Claude → Kimi set to When out or Anytime. Claude is last because [Anthropic](https://code.claude.com/docs/en/legal-and-compliance) means subscription accounts for its own apps.
 - Only accounts the request may use are considered: a session without `x-maxpool-profile: all` does not use GLM or Kimi.
 - Claude chats use GLM unless you set Claude → GLM to Never. Kimi needs Claude → Kimi set to When out or Anytime, except on an install created since v1.24.157, where it already is.
 

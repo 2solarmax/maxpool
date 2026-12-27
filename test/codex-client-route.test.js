@@ -538,6 +538,8 @@ test('link discovery requires opt-in and one secure, authenticated destination',
   assert.equal(cloud.calls.length, 0);
 });
 
+const refusal = (status) => new Response(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'limit' } }), { status, headers: { 'content-type': 'application/json' } });
+
 test('a new Codex chat takes a local account first, then the linked pool, and stays where it started', async t => {
   const cloud = await createFixture(t, { upstream: () => streamed() });
   const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => streamed() });
@@ -559,13 +561,32 @@ test('a new Codex chat takes a local account first, then the linked pool, and st
   assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 200);
   assert.equal(cloud.calls.length, 2, 'it stays on the cloud, after a restart too');
   link.probeDown = true;
-  assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 503, 'the link is down: retry, do not give up the chat');
+  assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 200, 'a failed status poll does not refuse the chat');
+  cloud.server.closeAllConnections(); cloud.server.close();
+  assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 502, 'the pool is gone: an error to retry, never another account');
   assert.equal(mac.calls.length, 1);
+});
+
+test('a banked reset is spent for a new Codex chat only after the linked pool refused it too', async t => {
+  const order = [];
+  const cloud = await createFixture(t, { accounts: [native('a')], upstream() { order.push('cloud'); return refusal(429); } });
+  const mac = await createFixture(t, { accounts: [native('mine')], upstream() { order.push('local'); return order.length === 1 ? refusal(429) : streamed(); },
+    hooks: { redeemCodexForRequest() {
+      order.push('reset');
+      const [a] = mac.am.accounts;
+      Object.assign(a, { rateLimitedUntil: null, cooldownUntil: null, status: 'active' });
+      mac.am.applyCodexUsageData(0, { sevenDay: { utilization: 0, resetAt: Date.now() + 3600000 }, modelBuckets: [] });
+      return { redeemed: true, accountName: 'mine' };
+    } } });
+  mac.am.accounts[0].autoRedeemReset = true;
+  mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
+  const served = await response(mac.url); await served.text();
+  assert.equal(served.status, 200);
+  assert.deepEqual(order, ['local', 'cloud', 'reset', 'local']);
 });
 
 test('a local refusal sends a new Codex chat to the linked pool; a refusal there leaves it free to start again', async t => {
   let cloudStatus = 429;
-  const refusal = (status) => new Response(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'limit' } }), { status, headers: { 'content-type': 'application/json' } });
   const cloud = await createFixture(t, { accounts: [native('a')], upstream: () => (cloudStatus === 200 ? streamed() : refusal(cloudStatus)) });
   const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => refusal(429) });
   mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];

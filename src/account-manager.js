@@ -5346,7 +5346,8 @@ export class AccountManager {
     if (refusal.incompatible && (refusal.homeProvider === 'zai' || refusal.homeProvider === 'kimi')) return refusal.homeProvider;
     if (requestInfo.onlyProvider) return requestInfo.onlyProvider;
     if ((requestInfo.profile || '') === 'codex' || requestInfo.nativeCodexClient) return 'codex';
-    if (requestInfo.client === 'zcode') return 'zai';
+    // Z Code chats are GLM's, but one that Claude has been serving stays a Claude chat.
+    if (requestInfo.client === 'zcode' && this.conversationProvider.get(this._providerConversationKey(requestInfo)) !== 'claude') return 'zai';
     return 'claude';
   }
 
@@ -5409,9 +5410,15 @@ export class AccountManager {
    *  rank, the best any of them has. */
   _providerRank(account, requestInfo = {}) {
     const mode = this.scheduler.routingMode;
+    // Z Code's own list holds in every mode, and Anytime cells do not level it.
+    if (requestInfo.client === 'zcode') {
+      const list = providersFor(this._accountOrder(), 'zcode');
+      const at = list.indexOf(accountFamily(account));
+      return { rank: at < 0 ? list.length : at, shared: false };
+    }
     if (mode === 'balance') return { rank: 0, shared: true };
     const front = { 'prefer-claude': 'claude', 'prefer-zai': 'zai', 'prefer-kimi': 'kimi' }[mode];
-    const providers = providersFor(this._accountOrder(), requestInfo.client);
+    const { providers } = this._accountOrder();
     const rankOf = (family) => {
       if (family === front) return 0;
       const i = providers.indexOf(family);
@@ -5419,7 +5426,7 @@ export class AccountManager {
     };
     const family = accountFamily(account);
     const alone = { rank: rankOf(family), shared: false };
-    if (requestInfo.client === 'zcode' || this._effectiveIncompatible(requestInfo).incompatible) return alone;   // Z Code's list is strict
+    if (this._effectiveIncompatible(requestInfo).incompatible) return alone;
     const origin = this._chatProvider(requestInfo);
     const policy = this._movePolicy(account);
     const anytime = (to) => to !== origin && (policy?.edited.has(`${origin}>${to}`)
