@@ -192,6 +192,48 @@ test('a terminal whose first account comes back keeps a chat that is warm on ano
   }
 });
 
+test('a terminal leaving a hot cloud account: its warm chat goes to an account of that provider, not to a local one of a lower provider', () => {
+  const am = pool({ routingMode: 'sticky' }, { locals: ['claude', 'zai'], clouds: ['claude'] });
+  const terminal = { sessionKey: 'T', bodyThinkingScanned: true };
+  pause(am, 'L-claude'); pause(am, 'L-zai');
+  assert.equal(turn(am, 'chat', terminal), 'C-claude');
+  const zai = am.accounts.find(a => a.name === 'L-zai');
+  Object.assign(zai.quota, quota('zai', 0.05));
+  am.accounts.find(a => a.remote).quota.unified5h = 0.88;   // hot, below its pause point
+  assert.equal(turn(am, 'chat', terminal), 'C-claude', 'warm: local GLM does not take it for its place alone');
+  assert.equal(turn(am, 'new', terminal), 'L-zai', 'a new chat follows the order');
+});
+
+test('a chat on a busy local account goes to an idle cloud account of the same provider', () => {
+  const am = pool({ routingMode: 'prefer-claude' }, { locals: ['claude', 'zai'], clouds: ['claude'] });
+  assert.equal(turn(am, 'chat'), 'L-claude');
+  assert.equal(turn(am, 'chat'), 'L-claude');
+  Object.assign(am.accounts[0], { inFlight: 12, activeWeight: 400 });
+  assert.equal(turn(am, 'chat'), 'C-claude', 'on score, and not to the local GLM account');
+});
+
+test('a chat served beside its terminal\'s account does not become the terminal\'s home', () => {
+  const am = pool({ routingMode: 'sticky' }, { locals: ['claude'], clouds: ['claude'], copies: 2 });
+  const terminal = { sessionKey: 'T' };
+  const set = (used, ...names) => names.forEach(name => Object.assign(am.accounts.find(a => a.name === name).quota, quota('claude', used)));
+  assert.equal(turn(am, 'three', terminal), 'L-claude');
+  set(1, 'L-claude', 'L-claude1');
+  assert.equal(turn(am, 'one', terminal), 'C-claude');
+  set(0.2, 'L-claude', 'L-claude1');
+  assert.equal(turn(am, 'one', terminal), 'C-claude', 'warm in the cloud: stays there');
+  assert.equal(am.sessionBindings.get('T').homeName, 'L-claude');
+  assert.equal(turn(am, 'two', terminal), 'L-claude', 'the terminal\'s own account, not its sibling');
+  assert.equal(turn(am, 'three', terminal), 'L-claude', 'and the chat warm there is not re-sent');
+});
+
+test('after a restart a chat already under way is held to its When out cell, a new one is placed by the order', () => {
+  for (const [record, want] of [[[], 'L-zai'], [[['chat:h', 'claude']], 'L-claude']]) {
+    const am = pool({ ...TABLE, accountOrder: order('local', ['zai', 'claude', 'codex', 'kimi']) });
+    am.restoreSessionProviders(record);
+    assert.equal(turn(am, 'chat'), want);
+  }
+});
+
 test('When out: a chat the order placed on another provider is not sent back on its next turn', () => {
   for (const over of [{}, { sessionKey: 'T' }]) {
     const first = pool({ ...TABLE, accountOrder: order('local', ['kimi', 'claude', 'codex', 'zai']) });

@@ -1486,7 +1486,9 @@ export class AccountManager {
 
     const weight = Math.max(1, Number(requestInfo.weight) || 1);
     const upstreamThrottleProbe = isClaudeAccount(account) && !account.remote && this._claimUpstreamThrottleProbe();
-    if (requestInfo.sessionKey) {
+    // A turn served beside the terminal's account (its chat is warm there) does not re-home the
+    // terminal: the next new chat would drag the terminal's other chats along.
+    if (requestInfo.sessionKey && requestInfo._besideBinding !== account.name) {
       // Same clock the selection above used, so the peak-failover guard can never
       // disagree with the peak tier that caused the move (defaults to real time).
       this._bindSession(requestInfo.sessionKey, account, requestInfo.model, requestInfo.now);
@@ -4083,7 +4085,11 @@ export class AccountManager {
     const terminalBound = isStickyMode
       ? this._boundAccount(requestInfo.sessionKey, profile, excludedIndexes, requestInfo, now)
       : null;
-    const bound = terminalBound && (this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now) || terminalBound);
+    const beside = terminalBound && this._warmElsewhere(terminalBound, profile, excludedIndexes, requestInfo, now);
+    requestInfo._besideBinding = beside?.name ?? null;   // acquireAccount: this turn does not re-home the terminal
+    const bound = beside || terminalBound;
+    // A chat leaving an account it is warm on is compared without the local/cloud place.
+    const leavingWarm = Boolean(bound) && this._servedRecentlyOn(bound, requestInfo);
     // PER-PERSON (sticky): the binding is not accepted when the per-person step would place
     // this turn elsewhere (a new chat with own/unassigned room; a borrowed chat's one return).
     const stickyPpCtx = bound ? this._perPersonSelectContext(requestInfo, now) : null;
@@ -4140,6 +4146,7 @@ export class AccountManager {
       let holdCand = null;   // the warm Claude holder as a candidate THIS pass (CLAUDE WARM HOLD)
       let coolBest = null;   // best soft-cooled account (review r2 A): used only if nothing else fits
       let heldBest = null;   // best account holding this chat's live cache (its own, or a GLM sibling)
+      let rival = null;      // best other account with the local/cloud place left out
 
       for (let i = 0; i < this.accounts.length; i++) {
         const idx = (this.nextIndex + i) % this.accounts.length;
@@ -4186,6 +4193,10 @@ export class AccountManager {
           }
           continue;
         }
+        const placeless = this._effectivePriority(account, requestInfo, now, true);
+        if (!rival || placeless < rival.placeless || (placeless === rival.placeless && score < rival.score)) {
+          rival = { account, priority, score, critUnlock, placeless };
+        }
         if (priority < bestPriority || (priority === bestPriority && score < bestScore)) {
           bestPriority = priority;
           bestScore = score;
@@ -4197,11 +4208,15 @@ export class AccountManager {
       // THE ORDER PLACES NEW CHATS: an account that holds this chat's cache competes with the
       // best other account on score, wherever the order puts it, so a chat under way is not
       // pulled to an account higher on the list each time one frees up (every such move
-      // re-writes the whole chat). A provider in its peak hours still gives way.
-      if (heldBest && (!best || heldBest.priority < bestPriority
-        || (heldBest.score < bestScore && this._peakTier(heldBest.account, now) <= this._peakTier(best, now)))) {
-        best = heldBest.account; bestPriority = heldBest.priority; bestScore = heldBest.score;
-        if (heldBest.critUnlock) bestUnlockMap.set(best.name, heldBest.critUnlock); else bestUnlockMap.delete(best.name);
+      // re-writes the whole chat). The local/cloud place is left out of this comparison, so a
+      // busy local holder still gives its chat to an idle cloud account of the same provider.
+      // A provider in its peak hours still gives way.
+      const warmPick = heldBest && (!rival || this._effectivePriority(heldBest.account, requestInfo, now, true) < rival.placeless
+        || (heldBest.score < rival.score && this._peakTier(heldBest.account, now) <= this._peakTier(rival.account, now)))
+        ? heldBest : (heldBest || leavingWarm ? rival : null);
+      if (warmPick) {
+        best = warmPick.account; bestPriority = warmPick.priority; bestScore = warmPick.score;
+        if (warmPick.critUnlock) bestUnlockMap.set(best.name, warmPick.critUnlock); else bestUnlockMap.delete(best.name);
       }
       // For the two holds below: their account against the pick, whichever place each is in.
       const notBehindPick = (account) => this._effectivePriority(account, requestInfo, now, true) <= this._effectivePriority(best, requestInfo, now, true);
@@ -5308,10 +5323,11 @@ export class AccountManager {
     return this._requestedProvider(requestInfo);
   }
 
-  /** Has a provider already served this chat (here, or on the pool that linked it)? */
+  /** Has a provider already served this chat (here, or on the pool that linked it)? The
+   *  provider record is the one that survives a restart; the origin is in memory only. */
   _chatStarted(requestInfo = {}) {
     const key = this._providerConversationKey(requestInfo);
-    return Boolean(requestInfo.linkOrigin || this._effectiveIncompatible(requestInfo).incompatible || (key && this.conversationOrigin.get(key)));
+    return Boolean(requestInfo.linkOrigin || this._effectiveIncompatible(requestInfo).incompatible || (key && (this.conversationOrigin.get(key) || this.conversationProvider.has(key))));
   }
 
   /** The provider a request itself names: a real refusal's home, a named provider, a Codex
