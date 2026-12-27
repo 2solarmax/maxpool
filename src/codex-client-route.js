@@ -287,8 +287,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
       const buffer = events ? null : await boundedBody(upstream, controller);
       const refusal = held && !upstream.ok && withJsonBody(buffer);
       if (refusal && linkCannotServe(upstream.status, refusal)) {
-        // A limit or an unknown model is an answer for the client; a broken link is not.
-        held.reply = { status: upstream.status, headers, buffer, answers: upstream.status !== 401 && shouldRetry(upstream.status, refusal) };
+        held.reply = { status: upstream.status, headers, buffer };
         return upstream.status;
       }
       hooks.onRequestFirstByte?.(reqId);
@@ -346,6 +345,7 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
     const links = peerCaller || owner ? [] : codexLinks(manager).sort((a, b) => a.name.localeCompare(b.name));
     let cloud = links[0] ?? null;   // several: the first by name, the same one each time
     let cloudRefusal = null;
+    let localRefusal = null;        // the last local account's answer, while the cloud is still to be asked
     const toCloud = async (to, held) => {
       if (key) manager.rememberNativeCodexOwner(key, to.id);
       const status = await relay(req, res, path, reqId, ctx, to, body, streaming, held);
@@ -403,11 +403,15 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
             continue;
           }
           if (ctx.service) ctx.service.denied ||= capacityDenial(manager.nextRetryForRequest?.(info, excluded));
-          if (cloudRefusal && (cloudRefusal.answers || !localCandidates().length)) {
-            if (!cloudRefusal.buffer) return routeError(res, 502, 'codex_link_error', 'The linked pool could not complete the Codex request.');
-            res.writeHead(cloudRefusal.status, cloudRefusal.headers);
-            res.end(cloudRefusal.buffer);
-            return cloudRefusal.status;
+          // The local account's own answer, as without a linked pool; the cloud's when it is a limit
+          // that will lift and the local one is not, or when there is no local account.
+          const refusal = cloudRefusal?.status === 429 && localRefusal?.status !== 429 ? cloudRefusal
+            : localRefusal || (localCandidates().length ? null : cloudRefusal);
+          if (refusal) {
+            if (!refusal.buffer) return routeError(res, 502, 'codex_link_error', 'The linked pool could not complete the Codex request.');
+            res.writeHead(refusal.status, refusal.headers);
+            res.end(refusal.buffer);
+            return refusal.status;
           }
           return routeError(res, 429, 'rate_limit_exceeded',
             'No eligible local Codex account is available for this model or conversation.', { 'retry-after': '5' });
@@ -495,7 +499,13 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
               // the handoff begins and freezes reservations.
               if (key) manager.forgetNativeCodexOwner(key, identity);
               excluded.add(account.index);
-              if (cloud || manager.hasAvailableRoute(info, excluded)) continue;
+              if (cloud) {
+                const headers = codexResponseHeaders(upstream, false);
+                if (retry) headers['retry-after'] ||= String(retry);
+                localRefusal = { status: upstream.status, headers, buffer };
+                continue;
+              }
+              if (manager.hasAvailableRoute(info, excluded)) continue;
             }
             if (!draining && upstream.status === 429 && await redeemForRequest(req, res, info)) {
               if (controller.signal.aborted) return null;
