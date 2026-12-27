@@ -103,10 +103,11 @@ test('GLM above Claude: new chats start on GLM, a Claude chat gone cold moves th
     set(am, 'L-zai', 1);
     assert.equal(turn(am, 'chat'), 'L-claude');
     set(am, 'L-zai', 0.2);
-    const later = { now: Date.now() + 2 * HOUR };
-    assert.equal(turn(am, 'chat', later), 'L-claude', 'Claude has room');
-    set(am, 'L-claude', 1);
-    assert.equal(turn(am, 'chat', { now: Date.now() + 4 * HOUR - 1000 }), 'L-zai', 'local Claude is out');
+    const cold = () => am.conversationLastServedAt.set('chat:h', Date.now() - 2 * HOUR);
+    cold();
+    assert.equal(turn(am, 'chat'), 'L-claude', 'Claude has room');
+    set(am, 'L-claude', 1); cold();
+    assert.equal(turn(am, 'chat'), 'L-zai', 'local Claude is out');
   }
 });
 
