@@ -174,11 +174,30 @@ test('switched off, for one vendor or for all, bodies go plain; an unknown value
   const h = await boot(t);
   await h.post(turn());
   assert.equal(h.seen[0].encoding, 'gzip');
-  for (const value of [false, { anthropic: 'off' }, { anthropic: false }, { anthropic: 'gzpi' }]) {
+  for (const value of [false, 'off', 0, null, { anthropic: 'off' }, { anthropic: false }, { anthropic: 'gzpi' }]) {
     const off = await boot(t, { config: { requestCompression: value } });
     assert.equal((await off.post(turn())).status, 200);
     assert.deepEqual(off.seen.map(s => s.encoding), [null], JSON.stringify(value));
   }
+});
+
+test('a long 400 that is still arriving reaches the client without waiting for its end', TIMEOUT, async t => {
+  let finish;
+  const h = await boot(t, { answer: (_req, _nth, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.write('x'.repeat(200 * 1024));
+    finish = () => res.end();
+    return null;
+  } });
+  const answered = h.post(turn());
+  await until(() => finish, 'the vendor call');
+  const timer = setTimeout(() => finish(), 5_000);
+  const started = Date.now();
+  const response = await answered;
+  assert.equal(response.status, 400);
+  assert.ok(Date.now() - started < 4_000, 'answered only when the vendor ended the body');
+  clearTimeout(timer);
+  finish();
 });
 
 test('a custom upstream is not the vendor: it gets plain bodies', TIMEOUT, async t => {

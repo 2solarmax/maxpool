@@ -43,9 +43,11 @@ const totals = new Map();       // vendor -> bytes since this worker started
 let since = Date.now();
 
 /** The encoding `config.requestCompression` asks for toward a vendor; null = send plain.
- *  `false` switches every vendor off. A value nobody can compress to reads as off. */
+ *  Anything but `true` or an object (false, "off", 0) switches every vendor off. A value
+ *  nobody can compress to reads as off. */
 function encodingFor(vendor, settings) {
-  if (settings === false) return null;
+  const defaults = settings === undefined || settings === true;
+  if (!defaults && (typeof settings !== 'object' || settings === null)) return null;
   const value = settings?.[vendor] ?? VENDORS[vendor].byDefault;
   const encoding = value === true ? VENDORS[vendor].on : value;
   return typeof encoding === 'string' && Object.hasOwn(compressors, encoding) ? encoding : null;
@@ -75,10 +77,14 @@ async function refusedEncoding(response, body) {
   try {
     const chunks = [];
     let size = 0;
-    for await (const chunk of response.clone().body) {
-      size += chunk.length;
-      if (size > MAX_REFUSAL_BYTES) return false;
-      chunks.push(chunk);
+    const reader = response.clone().body.getReader();
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      size += part.value.length;
+      if (size > MAX_REFUSAL_BYTES) {
+        reader.cancel().catch(() => {});   // not awaited: it settles only once the original is read too
+        return false;
+      }
+      chunks.push(part.value);
     }
     const text = Buffer.concat(chunks).toString('utf8');
     let data = null;
