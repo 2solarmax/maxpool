@@ -24,6 +24,7 @@ import { applySettingsChange, loadOrCreateConfig, loadConfig, saveConfig, atomic
 import { setEventLogPath, installConsoleMirror, setConsoleStdoutSuppressed, setConsoleNonBlocking, reassertConsoleNonBlocking, appendEventLog, printFatal } from './event-log.js';
 import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } from './cloud-login.js';
 import { fetchRemoteStatus } from './pool-link.js';
+import { vendorUploadLines } from './request-compression.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
 import { AccountManager, combineEfficiency, expectedCapacityProviders } from './account-manager.js';
@@ -2527,6 +2528,7 @@ async function statusCommand() {
 
     for (const line of efficiencyLines(data)) console.log(line);
     for (const line of perPersonSummaryLines(data)) console.log(line);
+    for (const line of vendorUploadLines(data.vendorUploads)) console.log(line);
 
     for (const acct of data.accounts) {
       // A benched duplicate exports quota: null (its local numbers are stale by design —
@@ -3134,6 +3136,8 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
   if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {
     memConfig.ui = { ...memConfig.ui, subscriptionRegistries: diskConfig.ui?.subscriptionRegistries };
   }
+  // So a hand edit switches request compression off, or on, within one sync, no restart.
+  memConfig.requestCompression = diskConfig.requestCompression;
   // routing.perPerson and routing.limits follow the disk, presence and absence alike
   // (routingFromDisk): a hand edit, or the block's removal, applies within one sync, no
   // restart — except a per-person toggle still on its way to disk.

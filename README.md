@@ -586,6 +586,8 @@ TEAMCLAUDE_CONFIG=./my-config.json maxpool server
 | `queue.maxQueuedBytes` | Backpressure: max aggregate buffered request-body bytes across all held requests; defaults to 1 GiB |
 | `queue.pollMs` | How often queued requests check for a recovered account/provider |
 | `queue.heartbeatMs` | SSE heartbeat interval for queued streaming requests; defaults to 10s so Claude Code keeps the queued connection alive |
+| `requestCompression` | Compress request bodies on the way to the vendors that take it, to save upload traffic. `false` switches it off everywhere. Per vendor: `anthropic` (default `gzip`), `codex` (default `zstd`; needs Node 22.15 or later, otherwise plain) and `zai` (default `off`; `gzip` to try it). For example `{ "anthropic": "off" }`. Only the vendors' own addresses are compressed to, never a custom `upstream`. A vendor that refuses the encoding gets that request again uncompressed, and plain bodies for the next hour. A running pool picks a change up without a restart; `maxpool status` shows the bytes before and after |
+| `requestCompression.minBytes` | Bodies below this many bytes are sent as they are; defaults to `16384` |
 | `shutdown.drainTimeoutMs` | Maximum time quit/Ctrl-C waits for active requests before exiting |
 | `routing.perPerson.policy` | How a team pool shares its automatic accounts: `fixed`, `exclusive`, `last-resort` or `balance` (see Account sharing). Unset keeps the per-person rules. Set with `x` on the routing screen or `maxpool per-person <policy>` |
 | `accounts[].assignedTo` with `exclusive: true` | Assigns that account to one person for good, in every sharing policy. Set with `o` on the accounts screen |

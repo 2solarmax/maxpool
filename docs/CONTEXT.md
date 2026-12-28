@@ -16,6 +16,33 @@
 
 ---
 
+## 2026-12-28 — request bodies to the vendors are compressed
+
+Context: a cloud pool unpacks what a Mac compressed and sent every turn to the vendor
+uncompressed, and that upload is billed traffic. The vendors' own clients compress: Claude Code
+gzips large bodies to api.anthropic.com (code.claude.com/docs/en/env-vars,
+`CLAUDE_CODE_GZIP_REQUEST_BODIES`), Codex sends its Responses calls to the ChatGPT backend as
+zstd level 3 (openai/codex, `enable_request_compression`). docs.z.ai says nothing about it.
+
+Decision: `fetchVendor` (src/request-compression.js) compresses bodies of 16 KB or more, keyed to
+the exact vendor addresses: gzip to Anthropic, zstd to the Codex `/responses` endpoint when Node
+has it (22.15), nothing to z.ai until `requestCompression.zai` is set. Level by measurement on
+conversation-shaped JSON, CPU per MB: gzip 4 is 13-15 ms and saves 52-66%, gzip 6 is 21 ms and
+53-67%, zstd 3 is 5-6 ms and 55-71%. The Mac-to-cloud link stays at gzip 6 and shares the code. A
+gzip body a client sent goes on byte for byte when it was not changed; Claude Code turns are changed
+(`accountIdentity`), so they are compressed again.
+
+A refusal of the encoding is a 415, or a 400 whose message is about undoing the compression or
+about a JSON/UTF-8 error in the first two bytes. The same request is then sent once more plain,
+inside the same attempt, and that vendor gets plain bodies for an hour. Any other answer, every
+5xx and every broken connection included, passes through untouched: the vendor may have started.
+
+Consequence: a vendor that answers a compressed body with a 5xx is not recognised; the off switch
+is `"requestCompression": false`, read by a running pool within one accounts sync (15 s).
+Branch: feat/compress-to-vendors.
+
+---
+
 ## 2026-12-26 — the gate waits longer for the first address
 
 The gate gave up on each of a host's addresses after Node's default 250 ms and then retried up to six

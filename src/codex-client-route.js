@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { nativeCodexHeaders, nativeCodexOwnerIdentity, normalizeNativeCodexModel, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexRateLimit, codexWeeklyRefusal, codexConcurrencyRefusal } from './codex-quota.js';
 import { HOP_HEADER } from './pool-link.js';
+import { fetchVendor } from './request-compression.js';
 import { PEER_BASE, LINKED_BASE, codexLinks, codexLinkById, codexPeerCaller, codexLinkHeaders } from './codex-link.js';
 import { finishInference, capacityDenial, noteRoutingUsage, noteResponsesEvidence } from './routing-service-analytics.js';
 
@@ -442,10 +443,12 @@ export function createCodexClientRoute(manager, config, hooks, redeemForRequest)
           const url = NATIVE_POST_URLS.get(path);
           let sentAt;
           let sentCredential;
+          const compressed = {};   // kept for the one resend after a refreshed token
+          const fetchCodex = (to, init) => fetchVendor(fetchImpl, to, init, { settings: config.requestCompression, cache: compressed });
           const send = () => {
             sentAt = Date.now();
             sentCredential = account.credential;
-            return forwardNative(fetchImpl, url, { method: 'POST', body, headers: outboundHeaders(req, nativeCodexHeaders(account)) }, controller);
+            return forwardNative(fetchCodex, url, { method: 'POST', body, headers: outboundHeaders(req, nativeCodexHeaders(account)) }, controller);
           };
           const sameAttemptGrant = () => isCurrent() && account.credential === sentCredential;
           // Once bytes can go upstream, a missing response does not prove they

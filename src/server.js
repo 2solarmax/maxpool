@@ -19,6 +19,7 @@ import { ProviderThinkingScrubber, scrubProviderResponseBody, scrubEnabledFor, f
 import { writeFile, mkdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { compressBody, COMPRESS_MIN_BYTES, fetchVendor, vendorUploads } from './request-compression.js';
 import { gzip, gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
 const gzipAsync = promisify(gzip);
@@ -36,8 +37,6 @@ export const SHARING_HEADER = 'x-maxpool-sharing';
 // Decompressed request bodies above this are refused (a small gzip can expand without
 // bound). Anthropic's request limit is 32 MB; real requests are a few MB.
 const MAX_DECODED_BODY_BYTES = 64 * 1024 * 1024;
-// Below this a body is sent as is: compressing a small request saves almost nothing.
-const LINK_GZIP_MIN_BYTES = 16 * 1024;
 
 /** The request body as the client wrote it: gunzips a `content-encoding: gzip` body and
  *  drops that header and content-length, so later steps forward plain bytes. Any other
@@ -168,14 +167,9 @@ function noteLinkGzipCapability(linkBase, headers, sentHop) {
  *  reads it and the body is big enough to matter. Cached on requestInfo so a failover
  *  to another hop does not compress twice. */
 async function linkUploadBody(body, linkBase, requestInfo) {
-  if (!linkGzipCapable.get(linkBase) || !body || body.length < LINK_GZIP_MIN_BYTES) return { body, gzip: false };
-  // Keyed by the exact body buffer: a repair path re-forwards a REWRITTEN body with a
-  // copy of requestInfo, and must never send the compressed form of the old one.
-  const cached = requestInfo._linkGzip;
-  if (cached && cached.src === body) return { body: cached.gz, gzip: true };
-  const gz = await gzipAsync(body, { level: 6 });
-  requestInfo._linkGzip = { src: body, gz };
-  return { body: gz, gzip: true };
+  if (!linkGzipCapable.get(linkBase) || !body || body.length < COMPRESS_MIN_BYTES) return { body, gzip: false };
+  const gz = await compressBody(body, 'gzip', requestInfo._compressed ||= {}, 6);
+  return gz ? { body: gz, gzip: true } : { body, gzip: false };
 }
 import { modelFamily, organizationUnknownMatch, sameAccountIdentity, sameUser } from './oauth.js';
 import { resolveStickyBusyBudget } from './account-manager.js';
@@ -704,6 +698,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // person's key and skips another person's exclusive account).
         const status = accountManager.getStatus();
         accountManager.annotateLinkUsable?.(status, caller.name || (strictClients ? 'legacy-key' : null));
+        status.vendorUploads = vendorUploads(config.requestCompression);
         const body = JSON.stringify(status);
         if (/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))) {
           let gz = null;
@@ -1081,9 +1076,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // re-sent every turn, and uncompressed it filled home upload links (2026-12-08).
         // Decompressed here, before anything reads the body or the headers, so every
         // later step sees the plain request a client sent.
+        const received = Buffer.concat(bodyChunks);
         let body;
         try {
-          body = await decodeRequestBody(req, Buffer.concat(bodyChunks));
+          body = await decodeRequestBody(req, received);
         } catch (err) {
           ctx.status = 400;
           sendErrorResponse(res, requestInfo, 400, { type: 'error', error: { type: 'invalid_request_error', message: err.message } });
@@ -1097,6 +1093,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         const queueConfig = { ...DEFAULT_QUEUE, ...(config.queue || {}) };
         const canRetryBufferedBody = body.length <= retryConfig.maxRetryBufferBytes;
         requestInfo = describeRequest(req, body);
+        // The client's own gzip form goes on as it came wherever the body is sent unchanged.
+        if (body !== received) requestInfo._compressed = { src: body, encoding: 'gzip', out: received };
         // Request clock: the direct client-gone line ("Client left after Xs" — request
         // age) and the retry-same patience rule read it. (The link path reports time on
         // THIS account, from lease.startedAt.) Was never set, so every direct-path
@@ -1201,6 +1199,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         requestInfo.providerThinkingScrub = Boolean(config.providerThinkingScrub);
         // On unless switched off: each account presents as one fixed Claude Code install.
         requestInfo.accountIdentity = config.accountIdentity !== false;
+        requestInfo.requestCompression = config.requestCompression;
         // The CLIENT tells us how long it will wait — the only source that is actually
         // true. A `cc` session exports CLAUDE_STREAM_IDLE_TIMEOUT_MS=3h and forwards it
         // here; a bare `claude` sends nothing and keeps the conservative 240s default,
@@ -2519,13 +2518,14 @@ async function forwardRequest(
     const upstreamForwardStartAt = Date.now();
     try {
       const signal = AbortSignal.any([clientGone.signal, ttfbController.signal]);
-      const fetchResponses = (requestBody = upstreamBody) => fetch(upstreamUrl, {
+      const compressed = requestInfo._compressed?.src === upstreamBody ? requestInfo._compressed : {};
+      const fetchResponses = (requestBody = upstreamBody) => fetchVendor(fetch, upstreamUrl, {
         method,
         headers: upstreamHeaders,
         body: ['GET', 'HEAD'].includes(method) ? undefined : requestBody,
         redirect: 'manual',
         signal,
-      });
+      }, { settings: requestInfo.requestCompression, cache: compressed });
       const fetchUpstream = () => {
         if (!openAIRequest?.boundedSearch) return fetchResponses();
         const searchUrl = new URL('alpha/search', upstreamUrl);
