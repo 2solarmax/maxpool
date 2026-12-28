@@ -300,7 +300,11 @@ test('a streaming answer reaches the client event by event, after a plain resend
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let got = '';
-    while (!got.includes('Hel')) got += decoder.decode((await reader.read()).value, { stream: true });
+    while (!got.includes('Hel')) {
+      const part = await reader.read();
+      assert.equal(part.done, false, `the answer ended early: ${got}`);
+      got += decoder.decode(part.value, { stream: true });
+    }
     assert.ok(!got.includes('message_stop'), 'the first event came while the vendor was still answering');
     finish();
     for (let part = await reader.read(); !part.done; part = await reader.read()) got += decoder.decode(part.value, { stream: true });
