@@ -195,6 +195,37 @@ test('status exposes the outside-usage reading per account', () => {
   assert.equal(row.outsideUsage.zaiCalls, 14400);
 });
 
+function linkedStatusRows(rows) {
+  const am = zaiPool();
+  am.poolLinks = [{ name: 'team', url: 'http://127.0.0.1:9', lastOkAt: NOW, lastError: null, status: { accounts: rows } }];
+  return JSON.parse(JSON.stringify(am.getStatus())).pools[0].accounts;   // as the status endpoint sends it
+}
+
+test('status passes on the team pool\'s outside-usage reading, and leaves it out when absent', () => {
+  const reading = { hours: 24, zaiCalls: 14400, poolCalls: 0, outside: true, from: NOW - 24 * H, to: NOW, stale: true, checkedAt: NOW };
+  const [a, b, c, d] = linkedStatusRows([
+    { name: 'glm a', provider: 'zai', outsideUsage: reading },
+    { name: 'glm b', provider: 'zai', outsideUsage: null },
+    { name: 'glm c', provider: 'zai' },
+    { name: 'glm d', provider: 'zai', outsideUsage: { hours: 0, zaiCalls: 0, poolCalls: 0, outside: false, from: NOW, to: NOW, checkedAt: NOW } },
+  ]);
+  assert.deepEqual(a.outsideUsage, reading);
+  assert.equal(b.outsideUsage, null, 'not measured yet');
+  assert.equal('outsideUsage' in c, false, 'an older team pool: unknown, never "no outside use"');
+  assert.equal(d.outsideUsage, null, 'a pool that just restarted compared no hour yet');
+});
+
+test('status copies only the reading\'s own fields from a team pool row', () => {
+  const [a, b] = linkedStatusRows([
+    { name: 'glm a', provider: 'zai', credential: 'row-marker',
+      outsideUsage: { outside: false, hours: 24, zaiCalls: 'field-marker', apiKey: 'field-marker', caller: { name: 'field-marker' } } },
+    { name: 'glm b', provider: 'zai', outsideUsage: 'field-marker' },
+  ]);
+  assert.deepEqual(a.outsideUsage, { outside: false, hours: 24 });
+  assert.deepEqual(b.outsideUsage, {}, 'a malformed reading says nothing, not "no outside use"');
+  assert.doesNotMatch(JSON.stringify([a, b]), /marker/);
+});
+
 test('dashboard row shows the red outside-usage tag only when flagged', async () => {
   const { TUI } = await import('../src/tui.js');
   const am = zaiPool();
