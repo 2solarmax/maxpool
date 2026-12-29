@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.24.163] - 2026-12-26
 
+### Added
+
+- Show when a linked pool's key is used outside the pool
+
 ### Changed
 
 - The cloud-decides link test keeps an edge that rotates
@@ -62,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A team pool that just restarted reads as not measured
 - A sticky pool keeps a chat that has no terminal id on its Claude account
 - A sticky chat with no terminal id keeps the affinity bonus too
 
