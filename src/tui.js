@@ -16,7 +16,7 @@ import { sendLoginToPool } from './cloud-login.js';
 import { sendProviderToPool } from './cloud-login.js';
 import { describeLinkError } from './pool-link.js';
 import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
-import { readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
+import { accountOrderText, zcodeOrderText, readReportedSettings, PROVIDER_LABEL, CELL_LABEL } from './routing-settings.js';
 import { appliesTo } from './claude-reset-grants.js';
 import { DEFAULT_PEAK_CAP } from './peak-window.js';
 import { readCloudLimits } from './owned-limits.js';
@@ -28,10 +28,11 @@ import { cleanLabel, perPersonFamily } from './per-person-routing.js';
 import { SHARING_CHOICES, SHARING_SHORT } from './account-sharing.js';
 import { APPLIES_TO, createPanelState, moveCursor, modeWord, SWITCHES, PIN_DURATIONS, PEAK_FAMILIES, pinEndTime, pinBanner,
   tableLines, controlLines, NO_PEAK_NOTE, cellChoiceLines, presetChoiceLines, thresholdLines, capLines,
-  pinAccountLines, pinDurationLines, switchesLines, sharingChoiceLines, wrap} from './routing-panel.js';
+  pinAccountLines, pinDurationLines, orderLines, sharingChoiceLines, wrap} from './routing-panel.js';
 // Namespace import: its functions are called, never linked by name, so an older
 // move-table.js fails at the call with a clear error, not at load.
 import * as moveTable from './move-table.js';
+import * as accountOrder from './account-order.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -2233,6 +2234,17 @@ export class TUI {
     });
   }
 
+  _accountOrder() { return accountOrder.readAccountOrder(this.am.scheduler); }
+
+  async _saveAccountOrder(order) {
+    return this._panelWrite(async () => {
+      if (!await this._saveSettings({ scheduler: { accountOrder: order } })) return false;
+      this.am.scheduler.accountOrder = order;
+      this._addLog(`Account order: ${accountOrderText(order)}; in Z Code: ${zcodeOrderText(order)}`);
+      return true;
+    });
+  }
+
   async _saveSwitch(id, next) {
     return this._panelWrite(async () => {
       if (!await this._saveSettings({ scheduler: { [id]: next } })) return false;
@@ -2306,7 +2318,7 @@ export class TUI {
           this._confirm(`Set ${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]} to ${CELL_LABEL[value]}?`,
             value === 'never' ? 'A chat started on this provider will wait for it, even when another provider is idle.'
               : value === 'when-out' ? 'A chat moves only when no account of its own provider can take it.'
-                : 'A chat may move on any turn when the order of choice prefers the other provider.',
+                : 'A chat may move on any turn: both providers share one place in the account order.',
             () => this._saveCell(from, to, value), 'routingPanel');
         }
         return;
@@ -2353,11 +2365,24 @@ export class TUI {
         }
         return;
       }
-      case 'switches': {
+      case 'order': {
+        const order = this._accountOrder();
+        const shared = order.providers.length;
+        const zcode = accountOrder.providersFor(order, 'zcode');
+        const lists = shared + zcode.length;
         if (k === 'up') st.pick = Math.max(0, st.pick - 1);
-        else if (k === 'down') st.pick = Math.min(SWITCHES.length - 1, st.pick + 1);
+        else if (k === 'down') st.pick = Math.min(lists + SWITCHES.length, st.pick + 1);
         else if (k === 'esc' || k === 'q') st.view = 'main';
-        else if (k === 'enter') { const sw = SWITCHES[st.pick]; this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
+        else if (k === 'r') return this._saveAccountOrder(accountOrder.readAccountOrder());
+        else if (k !== 'enter') return;
+        else if (st.pick === 0) return this._saveAccountOrder(accountOrder.withNextPlace(order));
+        else if (st.pick > lists) { const sw = SWITCHES[st.pick - lists - 1]; return this._saveSwitch(sw.id, !this.am.scheduler?.[sw.id]); }
+        else if (st.pick === 1 || st.pick === shared + 1) st.notice = `${PROVIDER_LABEL[st.pick === 1 ? order.providers[0] : zcode[0]]} is already first`;
+        else {
+          const at = st.pick;
+          const next = at > shared ? accountOrder.withProviderUp(order, at - shared - 1, 'zcode') : accountOrder.withProviderUp(order, at - 1);
+          return this._saveAccountOrder(next).then(ok => { if (ok) st.pick = at - 1; });   // the cursor follows it
+        }
         return;
       }
       case 'sharing': {
@@ -2401,7 +2426,7 @@ export class TUI {
     }
     else if (k === 't') { st.view = 'threshold'; st.pick = 0; st.typing = false; st.buf = ''; }
     else if (k === 'u') { st.view = 'cap'; st.pick = 0; st.typing = false; st.buf = ''; }
-    else if (k === 's') { st.view = 'switches'; st.pick = 0; }
+    else if (k === 's') { st.view = 'order'; st.pick = 0; }
     else if (k === 'p') {
       if (!this._pinnable().length) st.notice = 'No enabled local Claude account to pin';
       else { st.view = 'pinAccount'; st.pick = 0; }
@@ -2512,7 +2537,7 @@ export class TUI {
       busy: sourceTag(s.busyWaitMs?.source),
       weekly: sourceTag(s.weeklyAware?.source),
       perPerson: sourceTag(this.am.perPerson?.config?.().enabled === false ? 'local' : 'default'),
-      switches: this._switchesTag(),
+      order: this._switchesOn() ? sourceTag('local') : sourceTag(s.accountOrder?.source),
     };
   }
 
@@ -2521,9 +2546,7 @@ export class TUI {
     return sourceTag(fam.cap === DEFAULT_PEAK_CAP ? 'default' : 'local');
   }
 
-  _switchesTag() {
-    return sourceTag(this.am.scheduler && SWITCHES.some(sw => this.am.scheduler[sw.id]) ? 'local' : 'default');
-  }
+  _switchesOn() { return SWITCHES.some(sw => this.am.scheduler?.[sw.id]); }
 
   /** One line per linked cloud: the pause point its accounts are held to here (read as the
    *  router reads it, so an older cloud's is shown too), then its mode, or `custom table` when
@@ -2583,7 +2606,7 @@ export class TUI {
       case 'pinAccount': out.push(...pinAccountLines(this._pinnable(), st.pick, listMax)); break;
       case 'pinDuration': out.push(...pinDurationLines(st.pinAccount, st.pick)); break;
       case 'sharing': out.push(...sharingChoiceLines(SHARING_CHOICES, this._sharingPolicy(), st.pick, this._teamPerPerson().map(t => clipText(cleanLabel(t.name), 20)))); break;
-      case 'switches': out.push(...switchesLines(this._panelSwitches(), st.pick, this._switchTags())); break;
+      case 'order': out.push(...orderLines(this._accountOrder(), this._panelSwitches(), st.pick, { mode: this.am.scheduler?.routingMode || 'sticky', tags: { ...this._switchTags(), order: sourceTag(s?.accountOrder?.source) } })); break;
       default: {
         out.push(...tableLines(cells, st.cell));
         try {
@@ -2597,7 +2620,7 @@ export class TUI {
           pausePoint: s?.pausePoint, busyWait: this._stickyBusyLabel(), perPerson: this.am.perPerson?.config?.().enabled !== false,
           weeklyAware: this.am.scheduler?.weeklyAwareScoring !== false, team: [], pin, tags: this._controlTags(fam),
           sharing: this.am.perPerson?.config ? SHARING_SHORT[this._sharingPolicy()] ?? 'no policy' : null,
-          switches: this._panelSwitches(),
+          switches: this._panelSwitches(), order: this._accountOrder(),
           peak: { family: st.peakFamily, cap: fam?.cap ?? 1, depreference: fam?.depreference !== false, windows: (fam?.windows || []).length },
         })) { if (l === NO_PEAK_NOTE) add('peakNote', l); else out.push(l); }
         add('cloud', ...this._cloudLines(W));
@@ -2939,9 +2962,9 @@ export class TUI {
     { id: 'prefer-claude', label: 'Prefer Claude',
       help: 'Claude first; GLM/Kimi pick up the overflow when Claude is loaded.' },
     { id: 'prefer-zai', label: 'Prefer GLM',
-      help: 'GLM and Claude share first place; the score picks between them. Kimi and ChatGPT take the overflow.' },
+      help: 'GLM first; the others follow your account order.' },
     { id: 'prefer-kimi', label: 'Prefer Kimi',
-      help: 'Kimi and Claude share first place; the score picks between them. GLM and ChatGPT take the overflow.' },
+      help: 'Kimi first; the others follow your account order.' },
     { id: 'sticky', label: 'One account per session',
       help: 'Each session stays on the account it started on. No spreading.' },
   ];
@@ -5574,8 +5597,8 @@ export class TUI {
         const keys = v === 'main'
           ? `${dim('↑↓←→')} cell  ${bold('Enter')} change  ${bold('m')} presets  ${bold('t')} pause  ${bold('u')} cap  ${bold('p')} pin  ${bold('r')} restore  `
           : v === 'threshold' || v === 'cap' ? `${dim('↑↓')} choose  ${bold('Enter')} type  `
-            : `${dim('↑↓')} choose  ${bold('Enter')} next  `;
-        return ` ${keys}${bold('Esc')} ${v === 'main' ? 'Back' : 'Cancel'}`;
+            : `${dim('↑↓')} choose  ${bold('Enter')} ${v === 'order' ? 'change' : 'next'}  `;
+        return ` ${keys}${bold('Esc')} ${v === 'main' || v === 'order' ? 'Back' : 'Cancel'}`;
       }
       case 'select': {
         if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {

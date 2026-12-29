@@ -3,7 +3,8 @@
 // keys, the saves and the router calls; nothing here decides where a request goes.
 // Lines are returned whole and uncut: tui.js fits them to the width with truncLine,
 // which understands colour codes (cutting a coloured string by .length breaks it).
-import { CELL_LABEL, PROVIDER_LABEL } from './routing-settings.js';
+import { accountOrderText, CELL_LABEL, PROVIDER_LABEL } from './routing-settings.js';
+import { providersFor } from './account-order.js';
 import { CELL_VALUES, MOVE_ROWS } from './move-table.js';
 
 const MINUTE = 60_000;
@@ -75,7 +76,7 @@ const pad = (txt, w) => txt + ' '.repeat(Math.max(0, w - txt.length));
  *  Claude → GLM, the cell that mattered on 2026-12-14. */
 export function createPanelState() {
   return {
-    view: 'main',   // main | cell | preset | threshold | cap | pinAccount | pinDuration | switches | sharing
+    view: 'main',   // main | cell | preset | threshold | cap | pinAccount | pinDuration | order | sharing
     cell: { from: 'claude', to: 'zai' },
     pick: 0,        // the highlighted choice in whichever list view is open
     buf: '',        // digits typed in the threshold and cap editors
@@ -124,9 +125,7 @@ export function modeWord(scheduler, presetLabel, startedFromLabel) {
 
 export const SWITCHES = [
   { id: 'orderedChoice', label: 'Keep a chat on its account first',
-    help: 'The chat\'s current account and each person\'s own accounts outrank the provider order.' },
-  { id: 'localFirst', label: 'Use this Mac\'s accounts before cloud',
-    help: 'When a local and a cloud account can both serve, the local one wins.' },
+    help: 'The chat\'s current account and each person\'s own accounts outrank the account order.' },
   { id: 'wideBusyWait', label: 'Wait for a busy cloud account: any chat already on it, any size',
     help: 'A chat already on a busy cloud account waits for it, whatever its size. Today only a large warm Claude chat does. Accounts on this Mac do not wait yet.' },
 ];
@@ -185,7 +184,7 @@ export function controlLines(ctx) {
   out.push(` ${bold('[')}${bold(']')} Peak  ${cyan(PROVIDER_LABEL[pk.family])}  ${bold('d')} ${pk.depreference ? yellow('back of queue') : 'normal order'}  ${capPart}${tag('peak')}`);
   if (!pk.windows) out.push(NO_PEAK_NOTE);
   const on = SWITCHES.filter(sw => ctx.switches?.[sw.id]).length;
-  out.push(` ${bold('s')} Order of choice  ${on ? yellow(`${on} of ${SWITCHES.length} switches on`) : dim('today\'s order (all three off)')}${tag('switches')}`);
+  out.push(` ${bold('s')} Account order  ${cyan(accountOrderText(ctx.order))}${on ? yellow(` +${on} switch${on > 1 ? 'es' : ''}`) : ''}${tag('order')}`);
   out.push(` ${bold('p')} Pin  ${ctx.pin ? `${cyan(ctx.pin.account)} ${dim('· a unpin')}` : dim('no account pinned · choose one, then how long')}`);
   out.push(` ${bold('b')} Wait for busy account ${cyan(ctx.busyWait)}${tag('busy')}   ${bold('w')} Count the week ${onOff(ctx.weeklyAware)}${tag('weekly')}`);
   out.push(` ${bold('e')} Per-person routing ${onOff(ctx.perPerson)}${tag('perPerson')} ${dim('· this pool')}${ctx.sharing ? `   ${bold('x')} Sharing ${cyan(ctx.sharing)}` : ''}`);
@@ -196,7 +195,37 @@ export function controlLines(ctx) {
 export function cellChoiceLines(pair, current, pick) {
   const out = [` ${bold(`${PROVIDER_LABEL[pair.from]} → ${PROVIDER_LABEL[pair.to]}`)}  ${dim('up/down choose · Enter next · Esc cancel')}`];
   CELL_VALUES.forEach((v, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${CELL_LABEL[v]}${v === current ? dim('  (in force)') : ''}`));
-  out.push(...wrap('Never: waits for its own provider. When out: moves only when its own provider is out. Anytime: may move on any turn.'));
+  out.push(...wrap('Never: waits for its own provider. When out: a chat under way moves only when its own provider is out (its local accounts, for a move to a local account, when local comes first). Anytime: may move on any turn.'));
+  return out;
+}
+
+const PLACE_ROW = { local: 'Local accounts, then cloud', cloud: 'Cloud accounts, then local', any: 'Local and cloud together' };
+
+/** What a routing mode does to the provider list, or null when it leaves it alone. */
+const modeOverOrder = (mode) => (mode === 'balance' ? 'Balance all: only the first line applies. Z Code keeps its own list.'
+  : { 'prefer-claude': 'Prefer Claude puts Claude first, then this list.', 'prefer-zai': 'Prefer GLM puts GLM first, then this list.',
+    'prefer-kimi': 'Prefer Kimi puts Kimi first, then this list.' }[mode] ?? null);
+
+/** The account order editor: the place on the first line, the four providers, Z Code's four, then the two
+ *  switches that keep a chat on its account. `pick` counts through all of them. */
+export function orderLines(order, switches, pick, { mode, tags = {} } = {}) {
+  const out = [` ${bold('Account order')}${tags.order ? ` ${tags.order}` : ''}`,
+    ...wrap('A new chat gets the first account on this list with room. A chat under way stays on its account while it can.')];
+  const mark = (i) => (i === pick ? cyan('›') : ' ');
+  out.push(` ${mark(0)} ${PLACE_ROW[order.first]}`);
+  order.providers.forEach((p, i) => out.push(` ${mark(i + 1)}   ${i + 1}  ${PROVIDER_LABEL[p]}`));
+  const zcode = providersFor(order, 'zcode');
+  out.push(` ${dim('Codex uses ChatGPT accounts only. Z Code has its own list:')}`);
+  zcode.forEach((p, i) => out.push(` ${mark(1 + order.providers.length + i)}   ${i + 1}  ${PROVIDER_LABEL[p]}`));
+  const note = modeOverOrder(mode);
+  if (note) out.push(` ${yellow(note)}`);
+  SWITCHES.forEach((sw, i) => {
+    const at = 1 + order.providers.length + zcode.length + i;
+    out.push(` ${mark(at)} ${switches?.[sw.id] ? green('on ') : yellow('off')} ${sw.label}${tags[sw.id] ? ` ${tags[sw.id]}` : ''}`);
+    if (at === pick) out.push(...wrap(sw.help, 78, '     '));
+  });
+  out.push(` ${dim('up/down choose · Enter changes: next place, provider up one, switch on/off')}`);
+  out.push(` ${dim('r default order · Esc back')}`);
   return out;
 }
 
@@ -256,15 +285,5 @@ export function pinDurationLines(account, pick, now = Date.now()) {
   const out = [` ${bold(`How long should the pin on ${account} last?`)}  ${dim('a choice is required')}`];
   PIN_DURATIONS.forEach((d, i) => out.push(` ${i === pick ? cyan('›') : ' '} ${d.label} ${dim(`(ends ${clock(pinEndTime(d.id, now))})`)}`));
   out.push(...wrap('Enter pins it, Esc cancels. The end time survives a restart. A paused or capped pinned account is skipped.'));
-  return out;
-}
-
-export function switchesLines(switches, pick, tags = {}) {
-  const out = [` ${bold('Order of choice')}`, ...wrap('Each switch is off on a fresh install; off keeps today\'s routing.')];
-  SWITCHES.forEach((sw, i) => {
-    out.push(` ${i === pick ? cyan('›') : ' '} ${switches?.[sw.id] ? green('on ') : yellow('off')} ${sw.label}${tags[sw.id] ? ` ${tags[sw.id]}` : ''}`);
-    if (i === pick) out.push(...wrap(sw.help, 78, '     '));
-  });
-  out.push(` ${dim('up/down choose · Enter flip · Esc back')}`);
   return out;
 }

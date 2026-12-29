@@ -27,7 +27,7 @@ const restedGlm = (am, index) => {
 };
 
 test('drawing the unused-capacity notice leaves the router state as it was', () => {
-  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   restedGlm(am, 1);
   Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerWk: 0.2 });
   // The row also carries a learned limit that has gone an hour with no refusal, and an
@@ -126,7 +126,7 @@ test('the router still ends a pause that has run out (the screen must not take t
 });
 
 test('the notice still finds room on an account that is not paused', () => {
-  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  const am = new AccountManager([oauth('a1'), glm('g1')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   Object.assign(am.accounts[1].quota, { providerSes: 0.2, providerWk: 0.2 });
   waiting(am);
   const notices = tuiFor(am)._unusedCapacityNotices();
@@ -134,7 +134,7 @@ test('the notice still finds room on an account that is not paused', () => {
 });
 
 test('a paused account is not counted as room, and neither is one with a request running', () => {
-  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2'), glm('g3')], 0.9, { routingMode: 'sticky', crossProviderFallbackPolicy: 'never' });
+  const am = new AccountManager([oauth('a1'), glm('g1'), glm('g2'), glm('g3')], 0.9, { routingMode: 'sticky', providers: { zai: { claudeFallback: 'never' } } });
   for (const a of am.accounts.slice(1)) Object.assign(a.quota, { providerSes: 0.2, providerWk: 0.2 });
   am.accounts[1].status = 'throttled';
   am.accounts[1].rateLimitedUntil = Date.now() + 30_000;

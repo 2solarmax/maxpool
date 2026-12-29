@@ -79,7 +79,6 @@ test('the main header names the mode + shows its description', () => {
   // to invoke in isolation, so check the routing variable directly)
   const mode = tui._routingModeDef('prefer-kimi');
   assert.match(mode.label, /Prefer Kimi/);
-  // Kimi shares the top tier with Claude; the help says so instead of a strict "Kimi first".
-  assert.match(mode.help, /Kimi and Claude share first place/);
-  assert.match(tui._routingModeDef('prefer-zai').help, /GLM and Claude share first place/);
+  assert.match(mode.help, /^Kimi first; the others follow your account order/);
+  assert.match(tui._routingModeDef('prefer-zai').help, /^GLM first; the others follow your account order/);
 });

@@ -5,6 +5,54 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.165] - 2026-12-27
+
+### Added
+
+- Z Code gets GLM first; the provider list follows the client that asks
+- A new Codex chat falls back to the linked pool; Claude stays, last, for Z Code
+
+### Changed
+
+- An idle Claude chat asks whether Claude has room
+
+### Fixed
+
+- The linked pool refuses before a reset is spent; Z Code's list holds in every mode
+- A linked pool that cannot serve does not cost a new chat its local reset
+- An unknown model is answered as such after both pools refused it
+- The local account's own answer is kept when the linked pool cannot serve
+- A linked pool failing with a non-JSON body is held too; screen and README texts match the order
+
+## [1.24.164] - 2026-12-27
+
+### Added
+
+- Give the app its own icon
+- Each user sets the account order; local accounts first by default
+
+### Changed
+
+- Declare require in the slow-connect helper for lint
+- Build on GitHub's Intel Macs, arm64 ones are not being assigned
+- The When out cases of the account order run on the table itself
+
+### Documentation
+
+- Say how to rebuild the icon from its drawing
+- Record the gate's longer first-address wait
+
+### Fixed
+
+- A slow connection is no longer dropped after 250 ms and retried
+- Wait 2.5 s per address, so a heartbeat survives a network with silent IPv6
+- Do not take an overloaded Mac for a lost Wi-Fi
+- A chat idle past the cache window follows the account order again
+- A chat stays where the order placed it; a terminal's new chats follow the order
+- A warm chat is compared without the local/cloud place
+- A warm chat stays when its terminal's own account runs out
+- A turn beside its terminal's account is no migration and never re-homes it
+
 ## [1.24.163] - 2026-12-26
 
 ### Changed

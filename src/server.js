@@ -9,7 +9,7 @@ import { ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES } from './adaptive-limit.js';
 import { CLAIM_FRESH_MS, weeklyLimitReached } from './reset-policy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
+import { clientApp, isGlmModel, normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
 import { appendEventLog } from './event-log.js';
 import { atomicConfigUpdate } from './config.js';
 import { HOP_HEADER, nextHopCount, safeText } from './pool-link.js';
@@ -1118,6 +1118,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (!canQueueBufferedBody) {
           requestInfo.queueBlockedReason = `request body ${body.length} bytes exceeds queue.maxQueuedBodyBytes ${maxQueuedBodyBytes}`;
         }
+        requestInfo.client = clientApp(req.headers);
+        // Z Code cannot be told to send a profile, and without one a request may use Claude
+        // accounts only. Set on the headers, so a linked pool reads the same.
+        if (requestInfo.client === 'zcode' && !headerValue(req.headers, 'x-maxpool-profile')) req.headers['x-maxpool-profile'] = 'all';
         requestInfo.profile = getMaxpoolProfile(req.headers);
         if (requestInfo.profile === 'codex' || requestInfo.openAIModel) requestInfo.onlyProvider = 'codex';
         const explicitProvider = headerValue(req.headers, 'x-maxpool-provider');
@@ -2433,7 +2437,7 @@ async function forwardRequest(
     }
   }
   const upstreamBody = openAIRequest ? JSON.stringify(openAIRequest.body)
-    : rewriteBodyForAccount(body, account, { identity: requestInfo.accountIdentity });
+    : rewriteBodyForAccount(body, account, { identity: requestInfo.accountIdentity, client: requestInfo.client });
   const upstreamHeaders = openAI ? {
     authorization: `Bearer ${account.credential}`,
     ...(nativeCodex ? nativeCodexHeaders(account) : {}),
@@ -3382,8 +3386,8 @@ async function forwardRequest(
         }
       }
 
-      // React-and-heal: this transcript can't run on Claude (foreign server_tool_use
-      // id / thinking Anthropic can't validate). The 400 is pre-stream and the body
+      // React-and-heal: Claude refused THIS transcript although the server-tool ids and
+      // thinking it would refuse were repaired before the send. The 400 is pre-stream and the body
       // is buffered, so latch the session Anthropic-incompatible (sticky → once per
       // session) and retry PROVIDER-only, rather than surfacing the 400. Only worth
       // it when a provider can actually serve it (profile=all with a GLM/Kimi token).
@@ -3551,7 +3555,7 @@ async function forwardRequest(
     if (SERVED_ROUTE_PROVIDERS.has(account.provider)) {
       responseHeaders[SERVED_PROVIDER_HEADER] = account.provider;
       if (!responseHeaders[SERVED_MODEL_HEADER]) {
-        const sent = servedModelFor(account, requestInfo.model);
+        const sent = servedModelFor(account, requestInfo.model, requestInfo.client);
         if (sent) responseHeaders[SERVED_MODEL_HEADER] = sent;
       }
     }
@@ -4240,15 +4244,20 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
     return `No Codex account can serve this request right now.${wait}`;
   }
 
+  if (requestInfo.client === 'zcode' && isGlmModel(requestInfo.model)) {
+    const wait = willRecoverSoon && retryAfter > 0 ? ` Try again in about ${formatRetryDuration(retryAfter)}.` : '';
+    return `No GLM, ChatGPT or Kimi account can take this Z Code request right now.${wait}`;
+  }
+
   const incompat = accountManager._effectiveIncompatible?.(requestInfo) || { incompatible: false, homeProvider: null };
 
-  // An Anthropic-incompatible session is pinned to provider accounts — Anthropic
-  // 400s on its server_tool_use id / foreign thinking. "All Claude at limit" would
+  // Claude refused THIS chat's history once, even after repair, so it goes on with a provider.
+  // Other chats move between providers freely. "All Claude at limit" would
   // be the wrong story (Claude is irrelevant to it); say what actually blocks it.
   if (incompat.incompatible) {
     const fam = incompat.homeProvider === 'zai' ? 'GLM' : incompat.homeProvider === 'kimi' ? 'Kimi' : 'GLM/Kimi';
     const eta = Number.isFinite(retryAfter) && retryAfter > 0 ? ` Retry in ${retryAfter}s.` : '';
-    return `This session's transcript can only run on ${fam} — Claude rejects its server-tool ids/thinking on replay. No ${fam} provider is available right now.${eta} Check the x-maxpool-zai-token / x-maxpool-kimi-token headers, or resume with 'cc ${incompat.homeProvider === 'kimi' ? 'kimi' : 'glm'}'.`;
+    return `Claude refused this chat's history, so the chat continues on ${fam}. No ${fam} account is available right now.${eta} Check the x-maxpool-zai-token / x-maxpool-kimi-token headers, or resume with 'cc ${incompat.homeProvider === 'kimi' ? 'kimi' : 'glm'}'.`;
   }
 
   // A large-context session (a provider already 400'd it as too big for its ~256K leg):
@@ -4289,14 +4298,14 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
   // made a 1-enabled-account pool report "all 9 accounts at their limit".
   const claudeCount = accountManager.accounts.filter(a => a.type !== 'provider' && a.enabled !== false).length;
   // Only name the providers when this pool HAS them AND they are actually allowed to
-  // serve this request. With crossProviderFallbackPolicy 'never' (the default) they are
+  // serve this request. A provider set to Never (Kimi's default) is
   // barred by POLICY, not saturated — saying they are "at their limit" is a lie that
   // hides the real, one-keypress fix. Name the switch instead.
   const providerAccounts = accountManager.accounts.filter(a => a.type === 'provider');
-  const providersUsable = providerAccounts.some(a => a.enabled !== false
-    && accountManager._claudeFallbackFor?.(a.provider) !== 'never');
-  const providersClause = providerAccounts.length && providersUsable
-    ? ' and the GLM/Kimi providers' : '';
+  const usableNames = [['zai', 'GLM'], ['kimi', 'Kimi']].filter(([p]) => providerAccounts.some(a => a.provider === p
+    && a.enabled !== false && accountManager._claudeFallbackFor?.(p) !== 'never')).map(([, name]) => name);
+  const providersUsable = usableNames.length > 0;
+  const providersClause = usableNames.length === 2 ? ' and the GLM/Kimi providers' : providersUsable ? ` and the ${usableNames[0]} accounts` : '';
   const providersBarredHint = providerAccounts.length && !providersUsable
     ? ' GLM and Kimi are switched off for Claude sessions — turn one on with m then g if you want them to cover this.'
     : '';
@@ -6246,7 +6255,7 @@ function describeBodyShape(buf) {
 const threadOwners = new ThreadOwners();
 const THREAD_GATE_ENABLED = process.env.MAXPOOL_THREAD_GATE !== '0';
 
-function rewriteBodyForAccount(body, account, { identity = false } = {}) {
+function rewriteBodyForAccount(body, account, { identity = false, client = null } = {}) {
   const needsProviderSanitize = account.type === 'provider';
   // Identity first, on the RAW string: splicing only the metadata.user_id value keeps
   // every other byte identical (a parse→serialize round-trip corrupts >2^53 integers
@@ -6263,7 +6272,7 @@ function rewriteBodyForAccount(body, account, { identity = false } = {}) {
   try {
     const json = JSON.parse(body.toString());
     if (!json || typeof json !== 'object' || !json.model) return body;
-    if (account.model || account.modelMap) json.model = mappedModel(json.model, account);
+    if (account.model || account.modelMap) json.model = mappedModel(json.model, account, client);
     if (needsProviderSanitize) sanitizeBlocksForProvider(json);
     return Buffer.from(JSON.stringify(json));
   } catch {
@@ -6311,14 +6320,16 @@ const SERVED_MODEL_HEADER = 'x-maxpool-served-model';
 
 /** The model id this pool sends upstream for a provider row — the same mapping the body
  *  rewrite applies. Null when the row has no mapping (the client's name passes through). */
-function servedModelFor(account, requestedModel) {
+function servedModelFor(account, requestedModel, client) {
   if (account.model) return account.model;
-  if (account.modelMap && requestedModel) return mappedModel(requestedModel, account);
+  if (account.modelMap && requestedModel) return mappedModel(requestedModel, account, client);
   return null;
 }
 
-function mappedModel(originalModel, account) {
+function mappedModel(originalModel, account, client) {
   if (account.model) return account.model;
+  // Z Code names real GLM models; the map is for Claude names.
+  if (client === 'zcode' && account.provider === 'zai' && isGlmModel(originalModel)) return originalModel;
   const map = account.modelMap || {};
   const model = String(originalModel || '').toLowerCase();
   if (model.includes('haiku')) return map.haiku || map.default || originalModel;

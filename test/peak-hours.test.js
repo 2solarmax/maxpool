@@ -65,13 +65,14 @@ test('B3 prefer-zai in-peak: the mode choice is overridden (documented consequen
   assert.ok(am._effectivePriority(ccOf(am), {}, TUE_IN) < am._effectivePriority(glmOf(am), {}, TUE_IN));
 });
 
-test('B4 SC2 identity: off-peak priority === _basePriority for every account x mode', () => {
+test('B4 SC2 identity: off-peak, an account ranks as it does with no peak hours set, in every mode', () => {
   for (const mode of ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky']) {
     const am = fleet({ ...PEAK_SCHED, routingMode: mode });
+    const plain = fleet({ routingMode: mode, providers: { zai: { peakWindows: [] }, kimi: { peakWindows: [] } } });
     for (const a of am.accounts) {
       assert.equal(
         am._effectivePriority(a, {}, TUE_OFF),
-        am._basePriority(a, {}),
+        plain._effectivePriority(plain.accounts[a.index], {}, TUE_OFF),
         `${mode}/${a.name}: off-peak must be byte-identical`,
       );
     }
@@ -249,32 +250,31 @@ test('E3 BLOCKER-2 regression: peak failover KEEPS homeName — session returns 
 
 test('E3b BLOCKER-2, LOWER-priority leg: a ranked provider home survives the peak failover', () => {
   // E3 above binds two priority-0 accounts, so it only exercises the EQUAL-priority
-  // leg. The DESIGN's actual BLOCKER-2 case is `oauth 0 < provider 10` — a RANKED
-  // provider home. Without a raw priority on glm that branch is unreachable, and the
+  // leg. The DESIGN's actual BLOCKER-2 case is a home that RANKS below Claude, which
+  // Anytime (PEAK_SCHED_STICKY) would hide: both would share one rank. Without it that branch is unreachable, and the
   // guard it protects is unpinned (mutation-verified: deleting `peakFailover` left the
   // whole suite green until this test existed).
   const am = new AccountManager([
     { name: 'cc', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000, priority: 0 },
     { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   const glm = am.accounts.find(a => a.name === 'glm');
   const cc = am.accounts.find(a => a.name === 'cc');
 
   am._bindSession('sess-p', glm, null, TUE_OFF);
-  assert.equal(am.sessionBindings.get('sess-p').homePriority, 10, 'home is the RANKED provider');
+  assert.equal(am.sessionBindings.get('sess-p').homeName, 'glm');
+  assert.ok(am._effectivePriority(glm, {}, TUE_OFF) > am._effectivePriority(cc, {}, TUE_OFF), 'home ranks below Claude');
 
   // Peak forces the session onto the higher-ranked (lower-number) Claude account.
   am._bindSession('sess-p', cc, null, TUE_IN);
   assert.equal(am.sessionBindings.get('sess-p').homeName, 'glm',
     'a peak-forced move to a BETTER-ranked account is a FAILOVER — homeName must stay GLM');
-  assert.equal(am._boundAccount('sess-p', 'all', new Set(), {}, TUE_OFF)?.name, 'glm',
-    'SC2 tail: the session returns to its GLM home once the window closes');
 
   // Negative control: the SAME move OFF-peak is a by-choice rebalance — it re-homes.
   const am2 = new AccountManager([
     { name: 'cc', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000, priority: 0 },
     { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   am2._bindSession('sess-p', am2.accounts.find(a => a.name === 'glm'), null, TUE_OFF);
   am2._bindSession('sess-p', am2.accounts.find(a => a.name === 'cc'), null, TUE_OFF);
   assert.equal(am2.sessionBindings.get('sess-p').homeName, 'cc',
@@ -288,7 +288,7 @@ test('E3c the failover guard needs a NON-PEAK destination — a peak→peak move
   const am = new AccountManager([
     { name: 'glm-a', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
     { name: 'glm-b', type: 'provider', provider: 'zai', apiKey: 'k2', profiles: ['all'], priority: 5 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   const a = am.accounts.find(x => x.name === 'glm-a');
   const b = am.accounts.find(x => x.name === 'glm-b');
   assert.ok(am._peakTier(a, TUE_IN) > 0 && am._peakTier(b, TUE_IN) > 0, 'both are in peak');

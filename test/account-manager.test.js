@@ -355,7 +355,7 @@ test('shared Anthropic throttle: a thinking session falls to GLM under when-exha
   const mk = policy => new AccountManager([
     { name: 'claude', type: 'oauth', accessToken: 'tc', refreshToken: 'rc', expiresAt: Date.now() + 3600_000, profiles: ['claude', 'all'], priority: 0 },
     { name: 'glm-fallback', type: 'provider', provider: 'zai', authToken: 'zg', upstream: 'http://glm', profiles: ['all'], priority: 10 },
-  ], 0.90, { crossProviderFallbackPolicy: policy });
+  ], 0.90, { providers: { zai: { claudeFallback: policy } } });
   const req = { profile: 'all', sessionKey: 'thinking-session', requiresAnthropicThinkingIntegrity: true };
 
   // Default (when-exhausted): Claude is throttle-blocked; the compatible direction
@@ -480,7 +480,7 @@ test('session affinity survives account index changes', () => {
   assert.equal(s2Again.account.name, 'a2');
 });
 
-test('session affinity returns fallback sessions to higher-priority routes', () => {
+test('a chat that had to leave Claude stays while its cache there is warm, then returns to Claude', () => {
   const am = new AccountManager([
     { name: 'claude', type: 'oauth', accessToken: 'tc', refreshToken: 'rc', expiresAt: Date.now() + 3600_000, profiles: ['claude', 'all'], priority: 0 },
     { name: 'glm-fallback', type: 'provider', provider: 'zai', authToken: 'zg', upstream: 'http://glm', profiles: ['all'], priority: 10 },
@@ -493,6 +493,10 @@ test('session affinity returns fallback sessions to higher-priority routes', () 
   am.releaseAccount(fallback, { success: true, status: 200 });
 
   am.accounts[0].rateLimitedUntil = Date.now() - 1;
+  const warm = am.acquireAccount({ profile: 'all', sessionKey: 'session-1' });
+  assert.equal(warm.account.name, 'glm-fallback', 'warm on GLM: Claude is free again, the chat stays');
+  am.releaseAccount(warm, { success: true, status: 200 });
+  am.conversationLastServedAt.set('session-1', Date.now() - am._cacheAffinityWindowMs() - 1);
   const recovered = am.acquireAccount({ profile: 'all', sessionKey: 'session-1' });
   assert.equal(recovered.account.name, 'claude');
 });
@@ -509,6 +513,7 @@ test('thinking-protected sessions do not stay bound to provider fallback', () =>
   am.releaseAccount(fallback, { success: true, status: 200 });
 
   am.accounts[0].rateLimitedUntil = Date.now() - 1;
+  am.conversationLastServedAt.set('session-1', Date.now() - am._cacheAffinityWindowMs() - 1);   // no warm copy left there
   const protectedLease = am.acquireAccount({
     profile: 'all',
     sessionKey: 'session-1',

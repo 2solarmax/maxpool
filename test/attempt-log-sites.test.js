@@ -276,7 +276,7 @@ test('#7 + #6: a slow-then-refused link turn still fails over after the keep-ali
     queue: { enabled: true, streamForwardGraceMs: 1000 },
     extraAccounts: [{ name: 'key', type: 'apikey', apiKey: 'sk-ant-x', upstream: `http://127.0.0.1:${keyPort}` }],
   });
-  rig.am.accounts.find(a => a.name === 'key').activeWeight = 80;   // a remote row is the first pick
+  rig.am.scheduler.accountOrder = { version: 1, first: 'cloud', providers: ['claude', 'codex', 'zai', 'kimi'] };   // a remote row is the first pick
   try {
     let out;
     const lines = await captureLog(async () => { out = await postLink(rig.port, { model: 'claude-opus-5-5', stream: true, messages: [] }); });

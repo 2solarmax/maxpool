@@ -537,3 +537,128 @@ test('link discovery requires opt-in and one secure, authenticated destination',
   }
   assert.equal(cloud.calls.length, 0);
 });
+
+const refusal = (status) => new Response(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'limit' } }), { status, headers: { 'content-type': 'application/json' } });
+
+test('a new Codex chat takes a local account first, then the linked pool, and stays where it started', async t => {
+  const cloud = await createFixture(t, { upstream: () => streamed() });
+  const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => streamed() });
+  const link = { name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } };
+  mac.am.poolLinks = [link];
+  const ask = async (thread, data) => { const r = await response(mac.url, data, { 'thread-id': thread, 'x-client-request-id': thread }); await r.text(); return r.status; };
+  const counts = () => [mac.calls.length, cloud.calls.length];
+  assert.equal(await ask('local'), 200);
+  assert.deepEqual(counts(), [1, 0], 'local first');
+  const week = mac.am.accounts[0].quota;
+  mac.am.markRateLimited(0, 3600);
+  assert.equal(await ask('late'), 200);
+  assert.deepEqual(counts(), [1, 1], 'local is out: the cloud');
+  assert.equal(await ask('local'), 429, 'a chat with a local owner is not handed over');
+  assert.deepEqual(counts(), [1, 1]);
+  Object.assign(mac.am.accounts[0], { rateLimitedUntil: null, status: 'active', cooldownUntil: null, quota: week });
+  const owners = mac.am.exportNativeCodexConversationOwners();
+  mac.am.restoreNativeCodexConversationOwners(JSON.parse(JSON.stringify(owners)));
+  assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 200);
+  assert.equal(cloud.calls.length, 2, 'it stays on the cloud, after a restart too');
+  link.probeDown = true;
+  assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 200, 'a failed status poll does not refuse the chat');
+  cloud.server.closeAllConnections(); cloud.server.close();
+  assert.equal(await ask('late', { ...body, previous_response_id: 'resp_a' }), 502, 'the pool is gone: an error to retry, never another account');
+  assert.equal(mac.calls.length, 1);
+});
+
+test('with two linked pools a new Codex chat takes the first by name, and the same one next time', async t => {
+  const beta = await createFixture(t, { upstream: () => streamed() });
+  const alpha = await createFixture(t, { upstream: () => streamed() });
+  const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => refusal(429) });
+  mac.am.poolLinks = ['beta', 'alpha'].map(name => ({ name, key: 'team-key', url: new URL((name === 'beta' ? beta : alpha).url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }));
+  for (const thread of ['one', 'two']) {
+    const r = await response(mac.url, body, { 'thread-id': thread, 'x-client-request-id': thread }); await r.text();
+    assert.equal(r.status, 200);
+  }
+  assert.deepEqual([mac.calls.length, alpha.calls.length, beta.calls.length], [1, 2, 0], 'the local account rests after its 429');
+});
+
+test('a banked reset is spent for a new Codex chat only after the linked pool refused it too', async t => {
+  const order = [];
+  const cloud = await createFixture(t, { accounts: [native('a')], upstream() { order.push('cloud'); return refusal(429); } });
+  const mac = await createFixture(t, { accounts: [native('mine')], upstream() { order.push('local'); return order.length === 1 ? refusal(429) : streamed(); },
+    hooks: { redeemCodexForRequest() {
+      order.push('reset');
+      const [a] = mac.am.accounts;
+      Object.assign(a, { rateLimitedUntil: null, cooldownUntil: null, status: 'active' });
+      mac.am.applyCodexUsageData(0, { sevenDay: { utilization: 0, resetAt: Date.now() + 3600000 }, modelBuckets: [] });
+      return { redeemed: true, accountName: 'mine' };
+    } } });
+  mac.am.accounts[0].autoRedeemReset = true;
+  mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
+  const served = await response(mac.url); await served.text();
+  assert.equal(served.status, 200);
+  assert.deepEqual(order, ['local', 'cloud', 'reset', 'local']);
+});
+
+test('a local refusal sends a new Codex chat to the linked pool; a refusal there leaves it free to start again', async t => {
+  let cloudStatus = 429;
+  const cloud = await createFixture(t, { accounts: [native('a')], upstream: () => (cloudStatus === 200 ? streamed() : refusal(cloudStatus)) });
+  const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => refusal(429) });
+  mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
+  const refused = await response(mac.url); await refused.text();
+  assert.equal(refused.status, 429);
+  assert.deepEqual([mac.calls.length, cloud.calls.length], [1, 1]);
+  assert.deepEqual(mac.am.exportNativeCodexConversationOwners(), []);
+  // The serving pool never passes a linked turn on again.
+  cloud.am.poolLinks = [{ name: 'loop', key: 'team-key', url: new URL(mac.url).origin, lastOkAt: Date.now(), status: { accounts: [native('mine')] } }];
+  const again = await response(mac.url); await again.text();
+  assert.equal(again.status, 429);
+  assert.equal(mac.calls.length, 1, 'the local account is still resting and got nothing back');
+});
+
+test('a linked pool that cannot serve costs a new chat neither its local reset nor its local answer', async t => {
+  const failed = (status, code) => () => new Response(JSON.stringify({ error: { code, message: 'no' } }), { status, headers: { 'content-type': 'application/json' } });
+  const limit = failed(429, 'local_limit'), model = failed(400, 'model_not_supported');
+  // [name, local answer, cloud answer (null: gone), a reset is banked, status, code in the reply]
+  for (const [name, localAnswer, cloudAnswer, banked, status, code] of [
+    ['gone', limit, null, true, 200], ['broken', limit, failed(503, 'overloaded'), true, 200],
+    ['broken-html', limit, () => new Response('<html>503</html>', { status: 503, headers: { 'content-type': 'text/html' } }), true, 200],
+    ['broken, no reset', limit, failed(503, 'overloaded'), false, 429, 'local_limit'],
+    ['bad request', limit, failed(400, 'invalid_request'), true, 400, 'invalid_request'],
+    ['model unknown to the cloud only', limit, model, false, 429, 'local_limit'],
+    ['model unknown to both', model, model, false, 400, 'model_not_supported'],
+    ['model unknown here, cloud gone', model, null, false, 400, 'model_not_supported'],
+    ['model unknown here, cloud at its limit', model, failed(429, 'cloud_limit'), false, 429, 'cloud_limit'],
+    ['model unknown to the cloud, no local account', null, model, false, 400, 'model_not_supported'],
+    ['gone, no local account', null, null, false, 502, 'codex_link_error'],
+  ]) {
+    const cloud = await createFixture(t, { accounts: [native('a')], upstream: cloudAnswer || (() => streamed()) });
+    let spent = 0;
+    const mac = await createFixture(t, { accounts: [native('mine')], upstream: () => (mac.calls.length === 1 ? localAnswer() : streamed()),
+      hooks: { redeemCodexForRequest() {
+        if (!banked) return { redeemed: false };
+        spent++;
+        Object.assign(mac.am.accounts[0], { rateLimitedUntil: null, cooldownUntil: null, status: 'active' });
+        mac.am.applyCodexUsageData(0, { sevenDay: { utilization: 0, resetAt: Date.now() + 3600000 }, modelBuckets: [] });
+        return { redeemed: true, accountName: 'mine' };
+      } } });
+    mac.am.accounts[0].autoRedeemReset = true;
+    mac.am.accounts[0].enabled = Boolean(localAnswer);
+    mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
+    if (!cloudAnswer) { cloud.server.closeAllConnections(); cloud.server.close(); }
+    const served = await response(mac.url, body, { 'thread-id': name, 'x-client-request-id': name }); const text = await served.text();
+    assert.equal(served.status, status, `${name}: ${text}`);
+    assert.equal(spent, status === 200 ? 1 : 0, name);
+    if (code) assert.equal(JSON.parse(text).error.code, code, name);
+    assert.deepEqual(mac.am.exportNativeCodexConversationOwners().length, status === 200 ? 1 : 0, name);
+  }
+});
+
+test('a restart that begins while the linked pool answers hands the chat over and spends no reset', async t => {
+  let mac, spent = 0;
+  const cloud = await createFixture(t, { accounts: [native('a')], upstream: () => { mac.server.maxpoolBeginDrain(); return refusal(429); } });
+  mac = await createFixture(t, { accounts: [native('mine')], upstream: () => refusal(429), hooks: { redeemCodexForRequest() { spent++; return { redeemed: true, accountName: 'mine' }; } } });
+  mac.am.accounts[0].autoRedeemReset = true;
+  mac.am.poolLinks = [{ name: 'team', key: 'team-key', url: new URL(cloud.url).origin, lastOkAt: Date.now(), status: { accounts: [native('a')] } }];
+  const r = await response(mac.url);
+  assert.equal(r.status, 503);
+  assert.match(await r.text(), /restart_in_progress/);
+  assert.equal(spent, 0);
+});

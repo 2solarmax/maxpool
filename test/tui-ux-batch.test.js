@@ -65,8 +65,7 @@ test('A3 the routing screen shows GLM and Kimi SEPARATELY and updates once an ed
   am.addAccount({ name: 'glm', type: 'provider', provider: 'zai', apiKey: 'zk' });
   am.addAccount({ name: 'kimi', type: 'provider', provider: 'kimi', apiKey: 'kk' });
   const tui = tuiFor(am);
-  // Unset per-provider ⇒ inherits the global policy (no shadowing).
-  am.setCrossProviderFallbackPolicy('never');
+  am.scheduler.providers = { ...am.scheduler.providers, zai: { claudeFallback: 'never' } };
   press(tui, 'm', 'g');
   assert.match(screen(tui), /^ {3}Claude {3}— {10}\[Never\] {4}Never /m);
 
@@ -81,11 +80,12 @@ test('A3 per-provider gate: GLM eligible for a Claude session while Kimi stays b
   am.addAccount({ name: 'glm', type: 'provider', provider: 'zai', apiKey: 'zk' });
   am.addAccount({ name: 'kimi', type: 'provider', provider: 'kimi', apiKey: 'kk' });
   am.setCrossProviderFallbackPolicy('never');
+  am.scheduler.providers = { ...am.scheduler.providers, zai: { claudeFallback: 'never' } };
   const glm = am.accounts.find(a => a.provider === 'zai');
   const kimi = am.accounts.find(a => a.provider === 'kimi');
   const req = { profile: 'all', sessionKey: 's1' };
 
-  assert.equal(am._isRequestCompatible(glm, 'all', req), false, 'both off by default');
+  assert.equal(am._isRequestCompatible(glm, 'all', req), false, 'both off');
   assert.equal(am._isRequestCompatible(kimi, 'all', req), false);
 
   am.scheduler.providers = { ...am.scheduler.providers, zai: { claudeFallback: 'when-exhausted' } };

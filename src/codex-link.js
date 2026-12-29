@@ -7,17 +7,31 @@ import { HOP_HEADER } from './pool-link.js';
 export const PEER_BASE = '/maxpool/codex/link/v1';
 export const LINKED_BASE = /^\/maxpool\/codex\/linked\/([a-f0-9]{64})\/v1\//;
 
+/** Names a link by its place, or null when its address may not carry a key. */
+function linkAddress(link) {
+  try {
+    const base = codexPoolEndpoint(link.url, PEER_BASE).href;   // never cleartext off-loopback
+    return { base, id: createHash('sha256').update(JSON.stringify([link.name, base])).digest('hex') };
+  } catch { return null; }
+}
+
+/** A configured link by its id, whatever the last status poll said. */
+export function codexLinkById(manager, id) {
+  for (const link of manager.poolLinks || []) {
+    const address = link.key && linkAddress(link);
+    if (address?.id === id) return { ...address, key: link.key, name: link.name };
+  }
+  return null;
+}
+
 export function codexLinks(manager) {
   const links = [];
   for (const link of manager.poolLinks || []) {
     if (!link.key || !link.lastOkAt || link.lastError || link.probeDown
       || !link.status?.accounts?.some(a => !a.remote && a.provider === 'codex' && a.codexAuth === 'native'
         && a.enabled !== false && !a.poolBenchedBy && !a.refreshDead && !a.subscriptionGone)) continue;
-    let base;
-    try { base = codexPoolEndpoint(link.url, PEER_BASE).href; }
-    catch { continue; } // Never send the key or a turn over cleartext off-loopback.
-    const id = createHash('sha256').update(JSON.stringify([link.name, base])).digest('hex');
-    links.push({ id, base, key: link.key, name: link.name });
+    const address = linkAddress(link);
+    if (address) links.push({ ...address, key: link.key, name: link.name });
   }
   return links;
 }
