@@ -16,6 +16,22 @@
 
 ---
 
+## 2026-12-31 — a compaction on ChatGPT gets a length to keep to
+
+Corrects the entry below: the missing verbosity made long summaries longer, but was not why they ran to 15
+minutes. With `low` live, compactions of long chats still took 9 to 15 minutes. ChatGPT models carry the
+previous summary forward whole and add to it, so every compaction of a long chat is longer than the last,
+until it passes the client's limit. Claude condenses it. Summarizing a conversation that starts from a
+122,000-character summary, directly through Codex: 106,553 and 127,129 characters at low, 138,182 and
+153,704 at medium. With one added instruction (under 6,000 words, condense the earlier summary) and low:
+50,586 to 57,376 in four runs, about 4 minutes each.
+
+MaxPool now adds that instruction after Claude Code's compaction prompt when the answer comes from a ChatGPT
+model. The prompt is recognised by its opening line; if Claude Code rewords it, nothing is added and summaries
+grow again. Claude, GLM and Kimi requests are unchanged.
+
+---
+
 ## 2026-12-31 — ChatGPT answers use the length setting Codex uses
 
 Claude Code requests that waited 15 minutes behind the pool were not stalled: they were compaction

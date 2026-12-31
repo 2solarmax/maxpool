@@ -89,6 +89,17 @@ export function webSearchesInTurn({ messages = [], tools = [] }) {
   return Array.from(calls).filter(id => !refused.has(id)).length;
 }
 
+// Claude Code's compaction request, recognised by the opening line of its fixed prompt.
+const compactionPrompt = /(?:^|\n)Your task is to create a detailed summary of /;
+const compactionLength = 'Keep the whole summary under 6,000 words. If the conversation starts from an earlier summary, condense that summary: '
+  + 'keep what is still needed to continue, and drop finished work and superseded detail instead of copying it forward. '
+  + 'The user\'s standing instructions and constraints stay word for word.';
+
+function isCompaction(messages) {
+  const last = messages?.findLast?.(message => message?.role === 'user');
+  return blocks(last?.content).some(block => block?.type === 'text' && compactionPrompt.test(block.text));
+}
+
 function wireName(name) {
   if (/^[a-zA-Z0-9_-]{1,64}$/.test(name) && !name.startsWith('maxpool_tool_')) return name;
   return 'maxpool_tool_' + createHash('sha256').update(String(name)).digest('hex').slice(0, 40);
@@ -169,6 +180,10 @@ export function toOpenAIRequest(json, model, { native = false, priorSearches = w
     }
     flush();
   }
+  // ChatGPT models carry the previous summary forward whole and add to it, so each compaction
+  // of a long chat is longer than the last. The endpoint takes no output limit; past about
+  // 45,000 tokens the answer outlives Claude Code's 15-minute limit and starts again from zero.
+  if (isCompaction(json.messages)) input.push({ role: 'user', content: [{ type: 'input_text', text: compactionLength }] });
   const body = { model, input, store: false, stream: true };
   if (promptCacheKey) body.prompt_cache_key = promptCacheKey;
   // Native Codex uses flat function declarations, as in CLIProxyAPI's translator.
@@ -185,8 +200,7 @@ export function toOpenAIRequest(json, model, { native = false, priorSearches = w
   const effort = json.output_config?.effort;
   if (explicitEfforts.has(effort)) body.reasoning = { effort };
   // The ChatGPT plan endpoint takes no output limit, and without a verbosity it writes at
-  // "medium". Codex sends the model's catalog default ("low") unless its user chose another. Leaving it out doubled
-  // Claude Code's compaction summaries until they ran past the client's 15-minute limit.
+  // "medium". Codex sends the model's catalog default ("low") unless its user chose another.
   if (verbosities.has(verbosity)) body.text = { verbosity };
   if (body.tools && json.tool_choice?.type === 'none') body.tool_choice = 'none';
   if (body.tools && json.tool_choice?.type === 'any') body.tool_choice = 'required';
