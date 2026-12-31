@@ -15,7 +15,7 @@ async function listen(t, server) {
 }
 
 const model = (slug, efforts = ['low', 'high']) => ({ slug, efforts });
-const models = [model('gpt-6.2-astra'), model('gpt-6-luna'), model('gpt-6.2-sol')];
+const models = [{ ...model('gpt-6.2-astra'), defaultVerbosity: 'low' }, model('gpt-6-luna'), model('gpt-6.2-sol')];
 
 function native(name, upstream, codexModels = models) {
   return { name, type: 'oauth', provider: 'codex', codexAuth: 'native',
@@ -98,6 +98,7 @@ test('native requests, quota, attribution and provider affinity survive compacti
   assert.equal(firstAccount.usage.totalRequests, 1, 'Claude Code receives one response from the native Codex account');
   assert.ok(Number.isFinite(Date.parse(firstAccount.usage.lastUsed)));
   assert.deepEqual(hits[0].body.reasoning, { effort: 'high' });
+  assert.deepEqual(hits[0].body.text, { verbosity: 'low' }, 'the model default Codex itself sends');
   assert.equal(hits[0].body.tools[0].type, 'function');
   const saved = am.exportSessionProviders();
   am.conversationProvider.clear();
@@ -108,6 +109,7 @@ test('native requests, quota, attribution and provider affinity survive compacti
   assert.equal(second.status, 200);
   assert.match(await second.text(), /native fixture completed/);
   assert.equal(hits[1].body.model, 'gpt-6-luna');
+  assert.equal(hits[1].body.text, undefined, 'nothing is sent for a model with no known default');
   assert.notEqual(hits[1].workspace, hits[0].workspace);
   am.accounts.filter(account => account.provider === 'codex').forEach(account => { account.enabled = false; });
   const blocked = await request(url, 'claude-haiku-5', session, 'another turn');
