@@ -5,6 +5,15 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.167] - 2026-12-31
+
+### Fixed
+
+- A request is not held behind another model's weekly limit
+- A request is not held behind another model stuck on closed accounts
+- ChatGPT answers use the length setting Codex uses
+- Read the catalog again for a reconnected ChatGPT account too
+
 ## [1.24.165] - 2026-12-27
 
 ### Added
