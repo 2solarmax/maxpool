@@ -259,6 +259,7 @@ export function normalizeNativeCodexModel(model) {
     priority: Number.isFinite(priority) ? priority : null,
     efforts: reasoning.map(value => field(value?.effort)).filter(Boolean),
     defaultEffort: field(model.default_reasoning_level),
+    defaultVerbosity: model.support_verbosity === true ? field(model.default_verbosity) : null,
     supportsTools: typeof model.supports_tools === 'boolean' ? model.supports_tools : null,
     supportsToolSearch: typeof model.supports_search_tool === 'boolean' ? model.supports_search_tool : null,
     supportsVision: modalities.length ? modalities.includes('image') : null,
@@ -274,7 +275,9 @@ export async function listNativeCodexModels(account, { etag, fetchImpl = fetch }
   const version = STABLE_CODEX_VERSION.test(previousVersion) && compareVersions(previousVersion, publishedVersion) > 0
     ? previousVersion : publishedVersion;
   const url = `${NATIVE_BACKEND}/models?client_version=${version}`;
-  const conditionalEtag = previousVersion === version ? etag : null;
+  // A catalog saved before defaultVerbosity was kept must be read again, not confirmed by its ETag.
+  const outdated = (account.quota?.codexModels ?? account.codexModels)?.some(model => model.defaultVerbosity === undefined);
+  const conditionalEtag = previousVersion === version && !outdated ? etag : null;
   const headers = { ...identity, accept: 'application/json', ...(conditionalEtag ? { 'if-none-match': conditionalEtag } : {}) };
   const response = await fetchImpl(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000) });
   if (response.status === 304 && conditionalEtag) return { models: null, etag, version, notModified: true };

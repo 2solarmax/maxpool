@@ -10,6 +10,7 @@ const scope = 'claude_code';
 const blocks = value => Array.isArray(value) ? value : [{ type: 'text', text: value ?? '' }];
 const omitted = new Set(['thinking', 'redacted_thinking', 'cache_creation']);
 const explicitEfforts = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const verbosities = new Set(['low', 'medium', 'high']);
 const searchVersions = new Set(['web_search_20250305', 'web_search_20260209', 'web_search_20260318']);
 const MAX_STANDALONE_SEARCHES_PER_REQUEST = 32;
 const searchFunction = {
@@ -114,7 +115,7 @@ function inputPart(block) {
  * calls and outputs as matching Responses items. Provider-owned state can travel
  * as visible context, and opaque thinking is kept out of the request.
  */
-export function toOpenAIRequest(json, model, { native = false, priorSearches = webSearchesInTurn(json), promptCacheKey } = {}) {
+export function toOpenAIRequest(json, model, { native = false, priorSearches = webSearchesInTurn(json), promptCacheKey, verbosity } = {}) {
   const toolNames = new Map();
   const functionScope = native ? {} : { namespace: scope };
   const webSearch = hostedWebSearch(json.tools || [], native);
@@ -183,6 +184,10 @@ export function toOpenAIRequest(json, model, { native = false, priorSearches = w
   else if (instructions) body.instructions = instructions;
   const effort = json.output_config?.effort;
   if (explicitEfforts.has(effort)) body.reasoning = { effort };
+  // The ChatGPT plan endpoint takes no output limit, and without a verbosity it writes at
+  // "medium". Codex sends the model's catalog default ("low") unless its user chose another. Leaving it out doubled
+  // Claude Code's compaction summaries until they ran past the client's 15-minute limit.
+  if (verbosities.has(verbosity)) body.text = { verbosity };
   if (body.tools && json.tool_choice?.type === 'none') body.tool_choice = 'none';
   if (body.tools && json.tool_choice?.type === 'any') body.tool_choice = 'required';
   if (json.tool_choice?.type === 'tool') {

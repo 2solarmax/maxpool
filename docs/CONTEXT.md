@@ -16,6 +16,22 @@
 
 ---
 
+## 2026-12-31 — ChatGPT answers use the length setting Codex uses
+
+Claude Code requests that waited 15 minutes behind the pool were not stalled: they were compaction
+summaries still being written, as ordinary text at about 50 tokens a second. The translation to ChatGPT
+sent no `text.verbosity`. Codex sends the model's catalog default unless its user chose another, and that is `low` for every current
+model; without it the endpoint writes at medium. The ChatGPT plan endpoint accepts no output limit, so a
+summary over about 45,000 tokens outlived Claude Code's 15-minute limit and was started again from zero.
+The same 258,000-token conversation summarized directly through Codex: 10,585 and 12,555 output tokens at
+low (228 and 266 s), 24,509 and 27,484 at medium (505 and 564 s).
+
+Now each model's catalog default is kept (`defaultVerbosity`) and sent. A catalog saved without the field is
+read again instead of being confirmed by its ETag. No time limit or cut was added: these streams are healthy,
+and a cut would have thrown away real work.
+
+---
+
 ## 2026-12-26 — the gate waits longer for the first address
 
 The gate gave up on each of a host's addresses after Node's default 250 ms and then retried up to six

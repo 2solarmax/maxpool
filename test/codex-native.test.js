@@ -109,6 +109,7 @@ test('catalog reads the per-account native ETag and preserves supported model ca
       supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
       default_reasoning_level: 'low', input_modalities: ['text', 'image'],
       supports_tools: true, supports_search_tool: true, context_window: 200000,
+      support_verbosity: true, default_verbosity: 'low',
     }, { slug: 'private-model', visibility: 'hide' }] }, { headers: { etag: 'generation-a' } });
   };
   const actual = await listNativeCodexModels(account({ quota: { codexCatalogVersion: '0.170.0' } }), {
@@ -118,11 +119,19 @@ test('catalog reads the per-account native ETag and preserves supported model ca
   assert.equal(actual.version, '0.200.0');
   assert.deepEqual(actual.models, [{
     slug: 'gpt-luna', displayName: 'Luna', priority: 4, efforts: ['low', 'high'],
-    defaultEffort: 'low', supportsTools: true, supportsToolSearch: true, supportsVision: true, contextWindow: 200000,
+    defaultEffort: 'low', defaultVerbosity: 'low', supportsTools: true, supportsToolSearch: true, supportsVision: true, contextWindow: 200000,
   }]);
   assert.deepEqual(await listNativeCodexModels(account({ quota: { codexCatalogVersion: actual.version } }), {
     etag: actual.etag, fetchImpl,
   }), { models: null, etag: 'generation-a', version: '0.200.0', notModified: true });
+  const saved = (codexModels) => listNativeCodexModels(account({ quota: { codexCatalogVersion: actual.version, codexModels } }),
+    { etag: actual.etag, fetchImpl });
+  assert.equal((await saved(actual.models)).notModified, true);
+  const { defaultVerbosity: _dropped, ...before } = actual.models[0];
+  assert.equal((await saved([before])).models[0].defaultVerbosity, 'low', 'a catalog saved without the field is read again');
+  const reconnected = await listNativeCodexModels(account({ codexModels: [before], quota: { codexCatalogVersion: actual.version } }),
+    { etag: actual.etag, fetchImpl });
+  assert.equal(reconnected.models?.[0].defaultVerbosity, 'low', 'so is the config copy a reconnected account is left with');
   assert.equal(releaseChecks, 1);
   assert.equal(nativeCodexHeaders(account({ credential: 'header\r\nInjection' })), null);
   assert.equal(nativeCodexHeaders({ codexAuth: 'siwc', organizationUuid: 'app-only', accessToken: 'access' }), null);
