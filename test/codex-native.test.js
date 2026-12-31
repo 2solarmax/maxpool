@@ -13,6 +13,7 @@ import {
   decideClaudeWithReason, decideCodexWithReason, HOLD_POOL_HAS_ROOM,
 } from '../src/reset-policy.js';
 import { AccountManager } from '../src/account-manager.js';
+import { toOpenAIRequest } from '../src/openai-responses.js';
 
 const authKey = 'https://api.openai.com/auth';
 const jwt = body => ['test', Buffer.from(JSON.stringify(body)).toString('base64url'), 'test'].join('.');
@@ -135,6 +136,25 @@ test('catalog reads the per-account native ETag and preserves supported model ca
   assert.equal(releaseChecks, 1);
   assert.equal(nativeCodexHeaders(account({ credential: 'header\r\nInjection' })), null);
   assert.equal(nativeCodexHeaders({ codexAuth: 'siwc', organizationUuid: 'app-only', accessToken: 'access' }), null);
+});
+
+test('a compaction on ChatGPT is asked to condense the earlier summary, and nothing else is', () => {
+  const prompt = 'CRITICAL: Respond with TEXT ONLY.\n\nYour task is to create a detailed summary of the conversation so far.';
+  const input = (...messages) => toOpenAIRequest({ messages }, 'gpt-6.2-astra', { native: true }).body.input;
+  const history = { role: 'user', content: 'earlier turn' };
+  const reply = { role: 'assistant', content: [{ type: 'text', text: 'earlier answer' }] };
+  const result = { type: 'tool_result', tool_use_id: 'call_1', content: 'done' };
+  for (const content of [prompt, [{ type: 'text', text: prompt }], [result, { type: 'text', text: prompt }]]) {
+    const items = input(history, reply, { role: 'user', content });
+    assert.match(items.at(-1).content[0].text, /under 6,000 words.*condense that summary/);
+    assert.equal(items.at(-1).role, 'user');
+    assert.equal(items.at(-2).content.at(-1).text, prompt, 'the prompt itself is untouched');
+  }
+  const plain = input(history, reply, { role: 'user', content: 'next turn' });
+  assert.equal(plain.at(-1).content[0].text, 'next turn');
+  assert.equal(input({ role: 'user', content: prompt }, reply, { role: 'user', content: 'next turn' }).length, 3, 'only the newest message counts');
+  assert.equal(input({ role: 'user', content: 'It says "Your task is to create a detailed summary of" there.' }).length, 1, 'a quotation is not a request');
+  assert.equal(input({ role: 'user', content: [{ ...result, content: prompt }] }).length, 1, 'nor is tool output');
 });
 
 test('an unavailable release registry cannot roll the account back to the bundled catalog client version', async () => {
