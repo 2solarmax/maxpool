@@ -276,7 +276,7 @@ export async function listNativeCodexModels(account, { etag, fetchImpl = fetch }
     ? previousVersion : publishedVersion;
   const url = `${NATIVE_BACKEND}/models?client_version=${version}`;
   // A catalog saved before defaultVerbosity was kept must be read again, not confirmed by its ETag.
-  const outdated = account.quota?.codexModels?.some(model => model.defaultVerbosity === undefined);
+  const outdated = (account.quota?.codexModels ?? account.codexModels)?.some(model => model.defaultVerbosity === undefined);
   const conditionalEtag = previousVersion === version && !outdated ? etag : null;
   const headers = { ...identity, accept: 'application/json', ...(conditionalEtag ? { 'if-none-match': conditionalEtag } : {}) };
   const response = await fetchImpl(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000) });

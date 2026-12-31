@@ -185,7 +185,7 @@ export function toOpenAIRequest(json, model, { native = false, priorSearches = w
   const effort = json.output_config?.effort;
   if (explicitEfforts.has(effort)) body.reasoning = { effort };
   // The ChatGPT plan endpoint takes no output limit, and without a verbosity it writes at
-  // "medium". Codex always sends the model's catalog default ("low"). Leaving it out doubled
+  // "medium". Codex sends the model's catalog default ("low") unless its user chose another. Leaving it out doubled
   // Claude Code's compaction summaries until they ran past the client's 15-minute limit.
   if (verbosities.has(verbosity)) body.text = { verbosity };
   if (body.tools && json.tool_choice?.type === 'none') body.tool_choice = 'none';

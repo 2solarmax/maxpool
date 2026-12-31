@@ -20,7 +20,7 @@
 
 Claude Code requests that waited 15 minutes behind the pool were not stalled: they were compaction
 summaries still being written, as ordinary text at about 50 tokens a second. The translation to ChatGPT
-sent no `text.verbosity`. Codex always sends the model's catalog default, which is `low` for every current
+sent no `text.verbosity`. Codex sends the model's catalog default unless its user chose another, and that is `low` for every current
 model; without it the endpoint writes at medium. The ChatGPT plan endpoint accepts no output limit, so a
 summary over about 45,000 tokens outlived Claude Code's 15-minute limit and was started again from zero.
 The same 258,000-token conversation summarized directly through Codex: 10,585 and 12,555 output tokens at

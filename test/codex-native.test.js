@@ -129,6 +129,9 @@ test('catalog reads the per-account native ETag and preserves supported model ca
   assert.equal((await saved(actual.models)).notModified, true);
   const { defaultVerbosity: _dropped, ...before } = actual.models[0];
   assert.equal((await saved([before])).models[0].defaultVerbosity, 'low', 'a catalog saved without the field is read again');
+  const reconnected = await listNativeCodexModels(account({ codexModels: [before], quota: { codexCatalogVersion: actual.version } }),
+    { etag: actual.etag, fetchImpl });
+  assert.equal(reconnected.models?.[0].defaultVerbosity, 'low', 'so is the config copy a reconnected account is left with');
   assert.equal(releaseChecks, 1);
   assert.equal(nativeCodexHeaders(account({ credential: 'header\r\nInjection' })), null);
   assert.equal(nativeCodexHeaders({ codexAuth: 'siwc', organizationUuid: 'app-only', accessToken: 'access' }), null);
